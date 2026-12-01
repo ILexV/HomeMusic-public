@@ -30,9 +30,13 @@ def test_facets_preserve_small_cluster_and_are_deterministic():
     assert [f.weight for f in found] == pytest.approx([.8, .2])
     assert len(found[1].members) == 6
     assert facets(dict(reversed(list(vectors.items()))), dict(reversed(list(weights.items())))) == found
-    [result] = similarity({"minor": np.array([0., 1])}, [f.center for f in found], {})
-    one_center_cos = 6 / np.linalg.norm([24, 6])
-    assert result["pos"] == 1 and one_center_cos < .25
+    candidates = {"main": np.array([1., 0]), "minor": np.array([0., 1]), "unrelated": np.array([0., -1])}
+    scores = {r["key"]: r["score"] for r in similarity(candidates, found, {})}
+    assert scores["main"] > scores["minor"] > scores["unrelated"]
+    # A minority interest remains a positive match, but feedback on that sound still lowers its rank.
+    after = {r["key"]: r["score"] for r in similarity(candidates, found, {"rejected": np.array([0., 1])})}
+    assert after["minor"] < scores["minor"]
+    assert after["main"] == scores["main"]
 
 
 def test_tiny_facet_merges_and_heavy_weights_control_center():

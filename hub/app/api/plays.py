@@ -70,7 +70,8 @@ async def add(body: DislikeIn, user: User = Depends(current_user),
     assert d is not None
     await plays.dislike_event(s, user.id, "dislike", ref=d.artist_ref or d.ref, nd_song_id=d.nd_song_id,
                               client=body.client, context=body.context,
-                              target_type="artist" if d.artist_ref else "track")
+                              target_type="artist" if d.artist_ref else "track",
+                              target_data={"name": d.artist} if d.artist_ref else {"artist": d.artist, "title": d.title})
     return _out(d)
 
 

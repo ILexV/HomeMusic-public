@@ -13,6 +13,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 import respx
@@ -151,21 +152,23 @@ def test_the_pool_comes_from_the_seed_or_the_mix_generators() -> None:
     assert own.keys() == build.generators(p, []).keys() and "yandex_wave" in own  # the user's own: as a mix
 
 
-def test_a_refill_takes_the_next_seeds_round_and_round() -> None:
+async def test_a_refill_takes_the_next_seeds_round_and_round() -> None:
     from app.mixes.taste import TasteTrack
 
     p = profile()
-    for i in range(5):
-        t = TasteTrack(key=f"dz:{i}", ref=f"dz:{i}", artist=f"Арт {i}", title=f"Песня {i}", score=5 - i,
+    for i in range(9):  # more than two eligible songs per artist: the cap is per refill, not per session
+        t = TasteTrack(key=f"dz:{i}", ref=f"dz:{i}", artist=f"Арт {i % 3}", title=f"Песня {i}", score=1,
                        last_event=NOW)
         p.tracks[t.key] = t
     st = wave.State(seeds_used=["dz:0"])
 
-    rounds = [(wave.refill_generators(p, st), list(st.seeds_used)) for _ in range(3)]
+    rounds = [(await wave.refill_generators(p, st), list(st.seeds_used)) for _ in range(4)]
 
     assert set(rounds[0][0]) == {"ytm_radio", "lastfm_similar"}
-    assert [r[1] for r in rounds] == [["dz:0", "dz:1", "dz:2", "dz:3"], ["dz:0", "dz:1", "dz:2", "dz:3", "dz:4"],
-                                      ["dz:0", "dz:1", "dz:2"]]  # three new seeds a time, then all anew
+    assert len(set(rounds[0][1])) == 4 and rounds[0][1][0] == "dz:0"
+    assert len(set(rounds[1][1])) == 7
+    assert set(rounds[2][1]) == set(p.tracks) and len(rounds[2][1]) == 9
+    assert len(set(rounds[3][1])) == 3  # no repeats until every eligible seed has had a turn
 
 
 # --- learning from the events ----------------------------------------------------------------------------------------
@@ -258,7 +261,7 @@ def fake_sources(monkeypatch: pytest.MonkeyPatch, tracks: list[CatalogTrack],
 
     monkeypatch.setattr(wave, "generators", gens)
     monkeypatch.setattr(wave, "radio_of", radio_of)
-    monkeypatch.setattr(wave, "refill_generators", lambda p, st: {})
+    monkeypatch.setattr(wave, "refill_generators", AsyncMock(return_value={}))
     return seen
 
 

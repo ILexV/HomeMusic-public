@@ -182,6 +182,39 @@ class TasteSnapshot:
     limitations: tuple[str, ...] = ()
 
 
+async def load_dislikes(session, user_id: int, now: datetime, history) -> tuple[DislikedTarget, ...]:
+    """Read current marks; recover missing track credits from this profile's already loaded journal."""
+    from sqlalchemy import select
+
+    from app.insights.launches import test_traffic
+    from app.models import Dislike
+
+    targets = [DislikedTarget(x.ref, x.nd_song_id, x.artist_ref, x.artist or "", x.title or "", x.created_at)
+               for x in (await session.execute(select(Dislike).where(Dislike.user_id == user_id,
+                                                                     Dislike.created_at <= now))).scalars()]
+    missing = {key: i for i, d in enumerate(targets) if not d.artist and not d.artist_ref
+               for key in (d.ref, f"nd:{d.nd_song_id}" if d.nd_song_id else None) if key}
+    if missing:
+        latest = {}
+        for e in history:
+            i = missing.get(e.ref)
+            if i is None and e.nd_song_id:
+                i = missing.get(f"nd:{e.nd_song_id}")
+            if i is None or e.target_type != "track" or e.user_id != user_id or e.received_at > now or test_traffic(e.client):
+                continue
+            data, meta = e.target_data or {}, e.track_metadata or {}
+            if data.get("provenance") == "import":
+                continue
+            artist = data.get("artist") or meta.get("artist_credit") or next(
+                (credit["name"] for credit in meta.get("artists") or () if credit.get("name")), None)
+            if isinstance(artist, str) and artist and (i not in latest or (e.ts, e.id) > latest[i]):
+                title = data.get("title") or meta.get("title")
+                targets[i] = replace(targets[i], artist=artist, title=targets[i].title or
+                                     (title if isinstance(title, str) else ""))
+                latest[i] = (e.ts, e.id)
+    return tuple(targets)
+
+
 async def load_snapshot(session, user_id: int, *, now: datetime) -> TasteSnapshot:
     """Read local inputs in batches, keeping permanent decisions outside the score window.
 
@@ -192,7 +225,7 @@ async def load_snapshot(session, user_id: int, *, now: datetime) -> TasteSnapsho
 
     from app.favorites import AliasIndex, aliases
     from app.library.owned import quiet
-    from app.models import Album, Dislike, DownloadItem, FavoriteSubject, MixSettings, PlayEvent, Track
+    from app.models import Album, DownloadItem, FavoriteSubject, MixSettings, PlayEvent, Track
     from app.plays import Ids
 
     now = utc(now)
@@ -210,9 +243,7 @@ async def load_snapshot(session, user_id: int, *, now: datetime) -> TasteSnapsho
         if not quiet(item.query_json):
             downloads.append(SavedDownload((item.query_json.get("meta") or {}).get("track_ref"), nd,
                                            item.created_at))
-    dislikes = tuple(DislikedTarget(x.ref, x.nd_song_id, x.artist_ref, x.artist or "", x.title or "", x.created_at)
-        for x in (await session.execute(select(Dislike).where(Dislike.user_id == user_id,
-                                                             Dislike.created_at <= now))).scalars())
+    dislikes = await load_dislikes(session, user_id, now, rows)
     # Local verified pairs are metadata, not additional user events.
     ids = Ids(session)
     pairs = {(x.ref, x.nd_song_id) for x in rows if x.target_type == "track"}

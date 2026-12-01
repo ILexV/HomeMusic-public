@@ -343,7 +343,7 @@ async def _fill(rt: SmartRuntime, slots: list[int]) -> list[tuple[int, build.Can
     pos = wave._weighted_center(st.positive_weights, vectors) if st.taste_model == "v2" else wave._center(st.pos, vectors)
     neg = None if st.taste_model == "v2" else wave._center(st.neg, vectors)
     neutral = _neutral(rt)
-    pool = [c for c in st.pool.values() if not wave._disliked(c, p) and not _blocked(rt)(c)
+    pool = [c for c in st.pool.values() if not build.disliked_candidate(c, p) and not _blocked(rt)(c)
             and not policy.blocked(c)]
     vals = {}
     for c in pool:

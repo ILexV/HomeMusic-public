@@ -458,7 +458,7 @@ def create_app(settings: Settings | None = None, factory: Callable[[Settings], M
         wanted = list(dict.fromkeys([*body.candidates, *body.negatives]))
         cands = {k: space.vectors[k] for k in dict.fromkeys(body.candidates) if k in space.vectors}
         negs = {k: space.vectors[k] for k in body.negatives if k in space.vectors}
-        results = await asyncio.to_thread(lambda: list(similarity_v2(cands, [f.center for f in body.facets], negs)))
+        results = await asyncio.to_thread(lambda: list(similarity_v2(cands, body.facets, negs)))
         return SimilarityOutV2(**metadata_v2(space, wanted), results=results)
 
     @app.post("/v2/shadow", response_model=ShadowOutV2, dependencies=[Depends(auth)])
@@ -497,7 +497,7 @@ def create_app(settings: Settings | None = None, factory: Callable[[Settings], M
             found = facets(space.vectors, positive)
             centered = {k: space.vectors[k] for k in candidates if k in space.vectors}
             negative = {k: space.vectors[k] for k in body.negatives if k in space.vectors}
-            v2 = {r["key"]: r["score"] for r in similarity_v2(centered, [f.center for f in found], negative)}
+            v2 = {r["key"]: r["score"] for r in similarity_v2(centered, found, negative)}
             # Bound the temporary response; refuse vectors rather than returning a partial coordinate set.
             include_vectors = body.include_vectors and (space.dim or 0) * len(candidates) <= 512000
             return ShadowOutV2(model=space.model, space_id=space.space_id, dim=space.dim, v1=v1, v2=v2,

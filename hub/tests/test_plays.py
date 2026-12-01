@@ -486,9 +486,10 @@ async def test_wrong_client_clock_gets_the_time_the_event_came(env):
 
 async def test_dislike_event_marks_the_track_and_undislike_clears_it(env):
     c = env["client"]
-    await post(c, ev("dislike", nd_song_id="ndK", context="queue"))
+    await post(c, ev("dislike", nd_song_id="ndK", context="queue", target_data={"artist": "Кино", "title": "Группа крови"}))
     rows = (await c.get("/api/dislikes")).json()
     assert [(x["ref"], x["nd_song_id"], x["source"]) for x in rows] == [("dz:100", "ndK", "app")]
+    assert (rows[0]["artist"], rows[0]["title"]) == ("Кино", "Группа крови")
     await post(c, ev("undislike", ref="dz:100"))
     assert (await c.get("/api/dislikes")).json() == []
 
@@ -566,6 +567,8 @@ async def test_dislikes_api_tracks_and_artists(env):
         ("dislike", "track", "dz:100", "ndK", "pwa", "search"),
         ("dislike", "track", "dz:100", "ndK", "pwa", None),
         ("dislike", "artist", "dz:artist:5", None, "pwa", None)]
+    assert [e.target_data for e in await stored()] == [
+        {"artist": "Кино", "title": "Группа крови"}, {"artist": "Кино", "title": "Группа крови"}, {"name": "Кто-то"}]
 
     r = await c.delete("/api/dislikes", params={"nd_song_id": "ndK"})
     assert r.json() == {"removed": 1}

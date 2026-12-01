@@ -2,7 +2,9 @@
 
 import hashlib
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Protocol
 
 import numpy as np
 
@@ -166,17 +168,32 @@ def facets(vectors: dict[str, np.ndarray], weights: dict[str, float]) -> list[Fa
     return sorted(out, key=lambda f: (-f.weight, f.members))
 
 
-def similarity(vectors: dict[str, np.ndarray], centers: list[list[float]], negatives: dict[str, np.ndarray]):
-    positive = [u for c in centers if (u := unit(np.asarray(c, dtype=np.float64))) is not None]
+class WeightedCenter(Protocol):
+    center: list[float]
+    weight: float
+
+
+def similarity(vectors: dict[str, np.ndarray], profile: Sequence[WeightedCenter], negatives: dict[str, np.ndarray]):
+    positive = [(center, f.weight) for f in profile
+                if (center := unit(np.asarray(f.center, dtype=np.float64))) is not None]
+    # Reward a match to any facet, but not as strongly for a niche facet as for the main one.
+    weights = np.array([w for _, w in positive]) if len(positive) > 1 else None
+    scale = (1 + weights / weights.max()) / 2 if weights is not None else None
     negative = [negatives[k] for k in sorted(negatives)]
     keys = list(vectors)
-    p = np.stack(positive).T if positive else None
+    p = np.stack([center for center, _ in positive]).T if positive else None
     n = np.stack(negative).T if negative else None
     # Bound temporary memory even for 5000 candidates against 5000 negatives.
     for start in range(0, len(keys), 128):
         chunk = keys[start:start + 128]
         matrix = np.stack([vectors[k] for k in chunk])
-        pos = np.max(matrix @ p, axis=1) if p is not None else np.zeros(len(chunk))
+        if p is None:
+            pos = np.zeros(len(chunk))
+        else:
+            cosines = matrix @ p
+            if scale is not None:
+                np.multiply(cosines, scale, out=cosines, where=cosines > 0)
+            pos = cosines.max(axis=1)
         neg = np.maximum(0., np.max(matrix @ n, axis=1)) if n is not None else np.zeros(len(chunk))
         for i, key in enumerate(chunk):
             yield {"key": key, "pos": float(pos[i]), "neg": float(neg[i]), "score": float(pos[i] - .5 * neg[i])}

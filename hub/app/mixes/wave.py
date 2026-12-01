@@ -51,6 +51,7 @@ from app.mixes.genre_wave import GENRE_TITLES, genre_tracks
 from app.mixes.resolve import catalog_track, library_track
 from app.mixes.taste import Profile, TasteTrack, artist_key, build_profile, skip_weight
 from app.mixes.taste_math import V2Profile, saturation
+from app.mixes.taste_select import seeds as select_seeds
 from app.mixes.taste_snapshot import Subject, TasteEvent, playback_attempts
 from app.models import DownloadBatch, DownloadItem, PlayEvent, Track, User, WaveItem, WaveReoffer, WaveSession, utcnow
 from app.services import svc
@@ -326,18 +327,16 @@ def _genre_generators(rt: Runtime, needed: set[str]) -> dict[str, build.Gen]:
     return gens
 
 
-def refill_generators(p: Profile, st: State) -> dict[str, build.Gen]:
-    """More of the pool: the radios of the next profile seeds the session has not used (round and round)."""
-    cfg = get_settings().cfg.mixes
-    pool = [t for t in p.seeds(cfg.seeds * 4) if t.key not in st.seeds_used]
-    if not pool:
+async def refill_generators(p: Profile, st: State) -> dict[str, build.Gen]:
+    """Use the full eligible profile before cycling; an already used seed never consumes a selection slot."""
+    seeds = await select_seeds(p, REFILL_SEEDS, exclude=set(st.seeds_used))
+    if not seeds and st.seeds_used:
         st.seeds_used.clear()
-        pool = p.seeds(cfg.seeds * 4)
-    seeds = pool[:REFILL_SEEDS]
-    st.seeds_used += [t.key for t in seeds]
+        seeds = await select_seeds(p, REFILL_SEEDS)
+    st.seeds_used.extend(t.key for t in seeds)
     if not seeds:
         return {}
-    gens = build.generators(p, seeds)
+    gens = build.track_generators(seeds)
     return {k: gens[k] for k in ("ytm_radio", "lastfm_similar")}
 
 
@@ -485,35 +484,18 @@ async def _late(sid: str, rt: Runtime, task: asyncio.Task) -> None:
 
 def _refill(sid: str, rt: Runtime) -> None:
     """Fetch radios of the next profile seeds in the background."""
-    if rt.refilling or rt.profile is None or rt.state.refills_since_play >= REFILL_SEEDS:
+    if rt.refilling or rt.profile is None or rt.profile.empty or rt.state.refills_since_play >= REFILL_SEEDS:
         return
     profile = rt.profile
-    v2 = isinstance(profile, V2Profile)
-    chosen = []
-    if v2:
-        gens = {}
-        pool = [t for t in profile.seeds(get_settings().cfg.mixes.seeds * 4) if t.key not in rt.state.seeds_used]
-        if not pool:
-            rt.state.seeds_used.clear()
-            pool = profile.seeds(get_settings().cfg.mixes.seeds * 4)
-        chosen = pool[:REFILL_SEEDS]
-        rt.state.seeds_used.extend(t.key for t in chosen)
-    else:
-        gens = refill_generators(profile, rt.state)
     rt.state.refills_since_play += 1
-    if not gens and not v2:
-        return
     rt.refilling = True
 
     async def run() -> None:
         try:
-            current = gens
-            if v2:
-                from app.mixes.taste_select import enrich_selected
-                enriched = await enrich_selected(profile, chosen)
-                all_gens = build.generators(profile, enriched) if enriched else {}
-                current = {k: all_gens[k] for k in ("ytm_radio", "lastfm_similar") if k in all_gens}
-            results = await build.run_generators(current)
+            gens = await refill_generators(profile, rt.state)
+            if not gens:
+                return
+            results = await build.run_generators(gens)
             async with rt.lock:
                 await absorb(rt, results)
                 await (rt.save or _save)(sid, rt)
@@ -670,7 +652,7 @@ def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: i
     `values` gets the `value` of every candidate ranked, by ref (the analytics of `wave_items`)."""
     pos = _weighted_center(st.positive_weights, vectors) if st.taste_model == "v2" else _center(st.pos, vectors)
     neg = None if st.taste_model == "v2" else _center(st.neg, vectors)
-    pool = [c for c in [*st.out.values(), *st.pool.values()] if c is not first and not _disliked(c, p)
+    pool = [c for c in [*st.out.values(), *st.pool.values()] if c is not first and not build.disliked_candidate(c, p)
             and (eligible is None or c.track.ref in eligible)]
     vals = {id(c): value(c, st, vectors, pos, neg, c.track.ref in queued) for c in pool}
     if values is not None:
@@ -741,12 +723,6 @@ def _tilt_discover(st: State, out: list[build.Cand], unused: list[build.Cand], r
                 break
             if not budget:
                 break
-
-
-def _disliked(c: build.Cand, p: Profile) -> bool:
-    t = c.track
-    return p.disliked(ref=t.ref if t.source in ("dz", "file") else None, nd_song_id=c.nd_song_id, artist=t.artist,
-                      artist_ref=t.artist_ref)
 
 
 async def _vectors(rt: Runtime) -> dict[str, list[float]]:
@@ -1269,11 +1245,7 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
         await prepare(profile)
     seeds: list[TasteTrack] = []
     if genre is None and seed_track is None and seed_artist is None:
-        if isinstance(profile, V2Profile):
-            from app.mixes.taste_select import seeds as select_seeds
-            seeds = await select_seeds(profile, cfg.seeds)
-        else:
-            seeds = profile.seeds(cfg.seeds) or await build.cold_seeds(profile, cfg.seeds)
+        seeds = await select_seeds(profile, cfg.seeds)
         if profile.empty or not seeds:
             raise WaveError(409, "Волне не от чего оттолкнуться: послушайте что-нибудь или выберите исполнителей")
     sid = uuid.uuid4().hex[:16]
@@ -1305,7 +1277,7 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
             first = build.Cand(track=seed_track, gens={"seed": 0},
                                nd_song_id=seed_track.id if seed_track.source == "nd" else None)
             await build.link_library({seed_track.ref: first})
-            if _disliked(first, profile):
+            if build.disliked_candidate(first, profile):
                 raise WaveError(409, "Начальный трек исключён из рекомендаций")
             first.score = build.score(first, weights(), profile)
         if first is not None:
@@ -1421,7 +1393,7 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
         if first is None:
             raise WaveError(409, "Полная запись начального трека недоступна")
     policy = await load_policy(rt.user_id)
-    if first is not None and (policy.blocked(first) or _disliked(first, rt.profile)):
+    if first is not None and (policy.blocked(first) or build.disliked_candidate(first, rt.profile)):
         raise WaveError(409, "Начальный трек временно исключён из рекомендаций")
     if isinstance(rt.profile, V2Profile):
         cfg = get_settings().cfg.mixes
@@ -1444,7 +1416,7 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
         c.parts["pause_multiplier"] = policy.multiplier(c)
         c.parts["preferences"] = dict(st.preferences)
     await _preferences(rt, candidates)
-    eligible = {c.track.ref for c in candidates if not policy.blocked(c) and not _disliked(c, rt.profile)
+    eligible = {c.track.ref for c in candidates if not policy.blocked(c) and not build.disliked_candidate(c, rt.profile)
                 and not (rt.blocked and rt.blocked(c))}
     values: dict[str, float] = {}
     share = (await recommendations.discovery_share(rt.user_id)

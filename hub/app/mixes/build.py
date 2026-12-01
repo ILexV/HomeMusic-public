@@ -37,6 +37,7 @@ from app.mixes import embedder, recent_offers, sources
 from app.mixes.resolve import resolve_hits
 from app.mixes.taste import Profile, TasteTrack, artist_key
 from app.mixes.taste_math import V2Profile
+from app.mixes.taste_select import artist_seeds, cold_artists, seeds as select_seeds
 from app.models import Import, Track, utcnow
 from app.services import svc
 
@@ -251,29 +252,31 @@ async def artist_by_name(name: str) -> str | None:
     return await cached(f"mix:dz_artist:{artist_key(name)}", sources.TTL_S, produce) or None
 
 
-async def _artist_refs(p: Profile, n: int) -> list[str]:
-    keys = p.top_artists(n) or [artist_key(a.get("name")) for a in p.picked_artists][:n]
-    refs = await asyncio.gather(*(artist_ref(p, k) for k in keys))
-    return [r for r in refs if r and r.startswith("dz:")]
+async def _artist_refs(p: Profile, artists: list[tuple[str, str | None]]) -> list[str]:
+    async def resolve(name, ref):
+        return ref if ref and ref.startswith("dz:") else await artist_ref(p, artist_key(name))
+
+    refs = await asyncio.gather(*(resolve(name, ref) for name, ref in artists))
+    return list(dict.fromkeys(r for r in refs if r and r.startswith("dz:") and r not in p.disliked_artist_refs))
 
 
-async def deezer_radio(p: Profile) -> list[CatalogTrack]:
+async def deezer_radio(p: Profile, artists: list[tuple[str, str | None]]) -> list[CatalogTrack]:
     if svc.deezer is None:
         raise Off("Deezer")
-    refs = await _artist_refs(p, 3)
+    refs = await _artist_refs(p, artists)
     lists = await asyncio.gather(*(svc.deezer.get_artist_radio(split_ref(r)[1]) for r in refs))
     return _interleave(list(lists))
 
 
-async def similar_artists(p: Profile) -> list[CatalogTrack]:
+async def similar_artists(p: Profile, artists: list[tuple[str, str | None]]) -> list[CatalogTrack]:
     """Top tracks of artists similar to the favourite ones that the user has not listened to."""
     if svc.deezer is None:
         raise Off("Deezer")
-    refs = await _artist_refs(p, 3)
+    refs = await _artist_refs(p, artists)
     related = await asyncio.gather(*(svc.deezer.get_artist_related(split_ref(r)[1]) for r in refs))
     names = [a.name for a in _interleave(list(related))]
     if sources.lastfm_configured():
-        top = [p.artist_names.get(k, k) for k in p.top_artists(3)]
+        top = [name for name, _ in artists if name]
         try:
             more = await asyncio.gather(*(sources.lastfm_similar_artists(a) for a in top))
             names = _interleave([names, _interleave(list(more))])
@@ -294,14 +297,14 @@ async def similar_artists(p: Profile) -> list[CatalogTrack]:
     return _interleave(list(tops))
 
 
-async def new_releases(p: Profile) -> list[CatalogTrack]:
+async def new_releases(p: Profile, artists: list[tuple[str, str | None]]) -> list[CatalogTrack]:
     """Releases of the favourite artists of the last 30 days."""
     if svc.deezer is None:
         raise Off("Deezer")
     since = (p.now - timedelta(days=30)).date()
-    refs = await _artist_refs(p, 10)
+    refs = await _artist_refs(p, artists)
     pages = await asyncio.gather(*(svc.deezer.get_artist_albums(split_ref(r)[1]) for r in refs))
-    fresh = [a for albums in pages for a in albums if a.release_date and a.release_date >= since][:10]
+    fresh = _interleave([[a for a in albums if a.release_date and a.release_date >= since] for albums in pages])[:10]
     albums = await asyncio.gather(*(svc.deezer.get_album(a.id) for a in fresh))
     return _interleave([list(a.tracks or [])[:3] for a in albums])
 
@@ -347,13 +350,15 @@ def generators(p: Profile, seeds: list[TasteTrack]) -> dict[str, Gen]:
     async def const(x: list[CatalogTrack]) -> list[CatalogTrack]:
         return x
 
+    artists = artist_seeds(p, seeds, 10)
+
     return {
         "favorites": lambda: const(favorites(p)),
         "stash": lambda: const(stash(p)),
         **track_generators(seeds),
-        "deezer_radio": lambda: deezer_radio(p),
-        "similar_artists": lambda: similar_artists(p),
-        "new_releases": lambda: new_releases(p),
+        "deezer_radio": lambda: deezer_radio(p, artists[:3]),
+        "similar_artists": lambda: similar_artists(p, (artists[3:] + artists[:3])[:3]),
+        "new_releases": lambda: new_releases(p, artists),
         "yandex_wave": lambda: yandex_wave(p),
     }
 
@@ -374,16 +379,27 @@ async def run_generators(gens: dict[str, Gen]) -> list[GenResult]:
     return list(await asyncio.gather(*(one(n, f) for n, f in gens.items())))
 
 
-async def cold_seeds(p: Profile, n: int) -> list[TasteTrack]:
-    """A new user: the top tracks of the artists picked on «Что вы слушаете?»."""
-    if svc.deezer is None or not p.picked_artists:
+async def cold_seeds(p: Profile, n: int, *, exclude=frozenset()) -> list[TasteTrack]:
+    """Top tracks of a daily sample of picked or explicitly saved artists."""
+    if svc.deezer is None:
         return []
-    refs = [a["ref"] for a in p.picked_artists if str(a.get("ref", "")).startswith("dz:")]
-    tops = await asyncio.gather(*(svc.deezer.get_artist_top(split_ref(r)[1], limit=2) for r in refs),
+    artists = cold_artists(p, max(n, min(8, n + len(exclude))))
+    tops = await asyncio.gather(*(svc.deezer.get_artist_top(split_ref(a["ref"])[1], limit=2) for a in artists),
                                 return_exceptions=True)
     tracks = _interleave([x for x in tops if not isinstance(x, BaseException)])
-    return [TasteTrack(key=t.ref, ref=t.ref, artist=t.artist, title=t.title, duration_s=t.duration_s, track=t)
-            for t in tracks][:n]
+    out = []
+    for t in tracks:
+        known = p.find(ref=t.ref, fp=fingerprint(t.artist, t.title))
+        key = known.key if known else t.ref
+        nd = known.nd_song_id if known else None
+        if (key in exclude or (known and known.score < 0) or
+                p.disliked(ref=t.ref, nd_song_id=nd, artist=t.artist, artist_ref=t.artist_ref)):
+            continue
+        out.append(TasteTrack(key=key, ref=t.ref, nd_song_id=nd, artist=t.artist, title=t.title,
+                              duration_s=t.duration_s, track=t))
+        if len(out) == n:
+            break
+    return out
 
 
 # --- candidates ---------------------------------------------------------------------------------------------------
@@ -440,11 +456,16 @@ def _classify(c: Cand, p: Profile) -> TasteTrack | None:
     return known
 
 
+def disliked_candidate(c: Cand, p: Profile) -> bool:
+    t = c.track
+    nd = c.nd_song_id or (t.id if t.source == "nd" else None)
+    return p.disliked(ref=t.ref, nd_song_id=nd, artist=t.artist, artist_ref=t.artist_ref)
+
+
 def keep_reason(c: Cand, p: Profile, cfg) -> str | None:
     """Return the first rejection reason, or None when kept; sets `familiar`."""
     t = c.track
-    ref = t.ref if t.source == "dz" else None
-    if p.disliked(ref=ref, nd_song_id=c.nd_song_id, artist=t.artist, artist_ref=t.artist_ref):
+    if disliked_candidate(c, p):
         return "disliked"
     if version_kind(split_version(t.title)[1]) in BANNED_VERSIONS:
         return "version"
@@ -473,25 +494,25 @@ def popularity(rank: int | None) -> float:
 
 
 def score_parts(c: Cand, weights: dict[str, float], profile: Profile | None = None) -> dict[str, Any]:
-    """The score and what it is made of: the generators' Σ weight / log2(position + 2), the closeness by sound
-    (1.5·m·sim for v2, 1.5·sim for v1), the popularity, v2's penalties of a negative track and artist; `maturity` —
-    the v2 profile's m (none for v1). `total` is added up in the order `score` always did."""
+    """Generator ranks, audio similarity, popularity and bounded negative evidence. Active track dislikes
+    demote other songs by the artist even with no audio or a positive playback history; they never ban the artist."""
     contributions = {g: weights.get(g, 0.5) / math.log2(pos + 2) for g, pos in c.gens.items()}
     gens = sum(contributions.values())
     pop = POP_WEIGHT * popularity(c.track.rank)
+    artist = c.artist if profile is not None else ""
+    negative_artist = profile.artist_track_dislikes[artist] if profile is not None else 0
     if isinstance(profile, V2Profile):
         t = profile.find(ref=c.track.ref, nd_song_id=c.nd_song_id, fp=fingerprint(c.track.artist, c.track.title))
         track_penalty = .5 * max(t.score, -4) if t and t.score < 0 else 0
-        artist_score = profile.artists.get(c.artist, 0)
-        artist_penalty = .3 * max(artist_score, -3) if artist_score < 0 else 0
+        negative_artist = max(negative_artist, -profile.artists.get(artist, 0))
         sound = SIM_WEIGHT * profile.maturity * (c.sim or 0)
-        total = gens + sound + pop + track_penalty + artist_penalty
         maturity: float | None = profile.maturity
     else:
-        track_penalty = artist_penalty = 0
+        track_penalty = 0
         sound = SIM_WEIGHT * (c.sim or 0.0)
-        total = gens + sound + pop
         maturity = None
+    artist_penalty = -.3 * min(negative_artist, 3)
+    total = gens + sound + pop + track_penalty + artist_penalty
     return {"generators": gens, "sound": sound, "popularity": pop, "track_penalty": track_penalty,
             "artist_penalty": artist_penalty, "maturity": maturity, "total": total,
             "generator_weights": {g: weights.get(g, 0.5) for g in c.gens},
@@ -579,13 +600,10 @@ async def sound(p: Profile, cands: list[Cand], stats: dict[str, Any]) -> dict[st
             await e.embed(await library_items())
             keys = [c.key for c in cands]
             sim = await e.similarity(keys, profile)
-            need = [k for k in profile if k in sim.missing and not k.startswith("nd:")]
-            todo = [c for c in cands if c.key in sim.missing and c.track.source == "dz"]
-            by_key = {t.key: t for t in p.tracks.values()}
-            urls = await asyncio.gather(*(_preview(c.track) for c in todo),
-                                        *(_preview(by_key[k].track) if by_key[k].track else _none() for k in need))
-            items = [{"key": c.key, "url": u} for c, u in zip(todo, urls[:len(todo)], strict=True) if u]
-            items += [{"key": k, "url": u} for k, u in zip(need, urls[len(todo):], strict=True) if u]
+            previews = {k: k[3:] for k in sim.missing if k in profile and k.startswith("dz:")
+                        and k[3:].isascii() and k[3:].isdecimal()}
+            previews.update((c.key, c.track.id) for c in cands if c.key in sim.missing and c.track.source == "dz")
+            items = await preview_items(previews)
             if items:
                 await e.embed(items)
                 waiting = {x["key"] for x in items}
@@ -638,10 +656,6 @@ async def _sound_v2(p: V2Profile, cands: list[Cand], stats: dict[str, Any]) -> d
     stats["embedder"] = {"space_id": p.geometry.space_id, "model": p.geometry.model} if p.geometry else "down/off"
     stats["facets"], stats["maturity"] = facet_names(p), p.maturity
     return vectors
-
-
-async def _none() -> None:
-    return None
 
 
 # --- assembling -----------------------------------------------------------------------------------------------
@@ -870,11 +884,8 @@ async def build(p: Profile, mode: str, gens: dict[str, Gen] | None = None,
     stats["source_weights"] = weights
     if isinstance(p, V2Profile):
         from app.mixes.taste_select import prepare
-        from app.mixes.taste_select import seeds as select_seeds
         await prepare(p)
-        seeds = await select_seeds(p, cfg.seeds)
-    else:
-        seeds = p.seeds(cfg.seeds) or await cold_seeds(p, cfg.seeds)
+    seeds = await select_seeds(p, cfg.seeds)
     stats["seeds"] = [f"{t.artist} — {t.title}" for t in seeds]
     stats["seed_keys"] = [t.key for t in seeds]
     results = await run_generators(gens if gens is not None else generators(p, seeds))

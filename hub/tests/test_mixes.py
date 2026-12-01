@@ -180,6 +180,65 @@ async def history(user: int, n: int = 4) -> None:
 # --- the profile ---------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("model", ["v1", "v2"])
+async def test_global_dislike_changes_next_mix_without_audio_for_its_account_only(env, model):
+    from app.config import get_settings
+    from app.db import session_scope
+    from app.mixes import build
+    from app.mixes.taste import build_profile
+    from app.models import User, utcnow
+
+    me, other = env["admin"], await add_user("other")
+    await add_track(1)
+    for _ in range(5):
+        await add_event(me, "finish", nd="nd1", at=utcnow() - timedelta(days=5))
+    artist = "Свой 1"  # the artist of a track with a positive listening history
+    ref = "file:hitmoz:123"
+    target = CatalogTrack(ref=ref, source="file", id="hitmoz:123", artist=artist, title="Не моя песня")
+    sibling, unrelated = new_track(501), new_track(502)
+    sibling.artist = artist
+
+    async def decision(user_id):
+        async with session_scope() as s:
+            p = await build_profile(s, await s.get(User, user_id), model=model)
+        rejected = build.keep_reason(build.Cand(target), p, get_settings().cfg.mixes)
+        pool = [build.Cand(track, {"ytm_radio": 0}) for track in (sibling, unrelated)]
+        for c in pool:
+            assert build.keep(c, p, get_settings().cfg.mixes)  # a track dislike never bans its artist
+            build.apply_score(c, {}, p)
+        active, _ = build.select_songs(pool, "normal", size=1, reserve=0, cap=2)
+        return rejected, active[0].track.ref
+
+    c = env["client"]
+    r = await c.post("/api/dislikes", json={"ref": ref, "artist": artist, "title": target.title})
+    assert r.status_code == 200, r.text
+    assert await decision(me) == ("disliked", unrelated.ref)
+    assert await decision(other) == (None, sibling.ref)
+    assert (await c.delete("/api/dislikes", params={"ref": ref})).json() == {"removed": 1}
+    assert await decision(me) == (None, sibling.ref)
+
+
+@pytest.mark.parametrize("model", ["v1", "v2"])
+async def test_nameless_dislike_recovers_only_its_listeners_playback_credit(env, model):
+    from app.db import session_scope
+    from app.mixes import build
+    from app.mixes.taste import build_profile
+    from app.models import Dislike, PlayEvent, User
+
+    me, other = env["admin"], await add_user("other")
+    ref = "file:test:123"
+    async with session_scope() as s:
+        s.add(Dislike(user_id=me, ref=ref, source="app", created_at=NOW))
+        for uid, artist in ((me, "First"), (other, "Second")):
+            s.add(PlayEvent(user_id=uid, event_id="play", kind="start", ref=ref, ts=NOW, received_at=NOW,
+                            client="pwa", track_metadata={"artist_credit": artist}))
+        await s.flush()
+        p = await build_profile(s, await s.get(User, me), now=NOW, model=model)
+    first, second = new_track(1), new_track(2)
+    first.artist, second.artist = "First", "Second"
+    assert build.score(build.Cand(first), {}, p) < build.score(build.Cand(second), {}, p)
+
+
 async def test_profile_weights_and_decay(env) -> None:
     """M4 (2026-10-23): ♥ +1, finish +2, skip before 30 s −1, a later skip up to +2 by how much was heard,
     «Не нравится» −5, an own download 0; half the weight in 30 days; a ♥ that an import set is not the user's."""
@@ -225,8 +284,7 @@ async def test_profile_weights_and_decay(env) -> None:
     }  # nd6: the import's ♥, a mix's download
     assert p.tracks["nd:nd4"].liked and p.tracks["nd:nd4"].downloaded and p.tracks["nd:nd7"].liked
     assert p.find(ref="dz:1") is p.tracks["nd:nd1"]  # known by its catalog id too
-    # nd2 and nd4 tie at 1.0: the profile's order (events first)
-    assert [t.nd_song_id for t in p.seeds(8)] == ["nd1", "nd8", "nd2", "nd4", "nd7"]
+    assert {t.nd_song_id for t in p.seeds(8)} == {"nd1", "nd8", "nd2", "nd4", "nd7"}
     assert p.disliked(ref=None, nd_song_id="nd5", artist="x", artist_ref=None)
 
 

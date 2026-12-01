@@ -124,29 +124,24 @@ class V2Profile(Profile):
         return not (any(t.score > 0 or t.liked or t.downloaded or t.album_liked for t in self.tracks.values()) or
                     any(st.liked for st in self.favorite_states.values()) or self.picked_artists)
 
-    def seeds(self, n: int, max_per_artist: int = 2) -> list[TasteTrack]:
-        from app.mixes.taste_select import select_profile_seeds
-        return select_profile_seeds(self, n, max_per_artist)
-
-    def top_artists(self, n: int) -> list[str]:
-        from app.mixes.taste_select import top_artists
-        return top_artists(self, n)
-
     def disliked(self, *, ref, nd_song_id, artist, artist_ref) -> bool:
         t = self.find(ref=ref, nd_song_id=nd_song_id)
         return bool(t and t.key in self.explicit_negative_keys) or super().disliked(
             ref=ref, nd_song_id=nd_song_id, artist=artist, artist_ref=artist_ref)
 
     def positive_weights(self) -> dict[str, float]:
-        return {k: t.score for k, t in sorted(self.tracks.items()) if t.score >= 1}
+        return {k: w for k, t in self.tracks.items() if (w := self.audio_weight(t)) >= 1}
 
     def negative_keys(self) -> set[str]:
         return self.explicit_negative_keys | {k for k, t in self.tracks.items() if t.negative >= 2}
 
     def active_seed_pool(self) -> list[TasteTrack]:
-        return sorted((t for t in self.tracks.values() if t.score >= 1 and t.positive_age is not None and
-                       t.positive_age <= 30 and not self.disliked(ref=t.ref, nd_song_id=t.nd_song_id,
-                           artist=t.artist, artist_ref=None)), key=lambda t: (-t.score, t.key))
+        return sorted((t for t in self.tracks.values()
+                       if ((t.score >= 0 and (t.liked or t.album_liked)) or
+                           (t.score >= 1 and t.positive_age is not None and t.positive_age <= 30))
+                       and not self.disliked(ref=t.ref, nd_song_id=t.nd_song_id, artist=t.artist,
+                                             artist_ref=t.track.artist_ref if t.track else None)),
+                      key=lambda t: (-t.score, t.key))
 
     @property
     def has_recent_positive(self) -> bool:
@@ -222,7 +217,13 @@ def _calculate(snapshot, *, now, timezone, mode, experiment, version="v2", trace
     # A verified pair on a playback event must also unify ref-only/ND-only favorite
     # decisions: the ledger helper intentionally consumes only like/unlike rows.
     pairs = {(e.ref, e.nd_song_id) for e in events if e.target_type == "track" and e.ref and e.nd_song_id}
+    pairs.update((d.ref, d.nd_song_id) for d in snapshot.dislikes if d.ref and d.nd_song_id and
+                 (not d.at or utc(d.at) <= now))
     subjects.extend(Subject("track", (f"ref:{ref}", f"nd:{nd}"), ref, nd) for ref, nd in sorted(pairs))
+    # /plays/events accepts an ND artist id; /api/dislikes returns (and removes) it as an nd: ref.
+    nd_artists = {e.nd_artist_id for e in snapshot.events if e.user_id == snapshot.user_id and
+                  e.target_type == "artist" and e.nd_artist_id}
+    subjects.extend(Subject("artist", (f"nd:{nd}", f"ref:nd:{nd}"), nd_id=nd) for nd in nd_artists)
     index = AliasIndex(events, subjects)
     state = fold(events, subjects, now)
     p = V2Profile(snapshot.user_id, now, timezone=timezone, favorite_states=state, limitations=snapshot.limitations)
@@ -432,19 +433,25 @@ def _calculate(snapshot, *, now, timezone, mode, experiment, version="v2", trace
                                               e.context, e.client, note=None if w else
                                               "старше 3 лет" if e.ts < cutoff else "w < 0.01"))
     for d in snapshot.dislikes:
+        if d.at and utc(d.at) > now:
+            continue
         if d.artist_ref:
             key = index.root(("artist", f"ref:{d.artist_ref}"))
             if key not in journalled:
                 p.disliked_artist_refs.add(d.artist_ref)
-                if d.artist:
-                    p.disliked_artists.add(artist_key(d.artist))
+            if d.artist_ref in p.disliked_artist_refs and d.artist:
+                p.disliked_artists.add(artist_key(d.artist))
         else:
-            aliases = [f"ref:{d.ref}"] if d.ref else [f"nd:{d.nd_song_id}"]
-            if index.root(("track", aliases[0])) in journalled:
+            key = index.root(("track", f"ref:{d.ref}" if d.ref else f"nd:{d.nd_song_id}"))
+            if key in journalled and (key not in explicit or explicit[key].kind != "dislike"):
                 continue
             t = get_track(d.ref, d.nd_song_id)
             if not t:
                 continue
+            # Older /api/dislikes journal entries kept the IDs but the current row kept the names.
+            t.artist, t.title = t.artist or d.artist, t.title or d.title
+            if t.key in p.explicit_negative_keys:
+                continue  # metadata only; never count the same decision twice
             p.explicit_negative_keys.add(t.key)
             p.disliked_ids.update(k for k in (t.ref, f"nd:{t.nd_song_id}" if t.nd_song_id else None) if k)
             t.negative += 5 * weight(utc(d.at) if d.at else now)
@@ -453,8 +460,6 @@ def _calculate(snapshot, *, now, timezone, mode, experiment, version="v2", trace
                 w = weight(at)
                 trace.add(t.key, Contribution("dislike_legacy", at, None, "N", -5.0, clock.age(at), w, 5 * w,
                                               note=None if w else "старше 3 лет" if at < cutoff else "w < 0.01"))
-            if not t.artist:
-                t.artist, t.title = d.artist, d.title
 
     artist_pos, artist_neg = defaultdict(float), defaultdict(float)
     for t in p.tracks.values():
@@ -479,7 +484,7 @@ def _calculate(snapshot, *, now, timezone, mode, experiment, version="v2", trace
             p.artists[a] = p.artists.get(a, 0) + (1 if st.target_type == "artist" else .5) * weight(st.since)
     if trace is not None:
         _ignored(trace, snapshot, p, now)
-    p.evidence = sum(max(t.score, 0) for t in p.tracks.values())
+    p.evidence = sum(max(p.audio_weight(t), 0) for t in p.tracks.values())
     p.maturity = min(1.0, p.evidence / 20)
     p.picked_artists = list(snapshot.picked_artists)
     return p

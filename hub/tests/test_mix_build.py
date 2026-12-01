@@ -288,14 +288,17 @@ async def test_build_with_sound(db, monkeypatch: pytest.MonkeyPatch, respx_mock:
     monkeypatch.setenv("MIX_POLL_S", "0")
     get_settings.cache_clear()
     monkeypatch.setattr(svc, "deezer", FakeDeezer())
-    p = profile(known(1, "Свой", played_days_ago=20))
+    rejected = TasteTrack(key="dz:9000", ref="dz:9000", artist="Не моё", title="Мимо", score=2)
+    p = profile(known(1, "Свой", played_days_ago=20), rejected)
+    p.disliked_ids.add(rejected.ref)
     calls = {"similarity": 0}
 
     def similarity(request):
         calls["similarity"] += 1
         body = json.loads(request.content)
         if calls["similarity"] == 1:
-            return httpx.Response(200, json={"model": "m", "results": [], "missing": body["candidates"]})
+            assert any(w["key"] == rejected.key and w["weight"] < 0 for w in body["profile"])
+            return httpx.Response(200, json={"model": "m", "results": [], "missing": [*body["candidates"], rejected.key]})
         return httpx.Response(200, json={"model": "m", "missing": [], "results": [
             {"key": k, "pos": 0, "neg": 0, "score": 0.9 if k == "dz:2002" else 0.0, "nearest": [], "nearest_neg": None}
             for k in body["candidates"]]})
@@ -308,6 +311,7 @@ async def test_build_with_sound(db, monkeypatch: pytest.MonkeyPatch, respx_mock:
 
     sent = [x for c in embed.calls for x in json.loads(c.request.content)["items"]]
     assert {"key": "dz:2002", "url": "https://preview.test/p.mp3"} in sent
+    assert {"key": rejected.key, "url": "https://preview.test/p.mp3"} in sent
     assert calls["similarity"] == 2 and built.stats["embedder"]["scored"] == 3
     assert built.active[0].track.ref == "dz:2002" and built.active[0].sim == 0.9
 

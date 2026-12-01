@@ -182,6 +182,35 @@ def test_explicit_dislike_survives_age_and_unjournalled_state_is_supported():
     assert not p.negative_keys() and p.tracks["dz:1"].score == 0
 
 
+def test_audio_profile_keeps_saved_likes_and_a_dislike_overrides_past_finishes():
+    old = NOW - timedelta(days=90)
+    rows = [event("saved", "like", old, ref="dz:saved"), event("unsaved", "like", old, ref="dz:unsaved"),
+            event("removed", "unlike", ref="dz:unsaved"), event("reject", "dislike")]
+    rows.extend(event(str(i), at=NOW - timedelta(seconds=i + 1)) for i in range(20))
+    p = profile(*rows)
+    assert p.tracks["dz:saved"].score < 1 and p.tracks["dz:1"].score > 0
+    assert p.positive_weights() == {"dz:saved": 1}
+    assert p.vector_profile()["dz:1"] < 0 and p.negative_keys() == {"dz:1"}
+    assert p.evidence == 1 and p.maturity > 0  # the saved favorite still influences audio ranking
+
+
+def test_old_dislike_journal_recovers_track_and_artist_names_without_double_counting():
+    p = profile(event("track", "dislike", ref=None, nd_song_id="song"),
+                event("artist", "dislike", ref="dz:artist", target_type="artist"),
+                dislikes=(DislikedTarget("file:p:1", "song", artist="Band", title="Song", at=NOW),
+                          DislikedTarget(artist_ref="dz:artist", artist="Other Band", at=NOW)))
+    t = p.find(ref="file:p:1")
+    assert (t.artist, t.title, t.score) == ("Band", "Song", -5)
+    assert p.disliked(ref="hm:99", nd_song_id=None, artist="Other Band", artist_ref=None)
+
+
+def test_nd_artist_dislike_can_be_removed_by_its_returned_ref():
+    p = profile(event("ban", "dislike", ref=None, target_type="artist", nd_artist_id="a", target_data={"name": "Band"}),
+                event("undo", "undislike", ref="nd:a", target_type="artist", at=NOW + timedelta(seconds=1)),
+                now=NOW + timedelta(seconds=1))
+    assert not p.disliked(ref="file:test:1", nd_song_id=None, artist="Band", artist_ref="nd:a")
+
+
 def test_debug_dislike_does_not_leak_back_through_legacy_current_row():
     p = profile(event("debug", "dislike", client="app/2-debug"),
                 dislikes=(DislikedTarget(ref="dz:1", at=NOW),))
@@ -194,14 +223,14 @@ def test_short_completed_track_is_heard_but_incomplete_short_finish_is_not():
     assert p.tracks["dz:1"].heard30 and not p.tracks["dz:bad"].heard30
 
 
-def test_album_and_artist_likes_contribute_only_to_artist_and_album_stash():
+def test_album_like_can_seed_without_fabricating_track_score():
     p = profile(event("album", "like", ref="dz:album", target_type="album", target_data={"artist": "Artist"}),
                 event("artist", "like", ref="dz:artist", target_type="artist", target_data={"name": "Artist"}),
                 metadata=(TrackMetadata("dz:track", "song", "Artist", "Title", 200, "dz:album"),))
     t = p.tracks["nd:song"]
     assert t.album_liked and t.familiar and not t.liked and t.score == t.positive_raw == 0
     assert p.artists[artist_key("Artist")] == 1.5
-    assert p.maturity == 0 and p.active_seed_pool() == []
+    assert p.maturity == 0 and p.active_seed_pool() == [t]
     assert not p.empty and {st.target_type for st in p.favorite_states.values() if st.liked} == {"album", "artist"}
 
 

@@ -308,9 +308,13 @@ async def record_events(s: AsyncSession, user_id: int, raw: Iterable[Any], now: 
         if e.kind in PLAY_KINDS and nd and e.client != "navidrome":
             await _drop_scrobbles_near(s, user_id, PlayEvent(**values))
         if e.kind == "dislike":
+            from app.favorites import subject_data
+
+            data = subject_data(e.target_data)
             await add_dislike(s, user_id, ref=ref if e.target_type == "track" else None, nd_song_id=nd,
                               artist_ref=(ref or f"nd:{e.nd_artist_id}") if e.target_type == "artist" else None,
-                              artist=(e.target_data or {}).get("name") if e.target_type == "artist" else None,
+                              artist=data.get("name" if e.target_type == "artist" else "artist"),
+                              title=data.get("title") if e.target_type == "track" else None,
                               source=dislike_source(e.client), complete=False)
         elif e.kind == "undislike":
             await remove_dislikes(s, user_id, ref=ref if e.target_type == "track" else None, nd_song_id=nd,
@@ -403,11 +407,12 @@ async def remove_dislikes(s: AsyncSession, user_id: int, *, ref: str | None = No
 
 
 async def dislike_event(s: AsyncSession, user_id: int, kind: str, *, ref: str | None, nd_song_id: str | None,
-                        client: str, context: str | None = None, target_type: str = "track") -> None:
+                        client: str, context: str | None = None, target_type: str = "track",
+                        target_data: dict[str, Any] | None = None) -> None:
     """The `dislike`/`undislike` event of a track marked through `/api/dislikes` (the history keeps it too)."""
     await s.execute(sqlite_insert(PlayEvent).values(
         user_id=user_id, event_id=f"hub:{uuid.uuid4().hex}", ts=utcnow(), kind=kind, ref=ref, nd_song_id=nd_song_id,
-        context=context, client=client, received_at=utcnow(), target_type=target_type))
+        context=context, client=client, received_at=utcnow(), target_type=target_type, target_data=target_data))
 
 
 # --- Navidrome scrobbles ---------------------------------------------------------------------------------------

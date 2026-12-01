@@ -15,6 +15,7 @@ from app.mixes import embedder
 from app.mixes.build import FAVORITE_REST_DAYS, GENERATOR_TITLES, RECENT_DAYS, STASH_REST_DAYS
 from app.mixes.taste import Profile, TasteTrack, artist_key
 from app.mixes.taste_math import Contribution, Trace, V2Profile, calculate_baseline, calculate_profile, saturation
+from app.mixes.taste_select import cold_artists, onboarding_reserve
 from app.mixes.taste_snapshot import load_snapshot
 from app.models import User
 
@@ -138,12 +139,7 @@ async def summary(s: AsyncSession, user: User, model: str | None, now: datetime)
     n = min(8, max(0, cfg.seeds))
     selected = p.seeds(n) if v2 else p.seeds(cfg.seeds)
     facet_of = facet_index(found)
-    onboarding = list(p.picked_artists)
-    if v2 and not p.has_recent_positive:
-        onboarding += [{"ref": st.ref, "name": (st.data or {}).get("name", "")}
-                       for st in sorted(p.favorite_states.values(), key=lambda x: (x.target_type, x.key))
-                       if st.target_type == "artist" and st.liked and st.ref and st.ref.startswith("dz:")]
-    onboarding = list({a["ref"]: a for a in onboarding if a.get("ref")}.values())[:n]
+    onboarding = cold_artists(p, n)
     liked_a = liked_artists(p)
     artists = sorted(p.artists.items(), key=lambda x: (-x[1], x[0]))[:50]
     return {
@@ -161,7 +157,7 @@ async def summary(s: AsyncSession, user: User, model: str | None, now: datetime)
         "facets": facet_list, "embedder": state,
         "seeds_today": [{**name_of[t.key].out(), "key": t.key, "s": t.score, "facet_id": facet_of.get(t.key)}
                         for t in selected],
-        "onboarding_reserve": round((1 - p.maturity) * n) if v2 else 0,
+        "onboarding_reserve": onboarding_reserve(p, n, selected) if v2 else 0,
         "onboarding_artists": onboarding, "seeds_note": SEEDS_NOTE,
         "top_artists": [{"key": a, "name": p.artist_names.get(a, a), "score": sc,
                          "listens": p.artist_listens.get(a, 0), "liked": a in liked_a,

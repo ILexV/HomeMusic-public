@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import cached_property
@@ -27,8 +28,8 @@ from app.catalog.models import CatalogTrack, split_ref
 from app.library.owned import quiet
 from app.matching.normalize import fingerprint, normalize_artist
 from app.mixes.embedder import song_key
-from app.mixes.taste_snapshot import PLAYBACK_KINDS, TasteEvent, playback_attempts
-from app.models import Dislike, DownloadItem, MixSettings, Track, User, utcnow
+from app.mixes.taste_snapshot import PLAYBACK_KINDS, TasteEvent, load_dislikes, playback_attempts
+from app.models import DownloadItem, MixSettings, Track, User, utcnow
 from app.plays import Ids, user_events
 
 if TYPE_CHECKING:
@@ -112,6 +113,12 @@ class Profile:
     favorite_states: dict[tuple[str, str], State] = field(default_factory=dict)
 
     @cached_property
+    def artist_track_dislikes(self) -> Counter[str]:
+        """Active rejections of distinct tracks, not a count of clicks or verified aliases."""
+        keys = {self.by_id[k] for k in self.disliked_ids if k in self.by_id}
+        return Counter(a for k in keys if (a := artist_key(self.tracks[k].artist)))
+
+    @cached_property
     def preferred_artists(self) -> tuple[set[str], set[str]]:
         """Index explicit artist evidence once per loaded profile; a mere metadata row isn't evidence."""
         names, refs = set(), set()
@@ -155,30 +162,23 @@ class Profile:
     def empty(self) -> bool:
         return not any(t.score > 0 or t.liked or t.downloaded for t in self.tracks.values()) and not self.picked_artists
 
-    def top_artists(self, n: int) -> list[str]:
-        return [a for a, sc in sorted(self.artists.items(), key=lambda x: -x[1]) if sc > 0][:n]
+    def audio_weight(self, t: TasteTrack) -> float:
+        """A current track decision outlives its decaying event and takes precedence over passive plays."""
+        if self.disliked_ids and (t.key in self.disliked_ids or t.ref in self.disliked_ids
+                                  or (t.nd_song_id and song_key(t.nd_song_id) in self.disliked_ids)):
+            return W_DISLIKE
+        if ((self.disliked_artists and artist_key(t.artist) in self.disliked_artists)
+                or (t.track and t.track.artist_ref in self.disliked_artist_refs)):
+            return min(t.score, 0)
+        return max(W_LIKE, t.score) if t.liked and t.score >= 0 else t.score
 
     def vector_profile(self) -> dict[str, float]:
         """Track key -> score for the embedder's weighted centers (positive and negative)."""
-        return {k: round(t.score, 4) for k, t in self.tracks.items() if abs(t.score) > 1e-3}
+        return {k: round(w, 4) for k, t in self.tracks.items() if abs(w := self.audio_weight(t)) > 1e-3}
 
     def seeds(self, n: int, max_per_artist: int = 2) -> list[TasteTrack]:
-        since = self.now - timedelta(days=SEED_DAYS)
-        recent = sorted((t for t in self.tracks.values() if t.score > 0 and t.last_event and t.last_event >= since),
-                        key=lambda t: -t.score)
-        pool = recent or sorted((t for t in self.tracks.values() if (t.liked or t.downloaded) and t.score >= 0),
-                                key=lambda t: t.last_event or datetime.min, reverse=True)
-        out: list[TasteTrack] = []
-        per: dict[str, int] = {}
-        for t in pool:
-            a = artist_key(t.artist)
-            if not t.artist or not t.title or per.get(a, 0) >= max_per_artist:
-                continue
-            per[a] = per.get(a, 0) + 1
-            out.append(t)
-            if len(out) >= n:
-                break
-        return out
+        from app.mixes.taste_select import select_profile_seeds
+        return select_profile_seeds(self, n, max_per_artist)
 
 
 class _Builder:
@@ -256,8 +256,11 @@ async def build_profile(s: AsyncSession, user: User, now: datetime | None = None
     favorites = p.favorite_states = await snapshot(s, user.id, now, available_only=True)
     late_skips: list[tuple[TasteTrack, float, float]] = []  # skips after 30 s without the length in the event
 
-    events = [TasteEvent.from_row(e) for e in await user_events(s, user.id, HISTORY_DAYS, kinds=PLAYBACK_KINDS, now=now)
-              if e.received_at <= now and not test_traffic(e.client) and (e.target_data or {}).get("provenance") != "import"]
+    history = await user_events(s, user.id, HISTORY_DAYS, kinds=(*PLAYBACK_KINDS, "dislike"), now=now)
+    dislikes = await load_dislikes(s, user.id, now, history)
+    events = [TasteEvent.from_row(e) for e in history if e.kind != "dislike" and e.received_at <= now
+              and not test_traffic(e.client) and (e.target_data or {}).get("provenance") != "import"]
+    del history
     await b.ids.prime([(e.ref, e.nd_song_id) for e in events] +
                       [(x.ref, x.nd_id) for x in favorites.values() if x.target_type == "track"])
     for attempt in playback_attempts(events, AliasIndex(events).key):
@@ -311,16 +314,16 @@ async def build_profile(s: AsyncSession, user: User, now: datetime | None = None
         t.downloaded = True  # no weight of its own (M4)
         t.last_event = max(filter(None, [t.last_event, item.created_at]), default=None)
 
-    for d in (await s.execute(select(Dislike).where(Dislike.user_id == user.id, Dislike.created_at <= now))).scalars():
+    for d in dislikes:
         if d.artist_ref:
             p.disliked_artist_refs.add(d.artist_ref)
             if d.artist:
                 p.disliked_artists.add(artist_key(d.artist))
             continue
-        p.disliked_ids.update(k for k in (d.ref, song_key(d.nd_song_id) if d.nd_song_id else None) if k)
         t = await b.track(d.ref, d.nd_song_id)
         if t is not None:
-            t.score += W_DISLIKE * decay(d.created_at, now)
+            p.disliked_ids.update(k for k in (d.ref, t.ref, song_key(t.nd_song_id) if t.nd_song_id else None) if k)
+            t.score += W_DISLIKE * decay(d.at, now)
             t.artist, t.title = t.artist or d.artist or "", t.title or d.title or ""
             b._index(t)
 

@@ -94,7 +94,6 @@ def test_facet_seeds_are_daily_deterministic_cover_minority_and_limit_artists():
     assert max(Counter(t.artist for t in selected).values()) <= 2
     p.tracks = dict(reversed(list(p.tracks.items())))
     assert [t.key for t in selected] == [t.key for t in p.seeds(8)]
-    assert artist_key(tracks[12].artist) in p.top_artists(2)
     p.now += timedelta(days=1)
     assert [t.key for t in selected] != [t.key for t in p.seeds(8)]
 
@@ -109,25 +108,77 @@ def test_fallback_is_blocked_by_recent_positive_even_below_score_or_missing_name
     weak.positive_age = 31
     assert [t.key for t in p.seeds(8)] == [saved.key]
     saved.score = -3
-    assert [t.key for t in p.seeds(8)] == [saved.key]
+    assert not p.seeds(8)  # a download must not reintroduce a net-negative song
 
 
-async def test_cold_start_reserves_onboarding_and_redistributes_empty_slots(monkeypatch):
+@pytest.mark.parametrize("make", [profile, vp], ids=["v1", "v2"])
+async def test_old_likes_reach_personal_radio_and_related_sources_across_days(monkeypatch, make):
+    # Repeated listening of one artist and its neighbours, many different artists saved long ago.
+    recent = [seed_track(i, "Recent" if i < 20 else f"Recent{i}", score=10) for i in range(30)]
+    for t in recent:
+        t.last_event = NOW
+    saved = [seed_track(100 + i, f"Saved{i}", score=.2, age=60) for i in range(16)]
+    for t in saved:
+        t.liked, t.last_event = True, NOW - timedelta(days=60)
+    for t in recent + saved:
+        t.track.artist_ref = f"dz:{t.artist}"
+    p = make(*(recent + saved))
+    p.disliked_artist_refs.add(saved[0].track.artist_ref)
+    saved[1].liked = False
+    blocked = {saved[0].artist, saved[1].artist}
+
+    # Each provider returns its own neighbourhood; observe candidates, not just seed statistics.
+    async def radio(a):
+        return [tr(f"radio-{a}", a)]
+
+    async def lastfm(a):
+        return [f"Neighbour of {a}"]
+
+    async def top(a, limit):
+        return [tr(f"top-{a}", a)]
+
+    async def albums(a):
+        return [SimpleNamespace(id=a, release_date=p.now.date())]
+
+    dz = SimpleNamespace(get_artist_radio=radio, get_artist_related=AsyncMock(return_value=[]),
+                         get_artist_top=top, get_artist_albums=albums,
+                         get_album=AsyncMock(side_effect=lambda a: SimpleNamespace(tracks=[tr(f"new-{a}", a)])))
+    monkeypatch.setattr(build.svc, "deezer", dz)
+    monkeypatch.setattr(build.sources, "lastfm_configured", lambda: True)
+    monkeypatch.setattr(build.sources, "lastfm_similar_artists", lastfm)
+    monkeypatch.setattr(build, "artist_by_name", AsyncMock(side_effect=lambda name: f"dz:{name}"))
+    radio_days = []
+    for _ in range(6):
+        seeds = await taste_select.seeds(p, 8)
+        artists = {t.artist for t in seeds}
+        assert len(artists) == 8 and not artists & blocked
+        assert sum(t.liked for t in seeds) >= 4
+        gens = wave.generators(p, None, None, seeds)  # personal Wave uses the daily mix's candidate generators
+        radios = {t.artist for t in await gens["deezer_radio"]()}
+        related = {t.artist.removeprefix("Neighbour of ") for t in await gens["similar_artists"]()}
+        releases = {t.artist for t in await gens["new_releases"]()}
+        assert len(radios | related) == 6 and radios | related <= artists
+        assert releases == artists
+        radio_days.append(radios)
+        p.now += timedelta(days=1)
+    assert len(set.union(*radio_days)) > 3
+
+
+@pytest.mark.parametrize("maturity", [0, .5])
+async def test_cold_start_reserves_onboarding_and_redistributes_empty_slots(monkeypatch, maturity):
     own = [seed_track(i) for i in range(8)]
-    cold = [seed_track(100 + i) for i in range(8)]
-    p = vp(*own, maturity=.5)
-    p.picked_artists = [{"ref": "dz:artist", "name": "Cold"}]
-
-    async def cold_seeds(p, n):
-        return cold[:n]
-    monkeypatch.setattr(build, "cold_seeds", cold_seeds)
+    p = vp(*own, maturity=maturity)
+    picked = [{"ref": f"dz:{100 + i}", "name": f"A{100 + i}"} for i in range(8)]
+    p.picked_artists = picked
+    dz = SimpleNamespace(get_artist_top=AsyncMock(side_effect=lambda a, limit: [tr(a)]))
+    monkeypatch.setattr(build.svc, "deezer", dz)
     result = await taste_select.seeds(p, 8)
     assert len(result) == 8 and len([t for t in result if t.key.startswith("dz:10")]) == 4
     p.picked_artists = []
-    assert len(await taste_select.seeds(p, 8)) == 8
+    assert {t.key for t in await taste_select.seeds(p, 8)} == {t.key for t in own}
     p = vp(maturity=0)
-    p.picked_artists = [{"ref": "dz:artist", "name": "Cold"}]
-    assert len(await taste_select.seeds(p, 8)) == 8
+    p.picked_artists = picked
+    assert {t.key for t in await taste_select.seeds(p, 8)} == {a["ref"] for a in picked}
 
 
 async def test_saved_album_and_own_artist_can_seed_without_fabricated_track_scores(monkeypatch):
@@ -142,10 +193,8 @@ async def test_saved_album_and_own_artist_can_seed_without_fabricated_track_scor
     own.target_type = "artist"
     p.favorite_states = fold([own])
 
-    async def cold(p, n):
-        assert p.picked_artists == [{"ref": "dz:artist", "name": "Own artist"}]
-        return [seed_track(2)]
-    monkeypatch.setattr(build, "cold_seeds", cold)
+    dz = SimpleNamespace(get_artist_top=AsyncMock(return_value=[tr(2, "Own artist")]))
+    monkeypatch.setattr(build.svc, "deezer", dz)
     assert [t.key for t in await taste_select.seeds(p, 8)] == ["dz:2"]
     assert not p.tracks and not p.picked_artists
 

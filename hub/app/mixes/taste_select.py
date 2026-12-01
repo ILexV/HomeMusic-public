@@ -5,12 +5,11 @@ import hashlib
 import math
 import random
 from collections import Counter
-from dataclasses import replace
-from datetime import UTC
+from datetime import UTC, timedelta
 from zoneinfo import ZoneInfo
 
 from app.mixes import embedder
-from app.mixes.taste import TasteTrack, artist_key
+from app.mixes.taste import SEED_DAYS, Profile, TasteTrack, artist_key
 from app.mixes.taste_math import V2Profile
 
 
@@ -67,79 +66,117 @@ def facet_names(p: V2Profile) -> list[dict]:
         counts = Counter()
         for key in facet.members:
             if (t := p.tracks.get(key)) and t.artist:
-                counts[artist_key(t.artist)] += max(t.score, 0)
+                counts[artist_key(t.artist)] += p.audio_weight(t)
         names = [p.artist_names.get(key, key) for key, _ in sorted(counts.items(), key=lambda x: (-x[1], x[0]))[:2]]
         result.append({"id": facet.id, "weight": facet.weight, "artists": names, "members": facet.members})
     return result
 
 
-def top_artists(p: V2Profile, n: int) -> list[str]:
-    out = []
-    for facet in sorted(facet_names(p), key=lambda x: (-x["weight"], x["id"])):
-        if facet["weight"] < .15:
-            continue
-        for name in facet["artists"]:
-            key = artist_key(name)
-            if key not in out and key not in p.disliked_artists:
-                out.append(key)
-                break
-    for key, score in sorted(p.artists.items(), key=lambda x: (-x[1], x[0])):
-        if score > 0 and key not in out and key not in p.disliked_artists:
-            out.append(key)
-    return out[:n]
+def _day(p: Profile):
+    if isinstance(p, V2Profile):
+        return p.now.replace(tzinfo=UTC).astimezone(ZoneInfo(p.timezone)).date()
+    from app.mixes.build import local_now
+    return local_now(p.now).date()
 
 
-def select_profile_seeds(p: V2Profile, n: int, max_per_artist: int = 2) -> list[TasteTrack]:
-    """Weighted sampling without replacement, with significant facets represented before redistribution."""
+def cold_artists(p: Profile, n: int) -> list[dict]:
+    artists = {a["ref"]: a for a in p.picked_artists if a.get("ref")}
+    if isinstance(p, V2Profile):
+        for state in p.favorite_states.values():
+            if state.target_type == "artist" and state.liked and state.ref:
+                artists.setdefault(state.ref, {"ref": state.ref, "name": (state.data or {}).get("name", "")})
+    salt = f"{p.user_id}|{_day(p)}|artist|"
+    return sorted((a for ref, a in artists.items() if ref.startswith("dz:") and ref not in p.disliked_artist_refs
+                   and artist_key(a.get("name")) not in p.disliked_artists),
+                  key=lambda a: hashlib.sha256((salt + a["ref"]).encode()).digest())[:n]
+
+
+def artist_seeds(p: Profile, tracks: list[TasteTrack], n: int) -> list[tuple[str, str | None]]:
+    """The same representative track artists, plus direct artist likes that need no representative song."""
+    pool = {artist_key(t.artist): (t.artist, t.track.artist_ref if t.track else None) for t in tracks if t.artist}
+    if isinstance(p, V2Profile):
+        for state in p.favorite_states.values():
+            if state.target_type == "artist" and state.liked and (name := (state.data or {}).get("name")):
+                pool[artist_key(name)] = (name, state.ref)
+    if not pool:
+        return [(a.get("name", ""), a["ref"]) for a in cold_artists(p, n)]
+    salt = f"{p.user_id}|{_day(p)}|source|"
+    keys = sorted((k for k, (_, ref) in pool.items() if k not in p.disliked_artists and
+                   ref not in p.disliked_artist_refs), key=lambda k: hashlib.sha256((salt + k).encode()).digest())
+    return [pool[k] for k in keys[:n]]
+
+
+def select_profile_seeds(p: Profile, n: int, max_per_artist: int = 2, *, exclude=frozenset()) -> list[TasteTrack]:
+    """Draw from current likes and recent listening. Each artist gets a first turn before a second track."""
     if n <= 0:
         return []
-    pool = p.active_seed_pool()
-    if not pool and not p.has_recent_positive:
-        pool = sorted((t for t in p.tracks.values() if (t.liked or t.downloaded or t.album_liked) and
-                       not p.disliked(ref=t.ref, nd_song_id=t.nd_song_id, artist=t.artist, artist_ref=None)),
-                      key=lambda t: t.key)
-    day = p.now.replace(tzinfo=UTC).astimezone(ZoneInfo(p.timezone)).date().isoformat()
-    salt = hashlib.sha256(f"{p.user_id}|{day}|v2".encode()).digest()
-    rng = random.Random(int.from_bytes(salt, "big"))
-    # One random priority per canonical key keeps selection independent of input order.
-    priorities = {t.key: -math.log(max(rng.random(), 1e-15)) / max(t.score, 1) for t in sorted(pool, key=lambda t: t.key)}
-    ranked = sorted(pool, key=lambda t: (priorities[t.key], t.key))
-    available = {t.key for t in pool}
-    groups = []
-    covered = set()
-    for facet in sorted(facet_names(p), key=lambda f: (-f["weight"], f["id"])):
-        members = set(facet["members"]) & available - covered
-        if members:
-            groups.append((facet["weight"], members, facet["id"]))
-            covered.update(members)
-    if available - covered:
-        missing = available - covered
-        weight = sum(max(t.score, 1) for t in pool if t.key in missing) / max(1, sum(max(t.score, 1) for t in pool))
-        groups.append((weight, missing, "missing"))
-    if not groups:
+
+    def usable(t):
+        return (isinstance(p, V2Profile) or (t.artist and t.title)) and not p.disliked(
+            ref=t.ref, nd_song_id=t.nd_song_id, artist=t.artist, artist_ref=t.track.artist_ref if t.track else None)
+
+    if isinstance(p, V2Profile):
+        pool = p.active_seed_pool()
+    else:
+        since = p.now - timedelta(days=SEED_DAYS)
+        pool = [t for t in p.tracks.values() if ((t.liked and t.score >= 0) or
+                (t.score > 0 and t.last_event and t.last_event >= since)) and usable(t)]
+    if not pool and not (isinstance(p, V2Profile) and p.has_recent_positive):
+        pool = [t for t in p.tracks.values() if t.downloaded and t.score >= 0 and usable(t)]
+    if exclude:
+        pool = [t for t in pool if t.key not in exclude]
+    if not pool:
         return []
-    counts, out, selected = Counter(), [], set()
 
-    def take(members):
-        for t in ranked:
-            a = artist_key(t.artist) if t.artist else f"unknown:{t.key}"
-            if t.key in members and t.key not in selected and counts[a] < max_per_artist:
-                counts[a] += 1
-                selected.add(t.key)
-                out.append(t)
-                return True
-        return False
+    # An album with many tracks should not buy its artist many more lottery tickets.
+    # Its total sampling weight is the strongest eligible track, distributed over its songs.
+    rng = random.Random(f"{p.user_id}|{_day(p)}|seeds")
+    artists = {t.key: artist_key(t.artist) or f"unknown:{t.key}" for t in pool}
+    total, strongest = Counter(), Counter()
+    pool.sort(key=lambda t: t.key)
+    for t in pool:
+        a, w = artists[t.key], max(1.0, t.score)
+        total[a] += w
+        strongest[a] = max(strongest[a], w)
 
+    def priority(t):
+        a = artists[t.key]
+        return -math.log(max(rng.random(), 1e-15)) * total[a] / (strongest[a] * max(1.0, t.score))
+
+    pool.sort(key=priority)
+    available = set(artists)
+    groups = []
+    if isinstance(p, V2Profile) and p.geometry is not None:
+        for facet in sorted(p.geometry.facets, key=lambda f: (-f.weight, f.id)):
+            members = available.intersection(facet.members)
+            if members:
+                groups.append((facet.weight, members))
+                available -= members
+    if available:
+        # Tracks without vectors (including old likes) share slots with the measured facets.
+        missing_share = len({artists[k] for k in available}) / len(total)
+        groups.append((missing_share, available))
+    out, selected, counts = [], set(), Counter()
     allocations = [0] * len(groups)
-    for i, (weight, members, _) in enumerate(groups):
-        if weight >= .15 and len(out) < n and take(members):
-            allocations[i] += 1
-    while len(out) < n:
-        choices = sorted(range(len(groups)), key=lambda i: (-groups[i][0] / (allocations[i] + 1), groups[i][2]))
-        chosen = next((i for i in choices if take(groups[i][1])), None)
-        if chosen is None:
-            break
-        allocations[chosen] += 1
+    liked = [t for t in pool if t.liked or t.album_liked]
+    for cap in range(1, max_per_artist + 1):
+        # A large history of automatic plays is not a substitute for current explicit preferences.
+        # Empty liked/facet slots return to the rest of the pool, never to a repeated artist first.
+        for candidates, target in ((liked, n // 2), (pool, n)):
+            while candidates and len(out) < target:
+                order = sorted(range(len(groups)), key=lambda i: (
+                    not (groups[i][0] >= .15 and not allocations[i]), -groups[i][0] / (allocations[i] + 1)))
+                for i in order:
+                    t = next((t for t in candidates if t.key in groups[i][1] and t.key not in selected and
+                              counts[artists[t.key]] < cap), None)
+                    if t is not None:
+                        allocations[i] += 1
+                        counts[artists[t.key]] += 1
+                        selected.add(t.key)
+                        out.append(t)
+                        break
+                else:
+                    break
     return out
 
 
@@ -161,40 +198,36 @@ async def enrich_selected(p: V2Profile, selected: list[TasteTrack]) -> list[Tast
     return out
 
 
-async def seeds(p: V2Profile, n: int) -> list[TasteTrack]:
+def onboarding_reserve(p: V2Profile, n: int, selected: list[TasteTrack]) -> int:
+    reserve = round((1 - p.maturity) * n)
+    return min(reserve, n // 2) if selected else reserve
+
+
+async def seeds(p: Profile, n: int, *, exclude=frozenset()) -> list[TasteTrack]:
     from app.mixes.build import cold_seeds
 
-    n = min(8, max(0, n))
-    reserve = round((1 - p.maturity) * n)
-    selected = select_profile_seeds(p, n)
-    # Only actually selected profile objects may trigger catalog enrichment.
-    selected = await enrich_selected(p, selected)
-    artists = list(p.picked_artists)
-    if not p.has_recent_positive:
-        # A typed own artist-like is an explicit saved fallback, just like an own
-        # album's locally known songs. No track score/like is fabricated for it.
-        artists += [{"ref": state.ref, "name": (state.data or {}).get("name", "")}
-                    for state in sorted(p.favorite_states.values(), key=lambda x: (x.target_type, x.key))
-                    if state.target_type == "artist" and state.liked and state.ref and state.ref.startswith("dz:")]
-    artists = list({a["ref"]: a for a in artists if a.get("ref")}.values())[:n]
-    cold = await cold_seeds(replace(p, picked_artists=artists), n) if artists else []
+    v2 = isinstance(p, V2Profile)
+    n = min(8, max(0, n)) if v2 else max(0, n)
+    reserve = 0
+    selected = select_profile_seeds(p, n, exclude=exclude)
+    if v2:
+        selected = await enrich_selected(p, selected)
+        reserve = onboarding_reserve(p, n, selected)
+    if not reserve and len(selected) == n:
+        return selected
+    cold = await cold_seeds(p, n, exclude=exclude)
     out, seen, counts = [], set(), Counter()
 
     def append(t):
         a = artist_key(t.artist)
-        if t.key not in seen and counts[a] < 2 and not p.disliked(ref=t.ref, nd_song_id=t.nd_song_id,
-                artist=t.artist, artist_ref=t.track.artist_ref if t.track else None):
+        if t.key not in seen and counts[a] < 2:
             seen.add(t.key)
             counts[a] += 1
             out.append(t)
 
-    for t in cold:
-        if len(out) < reserve:
-            append(t)
-    for t in selected:
-        if len(out) < n:
-            append(t)
-    for t in cold:
-        if len(out) < n:
+    for group, target in ((selected, n - reserve), (cold, n), (selected, n)):
+        for t in group:
+            if len(out) >= target:
+                break
             append(t)
     return out
