@@ -1,0 +1,23 @@
+[package]
+name = "homemusic-mobile"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Phone playtest: one looping track through libmpv, beside a foreground service."
+
+[lib]
+name = "homemusic_mobile"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+libmpv2 = "7"
+log = "0.4"
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Pinned: the Android entry point lives in this slint release.
+slint = { version = "=1.19.0", default-features = false, features = ["compat-1-2", "std", "renderer-software", "backend-android-activity-06"] }
+android_logger = "0.15"
+
+[build-dependencies]
+slint-build = "=1.19.0"

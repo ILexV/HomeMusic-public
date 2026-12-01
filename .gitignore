@@ -32,8 +32,18 @@ design-review/after/
 design-review/shots/
 *.log
 
-# Android app: separate git repo (fork of Tempus), see android/ README
-android/
+# Android app: separate git repo (fork of Tempus), see android/ README.
+# Anchored so a nested directory named android is not ignored.
+/android/
+
+# mobile playtest: build output and the prebuilt libmpv (GPL-3.0-or-later)
+mobile/target/
+mobile/prebuilt/
+mobile/apk/.gradle/
+mobile/apk/build/
+mobile/apk/app/build/
+mobile/apk/app/src/main/jniLibs/
+mobile/apk/local.properties
 
 # Agent instructions and journals are kept out of the public repository
 CLAUDE.md

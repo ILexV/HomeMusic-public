@@ -1,0 +1,48 @@
+import { Button, LineEdit } from "std-widgets.slint";
+
+export component AppWindow inherits Window {
+    in-out property <string> status: "запуск";
+    in-out property <string> position: "0:00 / 0:00";
+    in-out property <bool> paused: false;
+    in-out property <string> address;
+    callback toggle-pause();
+    callback play-url(string);
+
+    title: "HomeMusic";
+    preferred-width: 360px;
+    preferred-height: 640px;
+    background: #161616;
+
+    VerticalLayout {
+        padding: 20px;
+        spacing: 14px;
+        Text {
+            text: "HomeMusic";
+            color: #ffffff;
+            font-size: 22px;
+        }
+        Text {
+            text: root.status;
+            color: #d0d0d0;
+            font-size: 16px;
+            wrap: word-wrap;
+        }
+        Text {
+            text: root.position;
+            color: #ffffff;
+            font-size: 28px;
+        }
+        Button {
+            text: root.paused ? "продолжить" : "пауза";
+            clicked => { root.toggle-pause(); }
+        }
+        LineEdit {
+            text <=> root.address;
+            placeholder-text: "адрес потока";
+        }
+        Button {
+            text: "открыть адрес";
+            clicked => { root.play-url(root.address); }
+        }
+    }
+}
