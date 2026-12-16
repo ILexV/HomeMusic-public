@@ -60,6 +60,44 @@ test('permanent restriction leaves manual playback running and can be removed', 
   await expect(undo).toBeHidden();
 });
 
+test.describe('microphone recognition', () => {
+  test.use({
+    permissions: ['microphone'],
+    viewport: { width: 390, height: 844 },
+  });
+
+  test('keeps the clip local until confirmed, then offers library playback and Wave', async ({ page }) => {
+    const uploads = [];
+    page.on('request', request => {
+      if (request.method() === 'POST' && request.url().endsWith('/api/recognition')) uploads.push(request);
+    });
+    await login(page, 'fuzzy', '/search?tab=files');
+    const record = async () => {
+      await page.getByRole('button', { name: 'Распознать', exact: true }).click();
+      await page.getByRole('button', { name: 'Записать фрагмент' }).click();
+      await expect(page.getByText('Слушаем музыку…')).toBeVisible();
+    };
+    await record();
+    await page.getByRole('button', { name: 'Отмена' }).click();
+    await record();
+    await page.getByRole('button', { name: 'Удалить без отправки' }).click({ timeout: 15_000 });
+    await record();
+    const send = page.getByRole('button', { name: 'Отправить в AudD' });
+    await expect(send).toBeVisible({ timeout: 15_000 });
+    expect(uploads).toHaveLength(0);
+    await send.click();
+    const library = page.getByRole('region', { name: 'В библиотеке' });
+    await expect(library.getByText('Browser tone')).toBeVisible();
+    await expect(page.getByRole('searchbox', { name: 'Поиск' })).toHaveValue('HomeMusic test Browser tone');
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0].headers()['x-homemusic-consent']).toBe('audd');
+    await library.getByRole('button', { name: /Послушать «Browser tone»/ }).click();
+    await expect(library.getByRole('button', { name: 'Пауза' })).toBeVisible();
+    await library.getByRole('button', { name: 'Ещё: «Browser tone»' }).click();
+    await expect(page.getByText('Волна по треку', { exact: true })).toBeVisible();
+  });
+});
+
 test('library search finds a transposition despite a catalog outage', async ({ page }) => {
   await login(page, 'fuzzy', '/search');
   await page.getByRole('searchbox', { name: 'Поиск' }).fill('Browesr tone');

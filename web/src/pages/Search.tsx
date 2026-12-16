@@ -1,18 +1,19 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api, errorMessage, isAbort, peekCache, withQuery } from '../api/client';
 import type { Candidate, LibTrackOut, ProviderSearchOut, SearchOut, SearchTracksOut, TrackOut } from '../api/types';
-import { ArtistBubble, ReleaseCard, TrackRow, listenTrack } from '../components/catalog';
+import { ArtistBubble, ListenButton, ReleaseCard, TrackRow, listenTrack } from '../components/catalog';
 import { TrackMenuButton } from '../components/TrackMenu';
 import { CandidateRow, fileRef } from '../components/candidate';
 import { Icon } from '../components/Icon';
 import { LikeButton } from '../components/LikeButton';
+import { Recognition } from '../components/Recognition';
 import { WaveCard } from '../components/Wave';
 import { Button, Empty, ErrorState, IconButton, Notice, SectionTitle, Segmented, SkeletonRows, Spinner, cx } from '../components/ui';
 import { startDownload } from '../lib/actions';
 import { useHubEvent } from '../lib/events';
 import { fmtDuration } from '../lib/format';
 import { useAsync, useDebounced, useRememberScrollX, type AsyncState } from '../lib/hooks';
-import { extendQueue, markQueued, useListen } from '../lib/listen';
+import { extendQueue, listen, markQueued, useListen } from '../lib/listen';
 import { canPlay, canPlayAll, playList } from '../lib/player';
 import { Link, navigate } from '../lib/router';
 import { MixCard } from './Mix';
@@ -30,9 +31,11 @@ export function SearchPage({ initialQuery, initialTab }: { initialQuery: string;
 
   // Keep the query in the URL so "back" from an artist/album restores the results.
   useEffect(() => {
+    // Recognition can replace both the query and tab. Don't write the old debounced text back.
+    if (q.trim() !== dq) return;
     const target = withQuery('/search', { q: dq, tab: tab === 'catalog' ? undefined : tab });
     if (window.location.hash !== '#' + target) navigate(target, { replace: true });
-  }, [dq, tab]);
+  }, [dq, tab, q]);
 
   // Record the query even if its search results are already cached. Tabs share one history.
   useEffect(() => {
@@ -59,7 +62,10 @@ export function SearchPage({ initialQuery, initialTab }: { initialQuery: string;
   return (
     <div>
       <header className="pt-safe sticky top-0 z-20 bg-bg/95 px-4 pb-3 backdrop-blur">
-        <h1 className="pb-3 pt-4 text-2xl font-bold">Поиск</h1>
+        <div className="flex items-center justify-between gap-2 pb-3 pt-4">
+          <h1 className="text-2xl font-bold">Поиск</h1>
+          <Recognition onMatch={(query) => navigate(withQuery('/search', { q: query }))} />
+        </div>
         <div className="relative">
           <Icon name="search" size={20} className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-dim" />
           <input
@@ -363,6 +369,10 @@ function CatalogResults({ q }: { q: string }) {
 }
 
 function LibraryTrackRow({ t, onPlay }: { t: LibTrackOut; onPlay?: () => void }) {
+  const song = t.nd_song_id && !onPlay ? {
+    ref: `nd:${t.nd_song_id}`, nd_song_id: t.nd_song_id, title: t.title, artist: t.artist,
+    album: t.album ?? undefined, duration_s: t.duration_s,
+  } : undefined;
   const inner = (
     <>
       <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-md bg-accent/10 text-accent">
@@ -388,6 +398,7 @@ function LibraryTrackRow({ t, onPlay }: { t: LibTrackOut; onPlay?: () => void })
       {t.nd_song_id && <TrackMenuButton track={{ title: t.title, artist: t.artist, nd_song_id: t.nd_song_id }} />}
       <LikeButton songId={t.nd_song_id} title={t.title} className={cx('w-10', !onPlay && 'mr-1')} />
       {onPlay && <IconButton icon="play" label={`Слушать «${t.title}»`} onClick={onPlay} className="!text-accent" />}
+      {song && <ListenButton track={song} onListen={() => listen(song)} />}
     </div>
   );
 }

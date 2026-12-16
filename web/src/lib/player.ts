@@ -12,6 +12,7 @@ type Bridge = {
   play?: (songIdsJson: string, index: number) => void;
   playQueue?: (itemsJson: string, index: number) => void;
   playWave?: (waveJson: string) => void;
+  recognize?: () => void;
   pauseNative?: () => void;
   webPlayer?: (visible: boolean) => void;
 };
@@ -37,6 +38,12 @@ export function canPlayAll(): boolean {
 /** The app's player plays «Моя волна» and asks the Hub for its next tracks itself (app 1.6.0+, `playWave`). */
 export function canPlayWave(): boolean {
   return canPlayAll() && typeof bridge()?.playWave === 'function';
+}
+
+/** Native permission and consent UI; the WebView never handles microphone audio. */
+export function nativeRecognition() {
+  const app = bridge();
+  return typeof app?.recognize === 'function' ? () => app.recognize?.() : undefined;
 }
 
 /** Hands a started wave (the answer of `POST /api/wave/start`) to the app's player. Needs `canPlayWave()`. */

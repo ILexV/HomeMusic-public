@@ -74,6 +74,7 @@ def run(root: Path) -> None:
         "LLM_API_KEY": "browser-test", "LLM_BASE_URL": "https://llm.browser.test/v1",
         "EMBEDDER_URL": "", "LASTFM_API_KEY": "", "SMTP_HOST": "",
         "WAVE_WAIT_S": "0.5",
+        "AUDD_API_TOKEN": "browser-test",
         "OUTBOUND_PROXY": "", "OUTBOUND_PROXY_HOSTS": "", "PUBLIC_HUB_URL": "", "PUBLIC_MUSIC_URL": "",
     })
     from app import db
@@ -89,6 +90,9 @@ def run(root: Path) -> None:
     async def lifespan(application):
         with respx.mock(assert_all_called=False, assert_all_mocked=True) as external:
             external.route(host="navidrome.browser.test").mock(side_effect=navidrome)
+            external.post(host="api.audd.io").mock(return_value=httpx.Response(200, json={
+                "status": "success", "result": {"artist": "HomeMusic test", "title": "Browser tone"},
+            }))
             external.get(host="api.deezer.com", path__regex=r"^/genre/\d+/radios$").mock(side_effect=genre_radios)
             # Only the external language model/catalog are scripted; chat history, player and actions use the Hub.
             from tests.test_ai_agent import completion, tool_call

@@ -138,6 +138,7 @@ export function withQuery(path: string, query?: Query): string {
 interface RequestOpts {
   json?: unknown;
   form?: FormData;
+  consentedClip?: Blob;
   signal?: AbortSignal;
 }
 
@@ -150,10 +151,14 @@ export async function request<T>(method: string, path: string, opts: RequestOpts
     body = JSON.stringify(opts.json);
   } else if (opts.form) {
     body = opts.form;
+  } else if (opts.consentedClip) {
+    headers['X-HomeMusic-Consent'] = 'audd';
+    body = opts.consentedClip;
   }
   let res: Response;
   try {
-    res = await fetch(path, { method, headers, body, credentials: 'include', signal: opts.signal });
+    res = await fetch(path, { method, headers, body, credentials: 'include', signal: opts.signal,
+      redirect: opts.consentedClip ? 'error' : 'follow' });
   } catch (e) {
     if ((e as Error).name === 'AbortError') throw e;
     throw new ApiError(0, 'Нет связи с сервером');

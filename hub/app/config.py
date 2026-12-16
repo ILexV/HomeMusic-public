@@ -172,6 +172,7 @@ class Settings(BaseSettings):
     email_daily_limit: int = 450
     email_code_minutes: int = 15
     log_level: str = "INFO"
+    audd_api_token: str = Field(default="", repr=False, exclude=True)
 
     llm_base_url: str = "https://openrouter.ai/api/v1"
     llm_api_key: str = ""

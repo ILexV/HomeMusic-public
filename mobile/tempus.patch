@@ -1,0 +1,2202 @@
+--- a/app/src/androidTestHomemusic/java/com/eddyizm/tempus/service/AutoPlaybackPrivacyTest.kt
++++ b/app/src/androidTestHomemusic/java/com/eddyizm/tempus/service/AutoPlaybackPrivacyTest.kt
+@@ -0,0 +1,48 @@
++package com.eddyizm.tempus.service
++
++import android.net.Uri
++import android.os.Bundle
++import androidx.annotation.OptIn
++import androidx.media3.common.HeartRating
++import androidx.media3.common.MediaItem
++import androidx.media3.common.MediaMetadata
++import androidx.media3.common.util.UnstableApi
++import androidx.test.ext.junit.runners.AndroidJUnit4
++import com.eddyizm.tempus.homemusic.forPrivatePlayback
++import com.eddyizm.tempus.util.Constants
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Test
++import org.junit.runner.RunWith
++
++@OptIn(UnstableApi::class)
++@RunWith(AndroidJUnit4::class)
++class AutoPlaybackPrivacyTest {
++    @Test fun onlyThePlayerGetsTheStreamButControllersStillSeeTheSongAndRating() {
++        val stream = Uri.parse("https://music.example/rest/stream?u=user&t=token&id=s1")
++        val extras = Bundle().apply {
++            putString("uri", stream.toString())
++            putString("coverArtId", "https://hub.example/api/nd/cover/1")
++            putString("type", Constants.MEDIA_TYPE_MUSIC)
++            putString("id", "s1")
++            putInt("duration", 240)
++        }
++        val item = MediaItem.Builder().setMediaId("s1").setUri(stream)
++            .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(stream).setExtras(extras).build())
++            .setMediaMetadata(MediaMetadata.Builder().setTitle("Трек").setUserRating(HeartRating(true))
++                .setArtworkUri(Uri.parse("content://covers/https%3A%2F%2Fhub.example"))
++                .setExtras(extras).build()).build().forPrivatePlayback()
++
++        assertEquals(stream, item.localConfiguration?.uri)
++        val remote = MediaItem.fromBundle(item.toBundle())
++        assertNull(remote.requestMetadata.mediaUri)
++        assertNull(remote.requestMetadata.extras)
++        assertNull(remote.mediaMetadata.artworkUri)
++        assertNull(remote.mediaMetadata.extras?.getString("uri"))
++        assertNull(remote.mediaMetadata.extras?.getString("coverArtId"))
++        assertEquals("s1", remote.mediaMetadata.extras?.getString("id"))
++        assertEquals(Constants.MEDIA_TYPE_MUSIC, remote.mediaMetadata.extras?.getString("type"))
++        assertEquals(240, remote.mediaMetadata.extras?.getInt("duration"))
++        assertEquals(HeartRating(true), remote.mediaMetadata.userRating)
++    }
++}
+--- a/app/src/androidTestHomemusic/java/com/eddyizm/tempus/service/CarPlaybackTest.kt
++++ b/app/src/androidTestHomemusic/java/com/eddyizm/tempus/service/CarPlaybackTest.kt
+@@ -0,0 +1,118 @@
++package com.eddyizm.tempus.service
++
++import android.media.AudioManager
++import android.media.session.MediaController
++import android.os.SystemClock
++import androidx.annotation.OptIn
++import androidx.media3.common.Player
++import androidx.media3.common.util.UnstableApi
++import androidx.media3.exoplayer.ExoPlayer
++import androidx.media3.exoplayer.source.SilenceMediaSource
++import androidx.media3.session.MediaSession
++import androidx.test.core.app.ActivityScenario
++import androidx.test.ext.junit.runners.AndroidJUnit4
++import androidx.test.platform.app.InstrumentationRegistry
++import com.eddyizm.tempus.ui.login.LoginActivity
++import com.eddyizm.tempus.util.FavoriteRegistry
++import org.junit.After
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertTrue
++import org.junit.Before
++import org.junit.Test
++import org.junit.runner.RunWith
++
++/** Silent PCM, real platform transport and focus. Run on an unlocked emulator or test phone. */
++@OptIn(UnstableApi::class)
++@RunWith(AndroidJUnit4::class)
++@Suppress("DEPRECATION") // Legacy focus requests also work on API 24/25.
++class CarPlaybackTest {
++    private val instrumentation = InstrumentationRegistry.getInstrumentation()
++    private val context = instrumentation.targetContext
++    private val audio = context.getSystemService(AudioManager::class.java)
++    private val interruption = AudioManager.OnAudioFocusChangeListener { }
++    private lateinit var foreground: ActivityScenario<LoginActivity>
++    private lateinit var player: ExoPlayer
++    private lateinit var session: MediaSession
++    private lateinit var controls: MediaController.TransportControls
++
++    @Before
++    fun start() {
++        // Target 35+ requires a foreground app for audio focus. The welcome screen
++        // doesn't require credentials and doesn't bind the user's playback queue.
++        foreground = ActivityScenario.launch(LoginActivity::class.java)
++        instrumentation.runOnMainSync {
++            player = ExoPlayer.Builder(context).withPlaybackAudio().build()
++            player.setMediaSources(List(2) { SilenceMediaSource.Factory().setDurationUs(60_000_000).createMediaSource() })
++            player.prepare()
++            session = MediaSession.Builder(context, player).setId("car-interruptions")
++                .setCallback(BaseSessionCallback(context, BaseMediaService())).build()
++            controls = MediaController(context, session.platformToken).transportControls
++        }
++        controls.play()
++        await("platform play") { isPlaying && currentPosition > 0 }
++    }
++
++    @After
++    fun release() {
++        audio.abandonAudioFocus(interruption)
++        instrumentation.runOnMainSync {
++            if (::session.isInitialized) session.release()
++            if (::player.isInitialized) player.release()
++            FavoriteRegistry.onChange = null
++        }
++        if (::foreground.isInitialized) foreground.close()
++    }
++
++    private fun await(description: String, condition: Player.() -> Boolean) {
++        val deadline = SystemClock.elapsedRealtime() + 5_000
++        var done = false
++        do {
++            instrumentation.runOnMainSync { done = player.condition() }
++            if (!done) SystemClock.sleep(20)
++        } while (!done && SystemClock.elapsedRealtime() < deadline)
++        assertTrue(description, done)
++    }
++
++    private fun call() {
++        assertEquals(AudioManager.AUDIOFOCUS_REQUEST_GRANTED,
++            audio.requestAudioFocus(interruption, AudioManager.STREAM_VOICE_CALL, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT))
++        await("temporary focus loss should silence playback without clearing play intent") {
++            !isPlaying && playWhenReady && playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS
++        }
++    }
++
++    @Test
++    fun transientCallResumesButAnExplicitPauseDuringTheCallWins() {
++        call()
++        audio.abandonAudioFocus(interruption)
++        await("call ended") { isPlaying }
++        call()
++        controls.pause()
++        await("pause delivered during suppression") { !playWhenReady }
++        audio.abandonAudioFocus(interruption)
++        await("focus restored, still paused") {
++            playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE && !isPlaying && !playWhenReady
++        }
++    }
++
++    @Test
++    fun navigationMayDuckButDoesNotStopTheSong() {
++        assertEquals(AudioManager.AUDIOFOCUS_REQUEST_GRANTED,
++            audio.requestAudioFocus(interruption, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK))
++        var position = 0L
++        instrumentation.runOnMainSync { position = player.currentPosition }
++        await("navigation prompt") { isPlaying && currentPosition > position + 250 }
++        audio.abandonAudioFocus(interruption)
++        await("navigation ended") { isPlaying && currentPosition > position + 500 }
++    }
++
++    @Test
++    fun platformPreviousNextAndPauseControlThePlayingQueue() {
++        controls.skipToNext()
++        await("next") { isPlaying && currentMediaItemIndex == 1 }
++        controls.skipToPrevious()
++        await("previous") { isPlaying && currentMediaItemIndex == 0 }
++        controls.pause()
++        await("pause") { !isPlaying && !playWhenReady }
++    }
++}
+--- a/app/src/homemusic/AndroidManifest.xml
++++ b/app/src/homemusic/AndroidManifest.xml
+@@ -5,6 +5,8 @@
+     <!-- Stage 4.6: install updates downloaded from the Hub -->
+     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
++    <uses-permission android:name="android.permission.RECORD_AUDIO" />
++    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+ 
+     <application>
+         <!-- Stage 4.4: Android «Поделиться» → Hub (screenshots → assistant, audio → upload form, links → assistant) -->
+--- a/app/src/homemusic/java/com/eddyizm/tempus/service/AutoLibrary.kt
++++ b/app/src/homemusic/java/com/eddyizm/tempus/service/AutoLibrary.kt
+@@ -0,0 +1,227 @@
++package com.eddyizm.tempus.service
++
++import androidx.lifecycle.asFlow
++import androidx.media3.common.util.UnstableApi
++import com.eddyizm.tempus.App
++import com.eddyizm.tempus.R
++import com.eddyizm.tempus.database.AppDatabase
++import com.eddyizm.tempus.homemusic.CatalogFavorites
++import com.eddyizm.tempus.homemusic.HomeIndexSearch
++import com.eddyizm.tempus.homemusic.HomeOffline
++import com.eddyizm.tempus.homemusic.HubClient
++import com.eddyizm.tempus.homemusic.NativeContexts
++import com.eddyizm.tempus.model.Download
++import com.eddyizm.tempus.subsonic.base.ApiResponse
++import com.eddyizm.tempus.subsonic.models.Child
++import com.eddyizm.tempus.subsonic.models.ResponseStatus
++import com.eddyizm.tempus.subsonic.models.SubsonicResponse
++import com.eddyizm.tempus.subsonic.utils.CacheUtil
++import com.eddyizm.tempus.util.DownloadRepair
++import com.eddyizm.tempus.util.FavoriteRegistry
++import com.eddyizm.tempus.util.Preferences
++import kotlinx.coroutines.flow.first
++import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
++import retrofit2.Call
++import java.io.IOException
++import java.util.UUID
++
++/** The history key is the saved server/user pair. The download table, unlike history, is shared. */
++internal data class AutoAccount(
++    val hub: String,
++    val serverId: String,
++    val generation: Long,
++    val music: String,
++    val local: String?,
++) {
++    fun owns(uri: String?, id: String): Boolean {
++        val url = uri?.toHttpUrlOrNull() ?: return false
++        val endpoint = uri.substringBefore('?').substringBeforeLast('/')
++        return (endpoint == "${music.trimEnd('/')}/rest" || local != null && endpoint == "${local.trimEnd('/')}/rest") &&
++            (url.pathSegments.last() == "download" || url.pathSegments.last() == "stream") &&
++            url.queryParameter("u") == hub.substringAfterLast('\n') && url.queryParameter("id") == id
++    }
++
++    companion object {
++        @androidx.annotation.OptIn(UnstableApi::class)
++        fun current(): AutoAccount? {
++            if (!DownloadRepair.isUserAuthenticated()) return null
++            return AutoAccount(CatalogFavorites.currentAccount() ?: return null, Preferences.getServerId() ?: return null,
++                FavoriteRegistry.generation(), Preferences.getServer() ?: return null, Preferences.getLocalAddress())
++        }
++    }
++}
++
++internal sealed interface AutoRow {
++    enum class Section(val label: Int) : AutoRow {
++        ROOT(R.string.app_name), HOME(R.string.aa_home), RECENT(R.string.auto_recent),
++        OFFLINE(R.string.auto_offline), PLAYLISTS(R.string.aa_playlists),
++        WAVE(R.string.homemusic_wave_title), MIX(R.string.homemusic_mix_title), LIKED(R.string.homemusic_liked_songs),
++    }
++
++    class Playlist(val id: String, val name: String) : AutoRow
++    class Song(val queue: List<Child>, val index: Int, val context: String) : AutoRow
++    class More(val parent: AutoRow, val offset: Int) : AutoRow
++}
++
++/** An item id identifies the exact occurrence in the page shown, not a song in the last folder visited. */
++internal class AutoTree(val account: AutoAccount) {
++    private val prefix = "hm:${UUID.randomUUID()}:"
++    private var next = 0L
++    private val issued = LinkedHashMap<String, AutoRow>()
++    private val searches = LinkedHashMap<String, List<AutoRow>>()
++
++    fun issue(row: AutoRow): String {
++        if (row == AutoRow.Section.ROOT) return ROOT
++        if (row is AutoRow.Section) return prefix + row.name
++        if (issued.size >= 16 * AutoPage.MAX) issued.remove(issued.keys.first())
++        return (prefix + next++).also { issued[it] = row }
++    }
++
++    fun find(id: String): AutoRow? = when {
++        id == ROOT -> AutoRow.Section.ROOT
++        !id.startsWith(prefix) -> null
++        else -> issued[id] ?: AutoRow.Section.entries.firstOrNull { it.name == id.removePrefix(prefix) }
++    }
++
++    fun remember(query: String, rows: List<AutoRow>) {
++        if (searches.size >= 4) searches.remove(searches.keys.first())
++        searches[query] = rows
++    }
++
++    fun results(query: String) = searches[query]
++
++    companion object { const val ROOT = "homemusic" }
++}
++
++/** Legacy Auto asks for Int.MAX_VALUE rows at once. Give it a continuation folder, not an oversized Binder reply. */
++internal class AutoPage(private val number: Int, private val size: Int) {
++    fun <T> slice(rows: List<T>, offset: Int = 0): List<T> {
++        if (number < 0 || size <= 0) return emptyList()
++        val start = offset + number.toLong() * size
++        if (start >= rows.size) return emptyList()
++        val end = minOf(rows.size.toLong(), start + minOf(size, MAX)).toInt()
++        return rows.subList(start.toInt(), end)
++    }
++
++    fun <T> children(parent: AutoRow, rows: List<T>, build: (List<T>) -> List<AutoRow>): List<AutoRow> {
++        val offset = (parent as? AutoRow.More)?.offset ?: 0
++        val items = slice(rows, offset)
++        if (items.isEmpty()) return emptyList()
++        val next = offset + number * size + items.size
++        // Keep a page snapshot, not a subList retaining the whole library.
++        if (size > MAX && items.size == MAX && next < rows.size) {
++            return build(items.dropLast(1)) + AutoRow.More((parent as? AutoRow.More)?.parent ?: parent, next - 1)
++        }
++        return build(if (items.size == rows.size) rows else items.toList())
++    }
++
++    companion object {
++        const val MAX = 100
++        val FIRST = AutoPage(0, MAX)
++    }
++}
++
++internal fun offlineMatches(songs: List<Child>, query: String): List<Child> = songs.asSequence().filter {
++    HomeIndexSearch.matches("${it.artist.orEmpty()} ${it.title.orEmpty()} ${it.album.orEmpty()}", query)
++}.take(AutoPage.MAX).toList()
++
++/** Worker-thread reads only. In particular the two Hub launch cards never call wave/start or build a queue. */
++@UnstableApi
++internal class AutoLibrary(private val account: AutoAccount) {
++    private val client get() = App.getSubsonicClientInstance(false)
++
++    suspend fun children(parent: AutoRow, page: AutoPage): List<AutoRow> {
++        val folder = (parent as? AutoRow.More)?.parent ?: parent
++        return when (folder) {
++            AutoRow.Section.ROOT -> page.slice(listOf(AutoRow.Section.HOME, AutoRow.Section.RECENT,
++                AutoRow.Section.OFFLINE, AutoRow.Section.PLAYLISTS))
++            AutoRow.Section.HOME -> page.slice(listOf(AutoRow.Section.WAVE, AutoRow.Section.MIX, AutoRow.Section.LIKED))
++            AutoRow.Section.RECENT -> {
++                val recent = AppDatabase.getInstance().chronologyDao().getLastPlayed(account.serverId, AutoPage.MAX)
++                    .asFlow().first()
++                tracks(parent, page, available(recent), "library")
++            }
++            AutoRow.Section.OFFLINE -> tracks(parent, page, downloads(), "library")
++            AutoRow.Section.LIKED -> tracks(parent, page, liked(), "liked")
++            AutoRow.Section.PLAYLISTS -> page.children(parent, playlists()) { it }
++            is AutoRow.Playlist -> tracks(parent, page, playlist(folder.id), NativeContexts.playlist(folder.id))
++            else -> emptyList()
++        }
++    }
++
++    private fun tracks(parent: AutoRow, page: AutoPage, songs: List<Child>, context: String) =
++        page.children(parent, songs) { queue -> queue.indices.map { AutoRow.Song(queue, it, context) } }
++
++    suspend fun search(raw: String): List<AutoRow> {
++        val query = raw.trim()
++        val section = when (query.lowercase()) {
++            "" -> if (CacheUtil.isConnected()) AutoRow.Section.WAVE else AutoRow.Section.OFFLINE
++            "моя волна", "мою волну", "волна" -> AutoRow.Section.WAVE
++            "микс дня" -> AutoRow.Section.MIX
++            "избранное", "понравившиеся" -> AutoRow.Section.LIKED
++            "недавние" -> AutoRow.Section.RECENT
++            "офлайн", "скачанное" -> AutoRow.Section.OFFLINE
++            else -> null
++        }
++        if (section != null) return when (section) {
++            AutoRow.Section.MIX, AutoRow.Section.WAVE -> listOf(section)
++            else -> children(section, AutoPage.FIRST)
++        }
++        if (query.none(Char::isLetterOrDigit)) return emptyList()
++        val songs = if (!CacheUtil.isConnected()) offlineMatches(downloads(), query) else try {
++            client.searchingClient.search3(query, AutoPage.MAX, 0, 0, 0, 0, 0).read().searchResult3?.songs.orEmpty()
++        } catch (e: IOException) {
++            offlineMatches(downloads(), query).ifEmpty { throw e }
++        }
++        return tracks(AutoRow.Section.ROOT, AutoPage.FIRST, songs, "search")
++    }
++
++    private fun downloads(): List<Download> = AppDatabase.getInstance().downloadDao().allSync.filter {
++        account.owns(it.downloadUri, it.id)
++    }
++
++    private fun available(songs: List<Child>): List<Child> =
++        if (CacheUtil.isConnected()) songs else HomeOffline.onPhone(songs, downloads())
++
++    private fun liked(): List<Child> {
++        if (CacheUtil.isConnected()) {
++            try {
++                return HubClient.withAccountSession(account.hub) {
++                    HubClient.likedSongs().children(HubClient.baseUrl())
++                }
++            } catch (_: IOException) {
++                // Older Hubs may not have /api/nd/liked. Use the same Navidrome fallback as the phone.
++                check(account == AutoAccount.current())
++            }
++        }
++        return try {
++            available(client.albumSongListClient.getStarred2().read().starred2?.songs.orEmpty())
++        } catch (e: IOException) {
++            downloads().filter { FavoriteRegistry.resolve(FavoriteRegistry.Kind.SONG, it.id, it.starred != null) }
++                .ifEmpty { if (CacheUtil.isConnected()) throw e else emptyList() }
++        }
++    }
++
++    private fun playlists(): List<AutoRow.Playlist> = try {
++        client.playlistClient.getPlaylists().read().playlists?.playlists.orEmpty().mapNotNull { playlist ->
++            playlist.name?.let { AutoRow.Playlist(playlist.id, it) }
++        }
++    } catch (e: IOException) {
++        downloads().mapNotNull { song ->
++            val id = song.playlistId ?: return@mapNotNull null
++            AutoRow.Playlist(id, song.playlistName ?: return@mapNotNull null)
++        }.distinctBy { it.id }.ifEmpty { if (CacheUtil.isConnected()) throw e else emptyList() }
++    }
++
++    private fun playlist(id: String): List<Child> = try {
++        available(client.playlistClient.getPlaylist(id).read().playlist?.entries.orEmpty())
++    } catch (e: IOException) {
++        downloads().filter { it.playlistId == id }.ifEmpty { if (CacheUtil.isConnected()) throw e else emptyList() }
++    }
++
++    private fun Call<ApiResponse>.read(): SubsonicResponse {
++        val response = execute()
++        return response.body()?.subsonicResponse?.takeIf { response.isSuccessful && it.status != ResponseStatus.FAILED }
++            ?: throw IOException("Navidrome: ${response.code()}")
++    }
++}
+--- a/app/src/homemusic/java/com/eddyizm/tempus/service/AutoPlayback.kt
++++ b/app/src/homemusic/java/com/eddyizm/tempus/service/AutoPlayback.kt
+@@ -0,0 +1,84 @@
++package com.eddyizm.tempus.service
++
++import androidx.media3.common.MediaItem
++import androidx.media3.common.util.UnstableApi
++import androidx.media3.session.MediaSession
++import com.eddyizm.tempus.homemusic.HubClient
++import com.eddyizm.tempus.homemusic.HubPlayer
++import com.eddyizm.tempus.homemusic.HubPlays
++import com.eddyizm.tempus.homemusic.HubTracks
++import com.eddyizm.tempus.homemusic.HubWave
++import com.eddyizm.tempus.homemusic.WaveOrigin
++import com.eddyizm.tempus.homemusic.WaveOut
++import com.eddyizm.tempus.homemusic.WaveSession
++import com.eddyizm.tempus.homemusic.forPrivatePlayback
++import com.eddyizm.tempus.repository.QueueRepository
++import com.eddyizm.tempus.subsonic.models.Child
++import com.eddyizm.tempus.subsonic.utils.CacheUtil
++import com.eddyizm.tempus.util.MappingUtil
++
++/** Resolve off the player thread. Nothing is published until the session accepts this exact request. */
++@UnstableApi
++internal class AutoPlayback private constructor(
++    private val queue: List<Child>,
++    private val items: List<MediaItem>,
++    private val index: Int,
++    private val context: String,
++    private val hubItems: List<HubTracks.Item> = emptyList(),
++    private val wave: WaveOut? = null,
++) {
++    fun install(positionMs: Long): MediaSession.MediaItemsWithStartPosition {
++        if (wave != null) checkNotNull(HubWave.activate(wave))
++        if (hubItems.isEmpty()) HubPlays.expectNativeQueue(queue, context)
++        else HubPlays.expectQueue(queue, HubPlayer.contexts(hubItems),
++            HubPlayer.launches(hubItems, if (wave == null) "mix_card" else WaveOrigin.WAVE))
++        HubPlays.onQueueStarted(queue)
++        MediaManager.justStarted.set(true)
++        QueueRepository().insertAll(queue, true, 0)
++        // Media3 applies this and handles prepare vs. play; never call play() from a library callback.
++        return MediaSession.MediaItemsWithStartPosition(items, index, positionMs)
++    }
++
++    companion object {
++        fun resolve(account: AutoAccount, row: AutoRow): AutoPlayback {
++            check(account == AutoAccount.current())
++            if (row is AutoRow.Song) return AutoPlayback(row.queue, map(account, row.queue), row.index, row.context)
++
++            check(CacheUtil.isConnected())
++            val wave: WaveOut?
++            val context: String
++            val hubItems: List<HubTracks.Item>
++            when (row) {
++                AutoRow.Section.WAVE -> {
++                    val started = HubClient.withAccountSession(account.hub) {
++                        val supported = HubClient.supportsWaveOrigin()
++                        HubClient.waveStart(WaveSession.startBody(null, null, WaveOrigin.HOME_CARD.takeIf { supported },
++                            client = HubPlays.client.takeIf { supported }))
++                    }
++                    wave = started
++                    context = WaveSession.CONTEXT_PREFIX + requireNotNull(started.sessionId?.takeIf { it.isNotBlank() })
++                    hubItems = started.tracks.orEmpty().map { it.item(context) }
++                }
++                AutoRow.Section.MIX -> {
++                    wave = null
++                    val mix = requireNotNull(HubClient.withAccountSession(account.hub) { HubClient.mixToday().mix })
++                    context = "mix:${mix.id}"
++                    hubItems = mix.tracks.orEmpty().map { it.item(context) }
++                }
++                else -> throw IllegalArgumentException("Not playable")
++            }
++            check(account == AutoAccount.current())
++            val queue = HubPlayer.resolve(hubItems).filterNotNull()
++            require(queue.isNotEmpty())
++            return AutoPlayback(queue, map(account, queue), 0, context, hubItems, wave)
++        }
++
++        private fun map(account: AutoAccount, songs: List<Child>): List<MediaItem> = songs.map { song ->
++            val item = MappingUtil.mapMediaItem(song)
++            // Tempus indexes downloads by song id alone. Never use a different account's cached stream.
++            val uri = item.requestMetadata.mediaUri
++            check(HubTracks.isHub(item.mediaId) || account.owns(uri?.toString(), item.mediaId))
++            item.forPrivatePlayback()
++        }
++    }
++}
+--- a/app/src/homemusic/java/com/eddyizm/tempus/service/AutoSessionCallback.kt
++++ b/app/src/homemusic/java/com/eddyizm/tempus/service/AutoSessionCallback.kt
+@@ -0,0 +1,222 @@
++package com.eddyizm.tempus.service
++
++import android.content.Context
++import android.os.Process
++import android.provider.MediaStore
++import androidx.media3.common.MediaItem
++import androidx.media3.common.MediaMetadata
++import androidx.media3.common.Player
++import androidx.media3.common.util.UnstableApi
++import androidx.media3.session.LibraryResult
++import androidx.media3.session.MediaLibraryService.LibraryParams
++import androidx.media3.session.MediaLibraryService.MediaLibrarySession
++import androidx.media3.session.MediaSession
++import androidx.media3.session.MediaSession.ControllerInfo
++import androidx.media3.session.SessionError
++import com.eddyizm.tempus.R
++import com.eddyizm.tempus.lan.LanRemoteSession
++import com.google.common.collect.ImmutableList
++import com.google.common.util.concurrent.Futures
++import com.google.common.util.concurrent.ListenableFuture
++import com.google.common.util.concurrent.MoreExecutors
++import com.google.common.util.concurrent.SettableFuture
++import com.google.gson.JsonParseException
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.cancel
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
++import java.io.IOException
++
++private typealias Items = LibraryResult<ImmutableList<MediaItem>>
++
++/** The same MediaLibrarySession handles the phone, transport controls and Auto (including a cold start). */
++@UnstableApi
++internal class AutoSessionCallback(context: Context, service: BaseMediaService) : BaseSessionCallback(context, service) {
++    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
++    private var tree: AutoTree? = null
++    private class Selection(val controller: ControllerInfo)
++    private var pending: Selection? = null
++
++    fun release() {
++        scope.cancel()
++        tree = null
++    }
++
++    override fun onConnect(session: MediaSession, controller: ControllerInfo): MediaSession.ConnectionResult {
++        // isAutoCompanionController checks the package name, not authority to access the user's library.
++        if (!controller.isTrusted && controller.uid != Process.myUid()) return MediaSession.ConnectionResult.reject()
++        return super.onConnect(session, controller)
++    }
++
++    override fun onDisconnected(session: MediaSession, controller: ControllerInfo) {
++        if (pending?.controller == controller) pending = null
++        super.onDisconnected(session, controller)
++    }
++
++    private fun currentTree(): AutoTree? {
++        val current = AutoAccount.current()
++        if (tree?.account != current) tree = current?.let(::AutoTree)
++        return tree
++    }
++
++    private fun item(id: String, row: AutoRow): MediaItem {
++        val playable = row is AutoRow.Song || row == AutoRow.Section.WAVE || row == AutoRow.Section.MIX
++        val metadata = MediaMetadata.Builder().setIsBrowsable(!playable).setIsPlayable(playable)
++            .setMediaType(if (playable) MediaMetadata.MEDIA_TYPE_MUSIC else MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
++        when (row) {
++            is AutoRow.Section -> metadata.setTitle(context.getString(row.label))
++            is AutoRow.Playlist -> metadata.setTitle(row.name)
++            is AutoRow.More -> metadata.setTitle(context.getString(R.string.auto_more))
++            is AutoRow.Song -> {
++                val song = row.queue[row.index]
++                metadata.setTitle(song.title).setArtist(song.artist).setAlbumTitle(song.album)
++            }
++        }
++        // No request extras, private streaming URLs, cover URLs or credentials in the browse tree.
++        return MediaItem.Builder().setMediaId(id).setMediaMetadata(metadata.build()).build()
++    }
++
++    override fun onGetLibraryRoot(session: MediaLibrarySession, browser: ControllerInfo, params: LibraryParams?) =
++        Futures.immediateFuture(LibraryResult.ofItem(item(AutoTree.ROOT, AutoRow.Section.ROOT), params))
++
++    override fun onGetItem(session: MediaLibrarySession, browser: ControllerInfo, mediaId: String): ListenableFuture<LibraryResult<MediaItem>> {
++        val row = currentTree()?.find(mediaId)
++        return Futures.immediateFuture(if (row != null) LibraryResult.ofItem(item(mediaId, row), null)
++            else LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
++    }
++
++    override fun onGetChildren(
++        session: MediaLibrarySession, browser: ControllerInfo, parentId: String,
++        page: Int, pageSize: Int, params: LibraryParams?,
++    ): ListenableFuture<Items> = browse { active ->
++        val parent = active.find(parentId) ?: return@browse LibraryResult.ofError(SessionError.ERROR_BAD_VALUE)
++        val rows = withContext(Dispatchers.IO) { AutoLibrary(active.account).children(parent, AutoPage(page, pageSize)) }
++        publish(active, rows, params)
++    }
++
++    override fun onSearch(
++        session: MediaLibrarySession, browser: ControllerInfo, query: String, params: LibraryParams?,
++    ): ListenableFuture<LibraryResult<Void>> = browse(onError = { active ->
++        // Legacy MediaBrowserCompat waits for a notification even when the Hub is unavailable.
++        if (active === currentTree()) {
++            active?.remember(query, emptyList())
++            session.notifySearchResultChanged(browser, query, 0, params)
++        }
++    }) { active ->
++        val results = search(active, query)
++        session.notifySearchResultChanged(browser, query, results.size, params)
++        LibraryResult.ofVoid(params)
++    }
++
++    override fun onGetSearchResult(
++        session: MediaLibrarySession, browser: ControllerInfo, query: String,
++        page: Int, pageSize: Int, params: LibraryParams?,
++    ): ListenableFuture<Items> = browse { active ->
++        val results = active.results(query) ?: search(active, query)
++        publish(active, AutoPage(page, pageSize).slice(results), params)
++    }
++
++    private suspend fun search(active: AutoTree, query: String): List<AutoRow> {
++        val results = withContext(Dispatchers.IO) { AutoLibrary(active.account).search(query) }
++        check(active === currentTree())
++        active.remember(query, results)
++        return results
++    }
++
++    private fun publish(active: AutoTree, rows: List<AutoRow>, params: LibraryParams?): Items {
++        check(active === currentTree())
++        return LibraryResult.ofItemList(rows.map { item(active.issue(it), it) }, params)
++    }
++
++    private fun <T : Any> browse(
++        onError: (AutoTree?) -> Unit = {}, load: suspend (AutoTree) -> LibraryResult<T>,
++    ): ListenableFuture<LibraryResult<T>> = future {
++        val active = currentTree()
++        if (active == null) {
++            onError(null)
++            return@future LibraryResult.ofError<T>(SessionError.ERROR_SESSION_AUTHENTICATION_EXPIRED)
++        }
++        try {
++            load(active)
++        } catch (e: CancellationException) {
++            throw e
++        } catch (e: Exception) {
++            val code = when (e) {
++                is IOException, is JsonParseException -> SessionError.ERROR_IO
++                is IllegalStateException -> SessionError.ERROR_INVALID_STATE
++                else -> throw e
++            }
++            onError(active)
++            LibraryResult.ofError<T>(code)
++        }
++    }
++
++    override fun onSetMediaItems(
++        mediaSession: MediaSession, controller: ControllerInfo, mediaItems: List<MediaItem>,
++        startIndex: Int, startPositionMs: Long,
++    ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
++        pending = null
++        val item = mediaItems.singleOrNull()
++        val query = item?.requestMetadata?.let { metadata ->
++            metadata.searchQuery?.ifBlank {
++                val extras = metadata.extras
++                listOfNotNull(extras?.getString(MediaStore.EXTRA_MEDIA_ARTIST),
++                    extras?.getString(MediaStore.EXTRA_MEDIA_TITLE) ?: extras?.getString(MediaStore.EXTRA_MEDIA_ALBUM))
++                    .joinToString(" ")
++            }
++        }
++        val active = currentTree()
++        val selected = item?.let { active?.find(it.mediaId) }
++        if (query == null && selected == null && controller.uid == Process.myUid() && item?.mediaId?.startsWith("hm:") != true) {
++            return super.onSetMediaItems(mediaSession, controller, mediaItems, startIndex, startPositionMs)
++        }
++        val player = mediaSession.player
++        val request = Selection(controller)
++        pending = request
++        return future {
++            try {
++                requireNotNull(active)
++                val prepared = withContext(Dispatchers.IO) {
++                    val row = if (query != null) AutoLibrary(active.account).search(query).firstOrNull() else selected
++                    AutoPlayback.resolve(active.account, requireNotNull(row))
++                }
++                check(pending === request && active === currentTree() && service.livePlayer() === player && !LanRemoteSession.isActive())
++                prepared.install(startPositionMs)
++            } finally {
++                if (pending === request) pending = null
++            }
++        }
++    }
++
++    override fun onAddMediaItems(mediaSession: MediaSession, controller: ControllerInfo, mediaItems: List<MediaItem>): ListenableFuture<List<MediaItem>> {
++        if (controller.uid != Process.myUid()) return Futures.immediateFailedFuture(SecurityException())
++        pending = null
++        return super.onAddMediaItems(mediaSession, controller, mediaItems)
++    }
++
++    override fun onPlayerInteractionFinished(session: MediaSession, controllerInfo: ControllerInfo, playerCommands: Player.Commands) {
++        if (playerCommands.containsAny(Player.COMMAND_PLAY_PAUSE, Player.COMMAND_STOP, Player.COMMAND_SEEK_TO_NEXT,
++                Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM, Player.COMMAND_SEEK_TO_PREVIOUS,
++                Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM, Player.COMMAND_SEEK_TO_MEDIA_ITEM)) pending = null
++        super.onPlayerInteractionFinished(session, controllerInfo, playerCommands)
++    }
++
++    private fun <T> future(load: suspend () -> T): ListenableFuture<T> {
++        val future = SettableFuture.create<T>()
++        val job = scope.launch {
++            try {
++                future.set(load())
++            } catch (e: CancellationException) {
++                future.cancel(false)
++            } catch (e: Exception) {
++                // An unresolved play request must fail, not resolve to an empty replacement queue.
++                future.setException(e)
++            }
++        }
++        future.addListener({ if (future.isCancelled) job.cancel() }, MoreExecutors.directExecutor())
++        return future
++    }
++}
+--- a/app/src/homemusic/java/com/eddyizm/tempus/service/MediaService.kt
++++ b/app/src/homemusic/java/com/eddyizm/tempus/service/MediaService.kt
+@@ -3,4 +3,12 @@
+ import androidx.media3.common.util.UnstableApi
+ 
+ @UnstableApi
+-class MediaService : BaseMediaService()
++class MediaService : BaseMediaService() {
++    override fun getMediaLibrarySessionCallback(): MediaLibrarySession.Callback =
++        sessionCallback ?: AutoSessionCallback(baseContext, this).also { sessionCallback = it }
++
++    override fun releasePlayers() {
++        (sessionCallback as? AutoSessionCallback)?.release()
++        super.releasePlayers()
++    }
++}
+--- a/app/src/homemusic/res/values/strings_auto.xml
++++ b/app/src/homemusic/res/values/strings_auto.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="auto_recent">Недавние</string>
++    <string name="auto_offline">Офлайн</string>
++    <string name="auto_more">Ещё</string>
++</resources>
+--- a/app/src/main/java/com/eddyizm/tempus/homemusic/HubDislikes.kt
++++ b/app/src/main/java/com/eddyizm/tempus/homemusic/HubDislikes.kt
+@@ -7,6 +7,7 @@
+ import android.view.View
+ import android.widget.ImageButton
+ import androidx.constraintlayout.widget.ConstraintLayout
++import androidx.media3.common.Player
+ import androidx.media3.common.util.UnstableApi
+ import com.eddyizm.tempus.R
+ import com.eddyizm.tempus.subsonic.models.Child
+@@ -14,6 +15,7 @@
+ import com.eddyizm.tempus.util.Constants
+ import com.google.android.material.snackbar.Snackbar
+ import com.google.common.util.concurrent.MoreExecutors
++import java.io.IOException
+ import java.util.concurrent.Executors
+ 
+ /**
+@@ -101,36 +103,52 @@
+     /** Marks [song]; skips it when it is the one playing. */
+     @JvmStatic
+     fun dislike(activity: MainActivity, song: Child) {
+-        val id = song.id
++        val undo = submit(song.id, song.artist, song.title) ?: return
++        val future = activity.mediaBrowserListenableFuture
++        future?.addListener({
++            val browser = runCatching { future.get() }.getOrNull() ?: return@addListener
++            skipIfPlaying(browser, song.id)
++        }, MoreExecutors.directExecutor())
++        val view = activity.findViewById<View>(android.R.id.content) ?: return
++        Snackbar.make(view, R.string.homemusic_disliked, Snackbar.LENGTH_LONG)
++            .setAnchorView(activity.snackbarAnchor)
++            .setAction(R.string.homemusic_dislike_undo) { undo.run() }
++            .show()
++    }
++
++    /** The service has no Activity. Capture the track, context and account before either UI skips. */
++    @JvmStatic
++    internal fun submit(id: String, artist: String?, title: String?): Runnable? {
++        val account = CatalogFavorites.currentAccount() ?: return null
+         val context = HubPlays.contextOf(id)
+-        skipIfPlaying(activity, id)
+         var queued = false
+         serial.execute {
+             try {
+-                HubClient.dislike(id, song.artist, song.title, context, HubPlays.client)
+-                HubWave.onDisliked(id)
+-            } catch (e: Exception) {
++                HubClient.withAccountSession(account) {
++                    HubClient.dislike(id, artist, title, context, HubPlays.client)
++                }
++                if (CatalogFavorites.currentAccount() == account) HubWave.onDisliked(id)
++            } catch (e: IOException) {
+                 Log.w(TAG, "dislike $id: ${e.message}")
+                 queued = true
+-                HubPlays.record(PlayEvent.of(PlayEvent.DISLIKE, id, HubPlays.client, System.currentTimeMillis(), context = context))
++                HubPlays.record(PlayEvent.of(PlayEvent.DISLIKE, id, HubPlays.client,
++                    System.currentTimeMillis(), context = context, account = account))
+             }
+         }
+-        val view = activity.findViewById<View>(android.R.id.content) ?: return
+-        Snackbar.make(view, R.string.homemusic_disliked, Snackbar.LENGTH_LONG)
+-            .setAnchorView(activity.snackbarAnchor)
+-            .setAction(R.string.homemusic_dislike_undo) {
+-                serial.execute {
+-                    // a mark that is still waiting with the events is taken back there too, after it
+-                    if (queued) undislikeLater(id)
+-                    else try {
+-                        HubClient.undislike(id, HubPlays.client)
+-                    } catch (e: Exception) {
++        return Runnable {
++            serial.execute {
++                if (!queued) {
++                    try {
++                        HubClient.withAccountSession(account) { HubClient.undislike(id, HubPlays.client) }
++                        return@execute
++                    } catch (e: IOException) {
+                         Log.w(TAG, "undislike $id: ${e.message}")
+-                        undislikeLater(id)
+                     }
+                 }
++                HubPlays.record(PlayEvent.of(PlayEvent.UNDISLIKE, id, HubPlays.client,
++                    System.currentTimeMillis(), account = account))
+             }
+-            .show()
++        }
+     }
+ 
+     internal fun activityOf(context: Context?): MainActivity? {
+@@ -142,15 +160,8 @@
+         return null
+     }
+ 
+-    private fun undislikeLater(id: String) =
+-        HubPlays.record(PlayEvent.of(PlayEvent.UNDISLIKE, id, HubPlays.client, System.currentTimeMillis()))
+-
+-    private fun skipIfPlaying(activity: MainActivity, id: String) {
+-        val future = activity.mediaBrowserListenableFuture ?: return
+-        future.addListener({
+-            val browser = runCatching { future.get() }.getOrNull() ?: return@addListener
+-            if (browser.currentMediaItem?.mediaId != id) return@addListener
+-            if (browser.hasNextMediaItem()) browser.seekToNextMediaItem() else browser.pause()
+-        }, MoreExecutors.directExecutor())
++    internal fun skipIfPlaying(player: Player, id: String) {
++        if (player.currentMediaItem?.mediaId != id) return
++        if (player.hasNextMediaItem()) player.seekToNextMediaItem() else player.pause()
+     }
+ }
+--- a/app/src/main/java/com/eddyizm/tempus/homemusic/HubFragment.kt
++++ b/app/src/main/java/com/eddyizm/tempus/homemusic/HubFragment.kt
+@@ -85,6 +85,14 @@
+     private lateinit var activity: MainActivity
+ 
+     private var webView: WebView? = null
++    private val recognition = Recognition(this,
++        available = {
++            val url = webView?.url
++            isResumed && isVisible && url != null && isHubUrl(Uri.parse(url)) &&
++                routeOf(url)?.substringBefore('?') == "/search"
++        },
++        found = { query -> navigateTo("/search?q=" + Uri.encode(query)) },
++    )
+     private var currentRoute: String = "/search"
+     private var syncingTabs = false
+     private var lastUnauthorizedAt = 0L
+@@ -158,6 +166,7 @@
+         HubWebHolder.HubBridge.playQueueListener = { items, index -> HubPlayer.playQueue(activity, items, index) }
+         HubWebHolder.HubBridge.playWaveListener = { HubWave.play(activity, it) }
+         HubWebHolder.HubBridge.pauseNativeListener = { HubAudio.pauseNative(activity) }
++        HubWebHolder.HubBridge.recognitionListener = recognition::prompt
+         HubWebHolder.HubBridge.webPlayerListener = { showNativePlayer(!it) }
+         HubWebHolder.applyTheme(activity)
+ 
+@@ -197,6 +206,7 @@
+     }
+ 
+     override fun onStop() {
++        recognition.cancel()
+         activity.setBottomSheetVisibility(true) // the other tabs show the app's player
+         activity.bottomSheetBehavior.removeBottomSheetCallback(sheetCallback)
+         activity.bind?.bottomNavigation?.removeOnLayoutChangeListener(navLayoutListener)
+@@ -214,6 +224,8 @@
+         HubWebHolder.HubBridge.playQueueListener = null
+         HubWebHolder.HubBridge.playWaveListener = null
+         HubWebHolder.HubBridge.pauseNativeListener = null
++        HubWebHolder.HubBridge.recognitionListener = null
++        recognition.cancel()
+         HubWebHolder.HubBridge.webPlayerListener = null
+         filePathCallback?.onReceiveValue(null)
+         filePathCallback = null
+@@ -249,6 +261,7 @@
+     }
+ 
+     private fun onRouteChanged(route: String) {
++        if (currentRoute != route) recognition.cancel()
+         currentRoute = route
+         val section = sectionOf(route)
+         if (section >= 0) lastBySection[section] = route
+@@ -377,6 +390,7 @@
+         }
+ 
+         override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
++            recognition.cancel()
+             if (!HubWebHolder.hasDocumentStartScript()) view.evaluateJavascript(HubWebHolder.EMBEDDED_SCRIPT, null)
+             // a (re)loaded page has no player of its own yet
+             if (HubWebHolder.HubBridge.webPlayerVisible) {
+--- a/app/src/main/java/com/eddyizm/tempus/homemusic/HubTracks.kt
++++ b/app/src/main/java/com/eddyizm/tempus/homemusic/HubTracks.kt
+@@ -117,12 +117,11 @@
+         setLiked(context, media, !FavoriteRegistry.resolve(FavoriteRegistry.Kind.SONG, media.id, media.starred != null))
+     }
+ 
+-    internal fun setLiked(context: Context, media: Child, starred: Boolean) {
++    internal fun setLiked(context: Context, media: Child, starred: Boolean): Boolean {
+         val before = FavoriteRegistry.resolve(FavoriteRegistry.Kind.SONG, media.id, media.starred != null)
+-        if (before == starred) return
+-        if (!CatalogFavorites.submit(refOf(media.id), before, starred)) {
+-            Toast.makeText(context, context.getString(R.string.homemusic_hub_action_failed, ""), Toast.LENGTH_LONG).show()
+-        }
++        if (before == starred || CatalogFavorites.submit(refOf(media.id), before, starred)) return true
++        Toast.makeText(context, context.getString(R.string.homemusic_hub_action_failed, ""), Toast.LENGTH_LONG).show()
++        return false
+     }
+ 
+     /** «Скачать в библиотеку» on a catalog track. */
+@@ -172,11 +171,10 @@
+         if (button.isAttachedToWindow) FavoriteRegistry.addChangeListener(refresh)
+     }
+ 
+-    /** ♥ from the notification or another controller (MediaSession rating). */
++    /** MediaSession already calls on the main thread. Acknowledge only a saved decision. */
+     @JvmStatic
+-    fun rate(context: Context, mediaId: String, isStarring: Boolean) {
+-        HomeMusic.main.post { setLiked(context, song(mediaId), isStarring) }
+-    }
++    fun rate(context: Context, mediaId: String, isStarring: Boolean): Boolean =
++        setLiked(context, song(mediaId), isStarring)
+ 
+     /**
+      * The track menu of a catalog track: only what makes sense before it is in the library (queue actions,
+--- a/app/src/main/java/com/eddyizm/tempus/homemusic/HubWave.kt
++++ b/app/src/main/java/com/eddyizm/tempus/homemusic/HubWave.kt
+@@ -1,5 +1,6 @@
+ package com.eddyizm.tempus.homemusic
+ 
++import android.os.Bundle
+ import android.os.SystemClock
+ import android.util.Log
+ import android.view.View
+@@ -18,6 +19,22 @@
+ import com.eddyizm.tempus.util.MappingUtil
+ import java.lang.ref.WeakReference
+ 
++/** Only localConfiguration (not sent to controllers) needs the authenticated stream URI. */
++@androidx.annotation.OptIn(markerClass = [UnstableApi::class])
++internal fun MediaItem.forPrivatePlayback(): MediaItem {
++    val metadata = mediaMetadata.buildUpon()
++    mediaMetadata.extras?.let { original ->
++        val extras = Bundle(original)
++        extras.remove("uri")
++        if (extras.getString("coverArtId")?.contains("://") == true) {
++            extras.remove("coverArtId")
++            metadata.setArtworkUri(null)
++        }
++        metadata.setExtras(extras)
++    }
++    return buildUpon().setRequestMetadata(MediaItem.RequestMetadata.EMPTY).setMediaMetadata(metadata.build()).build()
++}
++
+ /**
+  * «Моя волна» in the app's player (MIXES.md 7): plays a wave's first tracks and keeps the queue going by itself —
+  * on the start of every wave track (and after a ♥ or «Не нравится» of one) it gives the Hub the events since the
+@@ -48,18 +65,24 @@
+ 
+     /** `HomeMusicAndroid.playWave`: the page started a wave (`POST /api/wave/start`) and hands over its answer. */
+     fun play(activity: MainActivity, out: WaveOut) {
+-        val id = out.sessionId?.takeIf { it.isNotBlank() }
+-        val tracks = out.tracks.orEmpty()
+-        if (id == null || tracks.isEmpty()) {
++        val wave = activate(out)
++        if (wave == null) {
+             Toast.makeText(activity, R.string.homemusic_wave_empty, Toast.LENGTH_SHORT).show()
+             return
+         }
++        // the start of its first track asks for what follows
++        HubPlayer.playQueue(activity, out.tracks.orEmpty().map { it.item(wave.context) }, 0)
++    }
++
++    /** Also used by Android Auto, on the main thread once the requested queue is ready to install. */
++    internal fun activate(out: WaveOut): WaveSession? {
++        val id = out.sessionId?.takeIf { it.isNotBlank() } ?: return null
++        val tracks = out.tracks?.takeIf { it.isNotEmpty() } ?: return null
+         cancelRetry()
+         val wave = WaveSession(id, out.title, out.seed, out.mode)
+         wave.register(tracks)
+         session = wave
+-        // the start of its first track asks for what follows
+-        HubPlayer.playQueue(activity, tracks.map { it.item(wave.context) }, 0)
++        return wave
+     }
+ 
+     /**
+@@ -310,7 +333,10 @@
+         wave.register(add.map { it.track })
+         HubPlays.addContexts(wave.ids().associateWith { wave.context }, launchesOf(wave))
+         val stale = player.playbackState == Player.STATE_ENDED && SystemClock.elapsedRealtime() - endedAt > RESUME_WITHIN_MS
+-        MediaManager.insertAt(queue, at, add.map { it.child }, add.map { it.item })
++        val privateQueue = player.currentMediaItem?.requestMetadata == MediaItem.RequestMetadata.EMPTY
++        MediaManager.insertAt(queue, at, add.map { it.child }, add.map {
++            if (privateQueue) it.item.forPrivatePlayback() else it.item
++        })
+         // the user waits on the loading page, or the queue ran out a moment ago: go on to the first new track
+         if (!stale) QueueAhead.extended(player, at, add.size)
+     }
+--- a/app/src/main/java/com/eddyizm/tempus/homemusic/HubWebHolder.kt
++++ b/app/src/main/java/com/eddyizm/tempus/homemusic/HubWebHolder.kt
+@@ -71,6 +71,15 @@
+         var pauseNativeListener: (() -> Unit)? = null
+ 
+         @Volatile
++        var recognitionListener: (() -> Unit)? = null
++
++        // Only request a native prompt. The page never receives microphone access or audio.
++        @JavascriptInterface
++        fun recognize() {
++            HomeMusic.main.post { recognitionListener?.invoke() }
++        }
++
++        @Volatile
+         var webPlayerListener: ((Boolean) -> Unit)? = null
+ 
+         /** The page's own player (catalog track before download) is on screen: the app's player hides meanwhile. */
+--- a/app/src/main/java/com/eddyizm/tempus/homemusic/Recognition.kt
++++ b/app/src/main/java/com/eddyizm/tempus/homemusic/Recognition.kt
+@@ -0,0 +1,175 @@
++package com.eddyizm.tempus.homemusic
++
++import android.Manifest
++import android.annotation.SuppressLint
++import android.media.AudioFormat
++import android.media.AudioRecord
++import android.media.MediaRecorder
++import android.os.SystemClock
++import androidx.activity.result.contract.ActivityResultContracts
++import androidx.appcompat.app.AlertDialog
++import androidx.fragment.app.Fragment
++import androidx.lifecycle.lifecycleScope
++import androidx.lifecycle.withResumed
++import com.google.gson.JsonParser
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.ensureActive
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
++import okhttp3.MediaType.Companion.toMediaType
++import okhttp3.Request
++import okhttp3.RequestBody.Companion.toRequestBody
++import java.io.IOException
++import java.nio.ByteBuffer
++import java.nio.ByteOrder
++
++private const val RATE = 16000
++private const val SECONDS = 8
++
++/** The WebView can request a prompt, never the clip. Both decisions belong to the foreground user. */
++internal class Recognition(
++    private val fragment: Fragment,
++    private val available: () -> Boolean,
++    private val found: (String) -> Unit,
++) {
++    private var dialog: AlertDialog? = null
++    private var account: String? = null
++    private var job: Job? = null
++    private var permissionPending = false
++    private val permission = fragment.registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
++        permissionPending = false
++        val owner = account ?: return@registerForActivityResult
++        fragment.lifecycleScope.launch {
++            fragment.lifecycle.withResumed {
++                if (!current(owner)) return@withResumed
++                if (!granted) errorDialog("Нет доступа к микрофону. Разрешите запись в настройках приложения.")
++                else record(owner)
++            }
++        }
++    }
++
++    fun prompt() {
++        if (!HubConfig.isEnabled() || !available() || permissionPending || account != null) return
++        account = CatalogFavorites.currentAccount() ?: return
++        show("Записать $SECONDS секунд с микрофона? Запись останется на телефоне до отдельного подтверждения.",
++            "Записать") {
++            permissionPending = true
++            permission.launch(Manifest.permission.RECORD_AUDIO)
++        }
++    }
++
++    fun cancel() {
++        account = null
++        job?.cancel()
++        job = null
++        dialog?.dismiss()
++        dialog = null
++    }
++
++    private fun current(owner: String): Boolean {
++        if (account == owner && available() && CatalogFavorites.currentAccount() == owner) return true
++        cancel()
++        return false
++    }
++
++    private fun show(message: String, positive: String? = null, negative: String = "Отмена", action: () -> Unit = {}) {
++        dialog?.dismiss()
++        dialog = AlertDialog.Builder(fragment.requireContext())
++            .setTitle("Распознать музыку").setMessage(message)
++            .setOnCancelListener { cancel() }
++            .setNegativeButton(negative) { _, _ -> cancel() }
++            .apply { if (positive != null) setPositiveButton(positive) { _, _ -> action() } }
++            .show()
++    }
++
++    private fun errorDialog(message: String) = show(message, negative = "Закрыть")
++
++    private fun record(owner: String) {
++        show("Слушаем музыку…")
++        job = fragment.viewLifecycleOwner.lifecycleScope.launch {
++            val clip = try {
++                withContext(Dispatchers.IO) { recordClip { ensureActive() } }
++            } catch (_: SecurityException) {
++                return@launch errorDialog("Нет доступа к микрофону.")
++            } catch (_: IllegalStateException) {
++                ensureActive()
++                return@launch errorDialog("Не удалось записать звук. Проверьте микрофон.")
++            } catch (_: IllegalArgumentException) {
++                return@launch errorDialog("Микрофон не поддерживает запись в нужном формате.")
++            }
++            if (!current(owner)) return@launch
++            show("Микрофон выключен. Хаб передаст фрагмент сервису AudD. В записи могут быть слышны голоса. Хаб не сохраняет звук.",
++                "Отправить в AudD", "Удалить без отправки") { send(owner, clip) }
++        }
++    }
++
++    private fun send(owner: String, clip: ByteArray) {
++        if (!current(owner)) return
++        show("Ищем запись…", negative = "Закрыть")
++        job = fragment.viewLifecycleOwner.lifecycleScope.launch {
++            val query = try {
++                withContext(Dispatchers.IO) {
++                    HubClient.withAccountSession(owner) {
++                        ensureActive()
++                        HubClient.call({ base ->
++                            Request.Builder().url("$base/api/recognition").header("X-HomeMusic-Consent", "audd")
++                                .post(clip.toRequestBody("audio/wav".toMediaType())).build()
++                        }) { response ->
++                            val text = response.body?.string().orEmpty()
++                            runCatching {
++                                val song = JsonParser.parseString(text).asJsonObject
++                                listOf("artist", "title").joinToString(" ") { key ->
++                                    song[key].asString.trim().also { require(it.isNotEmpty()) }
++                                }.also { require(it.length <= 512) }
++                            }.getOrElse { throw HubException("Не удалось прочитать ответ Хаба") }
++                        }
++                    }
++                }
++            } catch (e: IOException) {
++                ensureActive()
++                if (current(owner)) errorDialog((e as? HubException)?.message ?: "Нет связи с Хабом")
++                return@launch
++            }
++            if (current(owner)) {
++                cancel()
++                found(query)
++            }
++        }
++    }
++}
++
++internal fun wavBuffer(): ByteArray {
++    val size = RATE * SECONDS * 2
++    return ByteBuffer.allocate(44 + size).order(ByteOrder.LITTLE_ENDIAN)
++        .put("RIFF".toByteArray()).putInt(36 + size).put("WAVEfmt ".toByteArray())
++        .putInt(16).putShort(1).putShort(1).putInt(RATE).putInt(RATE * 2).putShort(2).putShort(16)
++        .put("data".toByteArray()).putInt(size).array()
++}
++
++@SuppressLint("MissingPermission") // Only reached from the granted permission callback.
++private fun recordClip(checkActive: () -> Unit): ByteArray {
++    val channel = AudioFormat.CHANNEL_IN_MONO
++    val encoding = AudioFormat.ENCODING_PCM_16BIT
++    val size = AudioRecord.getMinBufferSize(RATE, channel, encoding)
++    check(size > 0)
++    val input = AudioRecord(MediaRecorder.AudioSource.MIC, RATE, channel, encoding, maxOf(size, 8192))
++    try {
++        checkActive()
++        input.startRecording()
++        check(input.recordingState == AudioRecord.RECORDSTATE_RECORDING)
++        val deadline = SystemClock.elapsedRealtime() + (SECONDS + 2) * 1000
++        val wav = wavBuffer()
++        var offset = 44
++        while (offset < wav.size) {
++            checkActive()
++            check(SystemClock.elapsedRealtime() < deadline)
++            val n = input.read(wav, offset, minOf(2048, wav.size - offset), AudioRecord.READ_NON_BLOCKING)
++            check(n >= 0)
++            if (n == 0) SystemClock.sleep(15) else offset += n
++        }
++        return wav
++    } finally {
++        input.release()
++    }
++}
+--- a/app/src/main/java/com/eddyizm/tempus/service/BaseMediaService.kt
++++ b/app/src/main/java/com/eddyizm/tempus/service/BaseMediaService.kt
+@@ -29,7 +29,10 @@
+ import androidx.media3.extractor.metadata.icy.IcyInfo
+ import androidx.media3.extractor.metadata.id3.TextInformationFrame
+ import androidx.media3.extractor.metadata.vorbis.VorbisComment
++import com.eddyizm.tempus.homemusic.CatalogFavorites
++import com.eddyizm.tempus.homemusic.HubConfig
+ import com.eddyizm.tempus.homemusic.HubPlays
++import com.eddyizm.tempus.homemusic.HubTracks
+ import com.eddyizm.tempus.homemusic.QueueAhead
+ import com.eddyizm.tempus.homemusic.HomeTraffic
+ import com.eddyizm.tempus.homemusic.QueueLoading
+@@ -81,6 +84,7 @@
+     private var upnpPlayer: UpnpPlayer? = null
+     private lateinit var bitmapLoader: SyncBitmapLoader
+     private lateinit var networkCallback: CustomNetworkCallback
++    private var streamRecovery: StreamRecovery? = null
+     private lateinit var equalizerManager: EqualizerManager
+     private val widgetUpdateHandler = Handler(Looper.getMainLooper())
+     private var widgetUpdateScheduled = false
+@@ -156,20 +160,16 @@
+         val current = player.currentMediaItemIndex
+         if (current == C.INDEX_UNSET) return
+ 
+-        // read all items
+-        val itemsToProcess = (current + 1 until player.mediaItemCount).map { i ->
+-            Pair(i, player.getMediaItemAt(i))
+-        }
++        val first = current + 1
++        val itemsToProcess = (first until player.mediaItemCount).map(player::getMediaItemAt)
+         if (itemsToProcess.isEmpty()) return
+ 
+         val delegate = Executors.newSingleThreadExecutor()
+         val executor = MoreExecutors.listeningDecorator(delegate)
+         val future: ListenableFuture<List<Pair<Int, MediaItem>>> = executor.submit(Callable {
+-            itemsToProcess.mapNotNull { (i, old) ->
+-                val mapped = MappingUtil.mapMediaItem(old)
+-                if (mapped.requestMetadata.mediaUri != old.requestMetadata.mediaUri) {
+-                    Pair(i, mapped)
+-                } else null
++            itemsToProcess.mapIndexedNotNull { index, old ->
++                val mapped = resolveUpcomingStream(old)
++                if (mapped !== old) Pair(first + index, mapped) else null
+             }
+         })
+         delegate.shutdown()
+@@ -183,7 +183,8 @@
+                     updates.forEach { (i, mapped) ->
+                         if (i > player.currentMediaItemIndex
+                             && i < player.mediaItemCount
+-                            && player.getMediaItemAt(i).mediaId == mapped.mediaId) {
++                            // A different queue may contain the same song with private request metadata.
++                            && player.getMediaItemAt(i) == itemsToProcess[i - first]) {
+                             player.replaceMediaItem(i, mapped)
+                         }
+                     }
+@@ -315,6 +316,10 @@
+     private var lastRadioArtist: String? = null
+     private var lastRadioTitle: String? = null
+ 
++    internal fun cancelStreamRecovery() {
++        streamRecovery?.cancel()
++    }
++
+     // Throttle for onPlayerError re-prepare recovery (see #682).
+     private var lastPlayerErrorRecoveryMs = 0L
+     private val playerErrorRecoveryThrottleMs = 5_000L
+@@ -332,6 +337,7 @@
+                 // position, but only for recoverable IO errors and throttled so a permanent
+                 // failure (bad URL, auth) can't spin in an endless prepare loop.
+                 Log.w(TAG, "onPlayerError: ${error.errorCodeName}", error)
++                if (streamRecovery != null && player === exoplayer) return
+ 
+                 val recoverable = when (error.errorCode) {
+                     PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+@@ -715,6 +721,7 @@
+     fun setPlayer(oldPlayer: Player?, newPlayer: Player) {
+         if (oldPlayer === newPlayer) return
+         if (oldPlayer != null) {
++            cancelStreamRecovery()
+             val currentQueue = getQueueFromPlayer(oldPlayer)
+             val currentIndex = oldPlayer.currentMediaItemIndex
+             val currentPosition = oldPlayer.currentPosition
+@@ -792,6 +799,11 @@
+         super.onCreate()
+ 
+         playerInitHook()
++        if (HubConfig.isEnabled() && DownloadRepair.isUserAuthenticated()) {
++            // Android Auto can start the service without ever opening MainActivity.
++            CatalogFavorites.start()
++            HubPlays.refreshFavorites()
++        }
+         initializeEqualizer()
+         initializeNetworkListener()
+         initializeUpnpRoutes()
+@@ -838,12 +850,16 @@
+         exoplayer = ExoPlayer.Builder(this)
+             .setRenderersFactory(getRenderersFactory())
+             .setMediaSourceFactory(getMediaSourceFactory())
+-            .setAudioAttributes(AudioAttributes.DEFAULT, true)
+-            .setHandleAudioBecomingNoisy(true)
++            .withPlaybackAudio()
+             .setWakeMode(C.WAKE_MODE_NETWORK)
+             .setLoadControl(QueueLoading.loadControl()) // HomeMusic: the playing track whole, not the next ones
+             .build()
+ 
++        if (HubConfig.isEnabled()) {
++            val connectivity = getSystemService(ConnectivityManager::class.java)
++            streamRecovery = StreamRecovery(exoplayer) { connectivity.activeNetwork != null }
++                .also { exoplayer.addListener(it) }
++        }
+         exoplayer.shuffleModeEnabled = Preferences.isShuffleModeEnabled()
+         exoplayer.repeatMode = Preferences.getRepeatMode()
+         exoplayer.playbackParameters = getPlaybackParameters(Preferences.getPlaybackSpeed())
+@@ -907,7 +923,7 @@
+         bitmapLoader = SyncBitmapLoader(applicationContext)
+ 
+         mediaLibrarySession =
+-            MediaLibrarySession.Builder(this, player, getMediaLibrarySessionCallback())
++            MediaLibrarySession.Builder(this, player, getMediaLibrarySessionCallback().also { sessionCallback = it })
+                 .setSessionActivity(sessionActivityPendingIntent)
+                 .setPeriodicPositionUpdateEnabled(false)
+                 .setBitmapLoader(bitmapLoader)
+@@ -1160,6 +1176,15 @@
+         // rather than as a wifi flag, which cannot separate a handover gap from cellular. Issue 198.
+         private var lastTransport = MusicUtil.getActiveTransport()
+ 
++        override fun onAvailable(network: Network) {
++            // A tunnel can drop and restore cellular without ever changing transport.
++            widgetUpdateHandler.post {
++                if (!serviceDestroyed && mediaLibrarySession.player === exoplayer) {
++                    streamRecovery?.networkAvailable()
++                }
++            }
++        }
++
+         override fun onCapabilitiesChanged(
+             network: Network,
+             networkCapabilities: NetworkCapabilities
+@@ -1204,6 +1229,31 @@
+     }
+ }
+ 
++/** Auto keeps authenticated URLs out of controller-visible request metadata. */
++@UnstableApi
++internal fun resolveUpcomingStream(item: MediaItem): MediaItem {
++    val uri = item.localConfiguration?.uri
++    if (!HubConfig.isEnabled() || item.requestMetadata.mediaUri != null || uri == null) {
++        val mapped = MappingUtil.mapMediaItem(item)
++        return if (mapped.requestMetadata.mediaUri == item.requestMetadata.mediaUri) item else mapped
++    }
++    if (HubTracks.isHub(item.mediaId) || (uri.scheme != "https" && uri.scheme != "http") ||
++        (uri.lastPathSegment != "stream" && uri.lastPathSegment != "stream.view") ||
++        MappingUtil.getCachedDownloads().containsKey(item.mediaId)) return item
++    val updated = MusicUtil.updateStreamUri(uri)
++    return if (updated == uri) item else item.buildUpon().setUri(updated).build()
++}
++
++/** Keep a single focus owner for calls (transient loss) and navigation (ducking). */
++@UnstableApi
++internal fun ExoPlayer.Builder.withPlaybackAudio(): ExoPlayer.Builder {
++    val attributes = if (HubConfig.isEnabled()) AudioAttributes.Builder()
++        .setUsage(C.USAGE_MEDIA)
++        .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
++        .build() else AudioAttributes.DEFAULT
++    return setAudioAttributes(attributes, true).setHandleAudioBecomingNoisy(true)
++}
++
+ private const val WIDGET_UPDATE_INTERVAL_MS = 1000L
+ // How often to re-persist the resume point (and server bookmark) during playback, so a
+ // force-close or stop mid-playback still lands within a few seconds of where you were.
+--- a/app/src/main/java/com/eddyizm/tempus/service/BaseSessionCallback.kt
++++ b/app/src/main/java/com/eddyizm/tempus/service/BaseSessionCallback.kt
+@@ -22,7 +22,10 @@
+ import androidx.media3.session.SessionResult
+ import com.eddyizm.tempus.App
+ import com.eddyizm.tempus.R
++import com.eddyizm.tempus.homemusic.HubConfig
++import com.eddyizm.tempus.homemusic.HubDislikes
+ import com.eddyizm.tempus.homemusic.HubTracks
++import com.eddyizm.tempus.repository.FavoriteRepository
+ import com.eddyizm.tempus.subsonic.base.ApiResponse
+ import com.eddyizm.tempus.subsonic.models.ResponseStatus
+ import com.eddyizm.tempus.util.Constants
+@@ -37,6 +40,7 @@
+ import retrofit2.Response
+ 
+ private const val TAG = "BaseSessionCallback"
++private const val DISLIKE = "app.homemusic.DISLIKE"
+ 
+ @UnstableApi
+ open class BaseSessionCallback(
+@@ -88,24 +92,32 @@
+             .setSlots(CommandButton.SLOT_OVERFLOW)
+             .build()
+ 
+-    @Suppress("DEPRECATION")
+     private val customCommandToggleHeartOn =
+-        CommandButton.Builder(CommandButton.ICON_UNDEFINED)
+-            .setDisplayName(context.getString(R.string.exo_controls_heart_on_description))
++        CommandButton.Builder(if (HubConfig.isEnabled()) CommandButton.ICON_HEART_FILLED else CommandButton.ICON_UNDEFINED)
++            .setDisplayName(context.getString(if (HubConfig.isEnabled()) R.string.homemusic_selection_unlike
++                else R.string.exo_controls_heart_on_description))
+             .setSessionCommand(SessionCommand(Constants.CUSTOM_COMMAND_TOGGLE_HEART_ON, Bundle.EMPTY))
+-            .setIconResId(R.drawable.ic_favorite)
++            .setCustomIconResId(R.drawable.ic_favorite)
+             .setSlots(CommandButton.SLOT_OVERFLOW)
+             .build()
+ 
+-    @Suppress("DEPRECATION")
+     private val customCommandToggleHeartOff =
+-        CommandButton.Builder(CommandButton.ICON_UNDEFINED)
+-            .setDisplayName(context.getString(R.string.exo_controls_heart_off_description))
++        CommandButton.Builder(if (HubConfig.isEnabled()) CommandButton.ICON_HEART_UNFILLED else CommandButton.ICON_UNDEFINED)
++            .setDisplayName(context.getString(if (HubConfig.isEnabled()) R.string.homemusic_like
++                else R.string.exo_controls_heart_off_description))
+             .setSessionCommand(SessionCommand(Constants.CUSTOM_COMMAND_TOGGLE_HEART_OFF, Bundle.EMPTY))
+-            .setIconResId(R.drawable.ic_favorites_outlined)
++            .setCustomIconResId(R.drawable.ic_favorites_outlined)
+             .setSlots(CommandButton.SLOT_OVERFLOW)
+             .build()
+ 
++    private val dislikeButton = if (HubConfig.isEnabled())
++        CommandButton.Builder(CommandButton.ICON_THUMB_DOWN_UNFILLED)
++            .setDisplayName(context.getString(R.string.homemusic_dislike))
++            .setSessionCommand(SessionCommand(DISLIKE, Bundle.EMPTY))
++            .setSlots(CommandButton.SLOT_OVERFLOW)
++            .build()
++    else null
++
+     @Suppress("DEPRECATION")
+     private val customCommandToggleHeartLoading =
+         CommandButton.Builder(CommandButton.ICON_UNDEFINED)
+@@ -153,7 +165,8 @@
+             .setDisplayName("Next")
+             .build()
+ 
+-    private val customLayoutCommandButtons = listOf(
++    private val customLayoutCommandButtons = listOfNotNull(
++        dislikeButton,
+         customCommandToggleShuffleModeOn,
+         customCommandToggleShuffleModeOff,
+         customCommandToggleRepeatModeOff,
+@@ -219,11 +232,9 @@
+         session: MediaSession,
+         controller: MediaSession.ControllerInfo
+     ): MediaSession.ConnectionResult {
+-        // Reset listener on every AA connection to avoid stale state after reconnection.
+-        // AA may call onConnect multiple times (double gearhead event observed in logs).
+-        if (currentSession == null
+-            || session.isAutomotiveController(controller)
+-            || session.isAutoCompanionController(controller)) {
++        val car = session.isAutomotiveController(controller) || session.isAutoCompanionController(controller)
++        // AA can reconnect without the notification controller reconnecting.
++        if (currentSession == null || car) {
+             Log.d(TAG, "onConnect: remove and add listener")
+             currentSession?.let { session.player.removeListener(playerListener) }
+             currentSession = session
+@@ -234,14 +245,11 @@
+             }
+         }
+ 
+-        if (session.isMediaNotificationController(controller) ||
+-            session.isAutomotiveController(controller) ||
+-            session.isAutoCompanionController(controller)
+-        ) {
+-        return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+-            .setAvailableSessionCommands(mediaNotificationSessionCommands)
+-            .setMediaButtonPreferences(buildMediaButtonPreferences(session.player))
+-            .build()
++        if (session.isMediaNotificationController(controller) || car) {
++            return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
++                .setAvailableSessionCommands(mediaNotificationSessionCommands)
++                .setMediaButtonPreferences(buildMediaButtonPreferences(session.player, car = car))
++                .build()
+         }
+ 
+         val sessionCommands =
+@@ -272,11 +280,14 @@
+             Player.COMMAND_SEEK_TO_PREVIOUS,
+             Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM
+         )
++        if (playerCommands.contains(Player.COMMAND_STOP)) service.cancelStreamRecovery()
+         if (!skipsTrack || playerCommands.containsAny(Player.COMMAND_PLAY_PAUSE, Player.COMMAND_STOP)) return
+         val player = session.player
+-        if (player.currentMediaItem == null || player.playWhenReady) return
++        if (player.currentMediaItem == null || player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE) return
++        // A stream error leaves playWhenReady set but the player idle. A wheel skip
++        // to a cached song must still prepare it, without requesting focus twice.
+         if (player.playbackState == Player.STATE_IDLE) player.prepare()
+-        player.play()
++        if (!player.playWhenReady) player.play()
+     }
+ 
+     // ─────────────────────────────────────────────────────────────
+@@ -288,11 +299,17 @@
+         session: MediaSession,
+         isRatingPending: Boolean = false
+     ) {
+-        val controller = session.mediaNotificationControllerInfo ?: return
+-        session.setMediaButtonPreferences(
+-            controller,
+-            buildMediaButtonPreferences(session.player, isRatingPending)
+-        )
++        session.mediaNotificationControllerInfo?.let {
++            session.setMediaButtonPreferences(it, buildMediaButtonPreferences(session.player, isRatingPending))
++        }
++        if (dislikeButton == null) return
++        for (controller in session.connectedControllers) {
++            if (controller.controllerVersion != MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION &&
++                (session.isAutoCompanionController(controller) || session.isAutomotiveController(controller))) {
++                session.setMediaButtonPreferences(controller,
++                    buildMediaButtonPreferences(session.player, isRatingPending, car = true))
++            }
++        }
+     }
+ 
+     // Pinned transport controls + the custom buttons (each in SLOT_OVERFLOW), built as one
+@@ -301,13 +318,27 @@
+     // setMediaButtonPreferences was introduced for #663.
+     private fun buildMediaButtonPreferences(
+         player: Player,
+-        isRatingPending: Boolean = false
++        isRatingPending: Boolean = false,
++        car: Boolean = false
+     ): ImmutableList<CommandButton> {
+         val buttons = mutableListOf(previousButton, playPauseButton, nextButton)
+-        buttons.addAll(buildCustomLayout(player, isRatingPending))
++        val songDislike = dislikeButton?.takeIf { player.currentMediaItem.isSong() }
++        if (car && dislikeButton != null) {
++            if (songDislike != null) {
++                getCommandButton("[heartID]", player, isRatingPending)?.let(buttons::add)
++            }
++        } else {
++            // Legacy Auto reads the platform session shared with the notification.
++            // Keep the listener's preferred phone buttons first.
++            buttons.addAll(buildCustomLayout(player, isRatingPending))
++        }
++        songDislike?.let(buttons::add)
+         return ImmutableList.copyOf(buttons)
+     }
+ 
++    private fun MediaItem?.isSong(): Boolean = this != null && mediaId.isNotBlank() &&
++        mediaId != HubTracks.ID_PREFIX && mediaMetadata.extras?.getString("type") == Constants.MEDIA_TYPE_MUSIC
++
+     protected fun buildCustomLayout(
+         player: Player,
+         isRatingPending: Boolean = false
+@@ -379,12 +410,9 @@
+         controller: MediaSession.ControllerInfo,
+         rating: Rating
+     ): ListenableFuture<SessionResult> {
+-        return onSetRating(
+-            session,
+-            controller,
+-            session.player.currentMediaItem!!.mediaId,
+-            rating
+-        )
++        val item = session.player.currentMediaItem
++            ?: return Futures.immediateFuture(SessionResult(SessionError.ERROR_INVALID_STATE))
++        return onSetRating(session, controller, item.mediaId, rating)
+     }
+ 
+     override fun onSetRating(
+@@ -393,12 +421,19 @@
+         mediaId: String,
+         rating: Rating
+     ): ListenableFuture<SessionResult> {
+-        val isStarring = (rating as HeartRating).isHeart
++        if (rating !is HeartRating) return Futures.immediateFuture(SessionResult(SessionError.ERROR_NOT_SUPPORTED))
++        val isStarring = rating.isHeart
+         if (HubTracks.isHub(mediaId)) {
+-            HubTracks.rate(context, mediaId, isStarring)
+-            return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
++            // After process death HubTracks may only know the id, while a restored
++            // queue can already show a filled heart before the Hub snapshot arrives.
++            if (session.player.currentMediaItem?.mediaId == mediaId) {
++                FavoriteRegistry.rememberBaseline(FavoriteRegistry.Kind.SONG, mediaId, isCurrentItemStarred(session.player))
++            }
++            val saved = HubTracks.rate(context, mediaId, isStarring)
++            updateMediaNotificationCustomLayout(session)
++            return Futures.immediateFuture(SessionResult(if (saved) SessionResult.RESULT_SUCCESS else SessionError.ERROR_IO))
+         }
+-        val record = (0 until session.player.mediaItemCount)
++        val record = (0 until session.player.mediaItemCount).asSequence()
+             .map { session.player.getMediaItemAt(it) }
+             .firstOrNull { it.mediaId == mediaId }
+             ?.takeIf { it.mediaMetadata.extras?.getString("type") == Constants.MEDIA_TYPE_MUSIC }
+@@ -416,6 +451,18 @@
+         val future = SettableFuture.create<SessionResult>()
+ 
+         networkCall.enqueue(object : Callback<ApiResponse?> {
++            private fun retryOrWithdraw() {
++                if (HubConfig.isEnabled() && FavoriteRegistry.isCurrent(record)) {
++                    // As on the phone, keep a star made during an outage for the next sync.
++                    FavoriteRepository().starLater(mediaId, null, null, isStarring)
++                    future.set(SessionResult(SessionResult.RESULT_SUCCESS))
++                } else {
++                    FavoriteRegistry.withdraw(record)
++                    future.set(SessionResult(SessionError.ERROR_IO))
++                }
++                updateMediaNotificationCustomLayout(session)
++            }
++
+             @OptIn(UnstableApi::class)
+             override fun onResponse(call: Call<ApiResponse?>, response: Response<ApiResponse?>) {
+                 val refused = response.body()?.subsonicResponse?.status == ResponseStatus.FAILED
+@@ -423,6 +470,10 @@
+                 if (response.isSuccessful && !refused) {
+                     FavoriteRegistry.accept(record)
+ 
++                    if (record != null && !FavoriteRegistry.isCurrent(record)) {
++                        future.set(SessionResult(SessionResult.RESULT_SUCCESS))
++                        return
++                    }
+                     for (i in 0 until session.player.mediaItemCount) {
+                         val mediaItem = session.player.getMediaItemAt(i)
+                         if (mediaItem.mediaId == mediaId) {
+@@ -436,18 +487,16 @@
+                     }
+                     updateMediaNotificationCustomLayout(session)
+                     future.set(SessionResult(SessionResult.RESULT_SUCCESS))
+-                } else {
+-                    if (refused) FavoriteRegistry.strike(record) else FavoriteRegistry.withdraw(record)
++                } else if (refused) {
++                    FavoriteRegistry.strike(record)
+                     updateMediaNotificationCustomLayout(session)
+-                    future.set(SessionResult(if (refused) SessionError(SessionError.ERROR_UNKNOWN, "The server refused the change") else SessionError(response.code(), response.message())))
+-                }
++                    future.set(SessionResult(SessionError.ERROR_UNKNOWN))
++                } else retryOrWithdraw()
+             }
+ 
+             @OptIn(UnstableApi::class)
+             override fun onFailure(call: Call<ApiResponse?>, t: Throwable) {
+-                FavoriteRegistry.withdraw(record)
+-                updateMediaNotificationCustomLayout(session)
+-                future.set(SessionResult(SessionError(SessionError.ERROR_UNKNOWN, "An error has occurred")))
++                retryOrWithdraw()
+             }
+         })
+ 
+@@ -510,8 +559,24 @@
+                 updateMediaNotificationCustomLayout(session)
+                 Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+             }
++            DISLIKE -> {
++                val player = session.player
++                val item = player.currentMediaItem
++                if (dislikeButton == null || item == null || !item.isSong()) {
++                    return Futures.immediateFuture(SessionResult(SessionError.ERROR_INVALID_STATE))
++                }
++                val metadata = item.mediaMetadata
++                HubDislikes.submit(item.mediaId, metadata.artist?.toString(), metadata.title?.toString())
++                    ?: return Futures.immediateFuture(SessionResult(SessionError.ERROR_INVALID_STATE))
++                HubDislikes.skipIfPlaying(player, item.mediaId)
++                Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
++            }
+             Constants.CUSTOM_COMMAND_TOGGLE_HEART_ON,
+             Constants.CUSTOM_COMMAND_TOGGLE_HEART_OFF -> {
++                if (HubConfig.isEnabled() && (session.isAutoCompanionController(controller) ||
++                        session.isAutomotiveController(controller)) && !session.player.currentMediaItem.isSong()) {
++                    return Futures.immediateFuture(SessionResult(SessionError.ERROR_INVALID_STATE))
++                }
+                 val isCurrentlyLiked = isCurrentItemStarred(session.player)
+                 updateMediaNotificationCustomLayout(session, isRatingPending = true)
+                 onSetRating(session, controller, HeartRating(!isCurrentlyLiked))
+--- a/app/src/main/java/com/eddyizm/tempus/service/StreamRecovery.kt
++++ b/app/src/main/java/com/eddyizm/tempus/service/StreamRecovery.kt
+@@ -0,0 +1,56 @@
++package com.eddyizm.tempus.service
++
++import androidx.media3.common.MediaItem
++import androidx.media3.common.PlaybackException
++import androidx.media3.common.Player
++
++/** Main-thread only. An error leaves ExoPlayer idle with its position and play intent intact. */
++internal class StreamRecovery(private val player: Player, private val connected: () -> Boolean) : Player.Listener {
++    private var pending: PlaybackException? = null
++    private var tried = false
++
++    override fun onPlayerError(error: PlaybackException) {
++        pending = null
++        when (error.errorCode) {
++            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
++            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
++            PlaybackException.ERROR_CODE_IO_UNSPECIFIED -> Unit
++            else -> return
++        }
++        if (!canResume()) return
++        // One immediate attempt covers a quick handover. If that fails, wait for a
++        // new default network rather than looping on an unreachable server.
++        if (!tried && connected()) retry() else pending = error
++    }
++
++    fun networkAvailable() {
++        val error = pending ?: return
++        pending = null
++        if (player.playerError === error && canResume()) retry()
++    }
++
++    private fun canResume() = player.playWhenReady && player.currentMediaItem != null &&
++        player.playbackState == Player.STATE_IDLE &&
++        player.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE
++
++    private fun retry() {
++        tried = true
++        // Never call play(), seek or change the volume: focus and ducking belong to ExoPlayer.
++        player.prepare()
++    }
++
++    fun cancel() {
++        pending = null
++        tried = false
++    }
++
++    override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
++        if (!playWhenReady) cancel()
++    }
++
++    override fun onPlaybackStateChanged(playbackState: Int) {
++        if (playbackState == Player.STATE_READY) cancel()
++    }
++
++    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) = cancel()
++}
+--- a/app/src/main/res/values/strings_homemusic.xml
++++ b/app/src/main/res/values/strings_homemusic.xml
+@@ -218,6 +218,7 @@
+     <string name="homemusic_index_search_empty">Ничего не найдено</string>
+ 
+     <!-- «Не нравится» (listening data for the mixes): the track menu and the player -->
++    <string name="homemusic_like">Нравится</string>
+     <string name="homemusic_dislike">Не нравится</string>
+     <string name="homemusic_disliked">Трек не будет попадать в миксы</string>
+     <string name="homemusic_dislike_undo">Отменить</string>
+--- a/app/src/test/java/com/eddyizm/tempus/service/StreamRecoveryTest.kt
++++ b/app/src/test/java/com/eddyizm/tempus/service/StreamRecoveryTest.kt
+@@ -0,0 +1,82 @@
++package com.eddyizm.tempus.service
++
++import androidx.media3.common.MediaItem
++import androidx.media3.common.PlaybackException
++import androidx.media3.common.Player
++import org.junit.Before
++import org.junit.Test
++import org.mockito.kotlin.mock
++import org.mockito.kotlin.never
++import org.mockito.kotlin.times
++import org.mockito.kotlin.verify
++import org.mockito.kotlin.whenever
++
++class StreamRecoveryTest {
++    private val player = mock<Player>()
++    private var online = false
++    private val recovery = StreamRecovery(player) { online }
++
++    @Before
++    fun interruptedStream() {
++        whenever(player.currentMediaItem).thenReturn(MediaItem.Builder().setMediaId("first").build())
++        whenever(player.playWhenReady).thenReturn(true)
++        whenever(player.playbackState).thenReturn(Player.STATE_IDLE)
++    }
++
++    private fun failed(code: Int = PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED) {
++        val error = PlaybackException("stream", null, code)
++        whenever(player.playerError).thenReturn(error)
++        recovery.onPlayerError(error)
++    }
++
++    @Test
++    fun reconnectRetriesInterruptedStreamOnceWithoutForcingPlaybackOrRestartingTheTrack() {
++        failed()
++        verify(player, never()).prepare()
++        recovery.networkAvailable()
++        recovery.networkAvailable()
++        verify(player).prepare()
++        verify(player, never()).play()
++        verify(player, never()).seekToDefaultPosition()
++    }
++
++    @Test
++    fun quickHandoverRetriesOnceThenWaitsForNewConnectivity() {
++        online = true
++        failed(PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT)
++        failed()
++        verify(player).prepare()
++        recovery.networkAvailable()
++        verify(player, times(2)).prepare()
++        failed(PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS)
++        recovery.networkAvailable()
++        verify(player, times(2)).prepare()
++    }
++
++    @Test
++    fun aPauseDuringTheOutageCancelsRecoveryEvenIfTheUserLaterPlaysSomething() {
++        failed()
++        recovery.onPlayWhenReadyChanged(false, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
++        recovery.networkAvailable()
++        verify(player, never()).prepare()
++        verify(player, never()).play()
++    }
++
++    @Test
++    fun anIncomingCallDuringAnOutageCannotBeOverriddenByReconnection() {
++        failed()
++        whenever(player.playbackSuppressionReason).thenReturn(Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS)
++        recovery.networkAvailable()
++        verify(player, never()).prepare()
++        verify(player, never()).play()
++    }
++
++    @Test
++    fun aSongChosenWhileOfflineIsNotRestartedByAnOldError() {
++        failed()
++        recovery.onMediaItemTransition(MediaItem.Builder().setMediaId("download").build(), Player.MEDIA_ITEM_TRANSITION_REASON_SEEK)
++        recovery.networkAvailable()
++        verify(player, never()).prepare()
++        verify(player, never()).play()
++    }
++}
+--- a/app/src/test/java/com/eddyizm/tempus/service/TrackSkipPlaybackTest.kt
++++ b/app/src/test/java/com/eddyizm/tempus/service/TrackSkipPlaybackTest.kt
+@@ -94,6 +94,23 @@
+     }
+ 
+     @Test
++    fun skippingAFailedStreamPreparesTheNextSongEvenWithExistingPlayIntent() {
++        whenever(player.playbackState).thenReturn(Player.STATE_IDLE)
++        whenever(player.playWhenReady).thenReturn(true)
++        interaction(skipCommand)
++        verify(player).prepare()
++        verify(player, never()).play()
++    }
++
++    @Test
++    fun aWheelSkipDuringACallDoesNotRequestFocusOrForcePlayback() {
++        whenever(player.playbackSuppressionReason).thenReturn(Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS)
++        interaction(skipCommand)
++        verify(player, never()).prepare()
++        verify(player, never()).play()
++    }
++
++    @Test
+     fun anEmptyQueueDoesNotStartPlayback() {
+         whenever(player.currentMediaItem).thenReturn(null)
+         interaction(skipCommand)
+--- a/app/src/testHomemusic/java/com/eddyizm/tempus/homemusic/RecognitionTest.kt
++++ b/app/src/testHomemusic/java/com/eddyizm/tempus/homemusic/RecognitionTest.kt
+@@ -0,0 +1,26 @@
++package com.eddyizm.tempus.homemusic
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Test
++import javax.sound.sampled.AudioFormat
++import javax.sound.sampled.AudioSystem
++
++class RecognitionTest {
++    @Test fun clipDecodesAsEightSecondsOfMonoPcmWithoutMetadata() {
++        val bytes = wavBuffer()
++        bytes[44] = 0x55
++        bytes[45] = 0x7f
++        AudioSystem.getAudioInputStream(bytes.inputStream()).use { clip ->
++            assertEquals(AudioFormat.Encoding.PCM_SIGNED, clip.format.encoding)
++            assertEquals(16000f, clip.format.sampleRate, 0f)
++            assertEquals(1, clip.format.channels)
++            assertEquals(16, clip.format.sampleSizeInBits)
++            assertFalse(clip.format.isBigEndian)
++            assertEquals(128000L, clip.frameLength)
++            val sample = ByteArray(2)
++            assertEquals(2, clip.read(sample))
++            assertEquals(0x7f55, (sample[1].toInt() shl 8) or sample[0].toInt())
++        }
++    }
++}
+--- a/app/src/testHomemusic/java/com/eddyizm/tempus/service/AutoLibraryTest.kt
++++ b/app/src/testHomemusic/java/com/eddyizm/tempus/service/AutoLibraryTest.kt
+@@ -0,0 +1,78 @@
++package com.eddyizm.tempus.service
++
++import com.eddyizm.tempus.subsonic.models.Child
++import kotlinx.coroutines.runBlocking
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertSame
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
++class AutoLibraryTest {
++    private val account = AutoAccount("https://hub.example\nИра", "music-user", 1,
++        "https://music.example/navidrome/", "http://192.168.1.2:4533")
++
++    @Test fun anotherUsersDownloadCannotAppearInOfflineOrSearchEvenForTheSameSongId() {
++        val path = "https://music.example/navidrome/rest/download"
++        assertTrue(account.owns("$path?u=%D0%98%D1%80%D0%B0&id=s1", "s1"))
++        assertTrue(account.owns("http://192.168.1.2:4533/rest/stream?u=Ира&format=opus&id=s1", "s1"))
++        assertFalse(account.owns("$path?u=Лена&id=s1", "s1"))
++        assertFalse(account.owns("$path?u=Ира&id=s2", "s1"))
++        assertFalse(account.owns("https://music.example/rest/download?u=Ира&id=s1", "s1"))
++        assertFalse(account.owns("https://other.example/navidrome/rest/download?u=Ира&id=s1", "s1"))
++    }
++
++    @Test fun offlineVoiceSearchMatchesArtistAndSongInEitherOrder() {
++        val wanted = Child("one").apply { artist = "Кино"; title = "Группа крови" }
++        val other = Child("two").apply { artist = "Кино"; title = "Звезда" }
++        assertEquals(listOf(wanted), offlineMatches(listOf(other, wanted), "крови кино"))
++        assertEquals(listOf(other), offlineMatches(listOf(other, wanted), "kino zvezda"))
++    }
++
++    @Test fun browsingOrSearchingWaveReturnsTheLaunchCardWithoutStartingAHubSession() = runBlocking {
++        val library = AutoLibrary(account)
++        val sections = library.children(AutoRow.Section.ROOT, AutoPage.FIRST)
++        val home = library.children(sections.first(), AutoPage.FIRST)
++        val wave = library.search("Мою волну").single()
++        assertSame(AutoRow.Section.WAVE, wave)
++        assertTrue(wave in home)
++        assertTrue(library.search("Микс дня").single() in home)
++    }
++
++    @Test fun tappingADuplicateStillSelectsItsOriginalOccurrenceAfterAnotherFolderOpens() {
++        val songs = listOf(Child("a"), Child("b"), Child("a"))
++        val tree = AutoTree(account)
++        val first = tree.issue(AutoRow.Song(songs, 0, "playlist:1"))
++        val last = tree.issue(AutoRow.Song(songs, 2, "playlist:1"))
++        tree.issue(AutoRow.Song(listOf(Child("a")), 0, "liked"))
++        assertEquals(0, (tree.find(first) as AutoRow.Song).index)
++        val selected = tree.find(last) as AutoRow.Song
++        assertSame(songs, selected.queue)
++        assertEquals(2, selected.index)
++        assertEquals("playlist:1", selected.context)
++        val nextLogin = AutoTree(account.copy(generation = 2))
++        assertNull(nextLogin.find(last))
++        assertNull(nextLogin.find(tree.issue(AutoRow.Section.WAVE)))
++    }
++
++    @Test fun legacyContinuationDoesNotLoseSongsOrWrapAroundOnHugePageNumbers() {
++        val songs = List(225) { Child(it.toString()) }
++        val legacy = AutoPage(0, Int.MAX_VALUE)
++        var parent: AutoRow = AutoRow.Section.LIKED
++        val played = mutableListOf<String>()
++        while (true) {
++            val rows = legacy.children(parent, songs) { queue -> queue.indices.map { AutoRow.Song(queue, it, "liked") } }
++            val page = rows.filterIsInstance<AutoRow.Song>()
++            assertTrue(rows.size <= AutoPage.MAX)
++            played += page.map { it.queue[it.index].id }
++            if (rows.lastOrNull() !is AutoRow.More) break
++            parent = rows.last()
++            assertTrue(played.size < songs.size)
++        }
++        assertEquals(songs.map { it.id }, played)
++        assertEquals(songs.subList(6, 9), AutoPage(2, 3).slice(songs))
++        assertTrue(AutoPage(Int.MAX_VALUE, Int.MAX_VALUE).slice(songs).isEmpty())
++    }
++}
+--- a/app/src/testHomemusic/java/com/eddyizm/tempus/service/AutoStreamTest.kt
++++ b/app/src/testHomemusic/java/com/eddyizm/tempus/service/AutoStreamTest.kt
+@@ -0,0 +1,47 @@
++package com.eddyizm.tempus.service
++
++import android.net.Uri
++import androidx.media3.common.MediaItem
++import androidx.media3.common.MediaMetadata
++import com.eddyizm.tempus.model.Download
++import com.eddyizm.tempus.util.MappingUtil
++import com.eddyizm.tempus.util.MusicUtil
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertSame
++import org.junit.Test
++import org.mockito.Mockito.mockStatic
++import org.mockito.kotlin.mock
++import org.mockito.kotlin.whenever
++
++class AutoStreamTest {
++    private fun stream(id: String): MediaItem {
++        val uri = mock<Uri>()
++        whenever(uri.scheme).thenReturn("https")
++        whenever(uri.lastPathSegment).thenReturn("stream")
++        return MediaItem.Builder().setMediaId(id).setUri(uri)
++            .setMediaMetadata(MediaMetadata.Builder().setTitle("Song").build()).build()
++    }
++
++    @Test
++    fun aHandoverUpdatesOnlyThePrivateStreamWithoutAdvertisingItsAddress() {
++        val song = stream("nd-song")
++        val metered = mock<Uri>()
++        val downloaded = stream("downloaded")
++        val catalog = stream("hub:dz:42")
++        val downloads = mapOf("downloaded" to mock<Download>())
++        mockStatic(MappingUtil::class.java).use { mapping ->
++            mapping.`when`<Map<String, Download>> { MappingUtil.getCachedDownloads() }.thenReturn(downloads)
++            mockStatic(MusicUtil::class.java).use { music ->
++                music.`when`<Uri> { MusicUtil.updateStreamUri(song.localConfiguration!!.uri) }.thenReturn(metered)
++                val updated = resolveUpcomingStream(song)
++                assertEquals(metered, updated.localConfiguration!!.uri)
++                assertNull(updated.requestMetadata.mediaUri)
++                assertNull(updated.requestMetadata.extras)
++                assertEquals("Song", updated.mediaMetadata.title)
++                assertSame(downloaded, resolveUpcomingStream(downloaded))
++                assertSame(catalog, resolveUpcomingStream(catalog))
++            }
++        }
++    }
++}
+--- a/app/src/testHomemusic/java/com/eddyizm/tempus/service/CarActionsTest.kt
++++ b/app/src/testHomemusic/java/com/eddyizm/tempus/service/CarActionsTest.kt
+@@ -0,0 +1,171 @@
++package com.eddyizm.tempus.service
++
++import android.content.Context
++import android.os.Bundle
++import androidx.media3.common.HeartRating
++import androidx.media3.common.MediaItem
++import androidx.media3.common.MediaMetadata
++import androidx.media3.common.Player
++import androidx.media3.session.CommandButton
++import androidx.media3.session.MediaSession
++import androidx.media3.session.SessionCommand
++import androidx.media3.session.SessionResult
++import com.eddyizm.tempus.App
++import com.eddyizm.tempus.R
++import com.eddyizm.tempus.homemusic.HubDislikes
++import com.eddyizm.tempus.homemusic.HubTracks
++import com.eddyizm.tempus.subsonic.Subsonic
++import com.eddyizm.tempus.subsonic.api.mediaannotation.MediaAnnotationClient
++import com.eddyizm.tempus.subsonic.base.ApiResponse
++import com.eddyizm.tempus.util.Constants
++import com.eddyizm.tempus.util.FavoriteRegistry
++import org.junit.After
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Before
++import org.junit.Test
++import org.mockito.Mockito.mockConstruction
++import org.mockito.Mockito.mockStatic
++import org.mockito.kotlin.any
++import org.mockito.kotlin.argumentCaptor
++import org.mockito.kotlin.eq
++import org.mockito.kotlin.mock
++import org.mockito.kotlin.never
++import org.mockito.kotlin.verify
++import org.mockito.kotlin.whenever
++import retrofit2.Call
++import retrofit2.Callback
++import retrofit2.Response
++
++class CarActionsTest {
++    private val context = mock<Context>()
++    private val service = mock<BaseMediaService>()
++    private val session = mock<MediaSession>()
++    private val car = mock<MediaSession.ControllerInfo>()
++    private val player = mock<Player>()
++    private lateinit var callback: BaseSessionCallback
++    private val actions = mutableMapOf<SessionCommand, String>()
++
++    @Before
++    fun connect() {
++        whenever(context.getString(any())).thenReturn("control")
++        whenever(session.player).thenReturn(player)
++        whenever(session.isAutoCompanionController(car)).thenReturn(true)
++        whenever(car.controllerVersion).thenReturn(1)
++        whenever(session.connectedControllers).thenReturn(listOf(car))
++        // Bundle.EMPTY is null on the local JVM. Capture the actual action strings
++        // passed to the advertised commands, then deliver them as Auto would.
++        mockConstruction(SessionCommand::class.java) { command, construction ->
++            val action = construction.arguments().first() as? String
++            if (action != null) actions[command] = action
++        }.use { callback = BaseSessionCallback(context, service) }
++    }
++
++    @After
++    fun clear() {
++        FavoriteRegistry.onChange = null
++        FavoriteRegistry.clear()
++    }
++
++    private fun playing(id: String, type: String = Constants.MEDIA_TYPE_MUSIC) {
++        val extras = mock<Bundle>()
++        whenever(extras.getString("type")).thenReturn(type)
++        val metadata = MediaMetadata.Builder().setExtras(extras).setTitle("Title").setArtist("Artist")
++            .setUserRating(HeartRating(false)).build()
++        val item = MediaItem.Builder().setMediaId(id).setMediaMetadata(metadata).build()
++        whenever(player.currentMediaItem).thenReturn(item)
++        whenever(player.mediaMetadata).thenReturn(metadata)
++        whenever(player.mediaItemCount).thenReturn(1)
++        whenever(player.getMediaItemAt(0)).thenReturn(item)
++    }
++
++    private fun buttons(): List<CommandButton> {
++        val result = callback.onConnect(session, car)
++        val buttons = result.mediaButtonPreferences!!
++        for (button in buttons) button.sessionCommand?.let { assertTrue(result.availableSessionCommands.contains(it)) }
++        return buttons
++    }
++
++    private fun tap(button: CommandButton) = callback.onCustomCommand(session, car,
++        SessionCommand(actions.getValue(button.sessionCommand!!), mock<Bundle>()), mock<Bundle>())
++
++    @Test
++    fun heartStarsThePlayingLibrarySongAndRefreshesAutoWithoutANotificationController() {
++        playing("nd-song")
++        val heart = buttons().single { it.iconResId == R.drawable.ic_favorites_outlined }
++        val api = mock<Subsonic>()
++        val annotations = mock<MediaAnnotationClient>()
++        val call = mock<Call<ApiResponse>>()
++        whenever(api.mediaAnnotationClient).thenReturn(annotations)
++        whenever(annotations.star("nd-song", null, null)).thenReturn(call)
++        mockStatic(App::class.java).use { app ->
++            app.`when`<Subsonic> { App.getSubsonicClientInstance(false) }.thenReturn(api)
++            val result = tap(heart)
++            val request = argumentCaptor<Callback<ApiResponse>>()
++            verify(call).enqueue(request.capture())
++            request.firstValue.onResponse(call, Response.success(null))
++            assertEquals(SessionResult.RESULT_SUCCESS, result.get().resultCode)
++        }
++        assertTrue(FavoriteRegistry.resolve(FavoriteRegistry.Kind.SONG, "nd-song", false))
++        val layouts = argumentCaptor<List<CommandButton>>()
++        verify(session, org.mockito.kotlin.atLeastOnce()).setMediaButtonPreferences(eq(car), layouts.capture())
++        assertTrue(layouts.lastValue.any { it.iconResId == R.drawable.ic_favorite })
++    }
++
++    @Test
++    fun catalogHeartUsesTheHubIdentityAndTheLatestDecisionRatherThanTheLoadedMetadata() {
++        val id = "hub:dz:42"
++        playing(id)
++        FavoriteRegistry.set(FavoriteRegistry.Kind.SONG, id, true)
++        val heart = buttons().single { it.iconResId == R.drawable.ic_favorite }
++        mockStatic(HubTracks::class.java).use { tracks ->
++            tracks.`when`<Boolean> { HubTracks.isHub(id) }.thenReturn(true)
++            tracks.`when`<Boolean> { HubTracks.rate(context, id, false) }.thenReturn(true)
++            assertEquals(SessionResult.RESULT_SUCCESS, tap(heart).get().resultCode)
++            tracks.verify { HubTracks.rate(context, id, false) }
++        }
++    }
++
++    @Test
++    fun dislikeMarksTheCurrentCatalogTrackBeforeSkippingWithoutForcingPlay() {
++        playing("hub:dz:42")
++        whenever(player.hasNextMediaItem()).thenReturn(true)
++        val dislike = buttons().single { it.icon == CommandButton.ICON_THUMB_DOWN_UNFILLED }
++        mockStatic(HubDislikes::class.java).use { marks ->
++            marks.`when`<Runnable> { HubDislikes.submit("hub:dz:42", "Artist", "Title") }.thenReturn(mock())
++            assertEquals(SessionResult.RESULT_SUCCESS, tap(dislike).get().resultCode)
++        }
++        verify(player).seekToNextMediaItem()
++        verify(player, never()).play()
++    }
++
++    @Test
++    fun dislikeTargetsTheNewLibrarySongAndPausesAtTheEndOfTheQueue() {
++        playing("hub:dz:42")
++        val dislike = buttons().single { it.icon == CommandButton.ICON_THUMB_DOWN_UNFILLED }
++        playing("nd-song")
++        mockStatic(HubDislikes::class.java).use { marks ->
++            marks.`when`<Runnable> { HubDislikes.submit("nd-song", "Artist", "Title") }.thenReturn(mock())
++            assertEquals(SessionResult.RESULT_SUCCESS, tap(dislike).get().resultCode)
++        }
++        verify(player).pause()
++        verify(player, never()).seekToNextMediaItem()
++    }
++
++    @Test
++    fun aStaleDislikeDoesNotSkipARadioStationOrAnUnrecordableSong() {
++        playing("nd-song")
++        val dislike = buttons().single { it.icon == CommandButton.ICON_THUMB_DOWN_UNFILLED }
++        mockStatic(HubDislikes::class.java).use { marks ->
++            assertTrue(tap(dislike).get().resultCode < 0)
++            marks.clearInvocations()
++            playing("radio", Constants.MEDIA_TYPE_RADIO)
++            assertFalse(buttons().any { it.sessionCommand != null })
++            assertTrue(tap(dislike).get().resultCode < 0)
++            marks.verifyNoInteractions()
++        }
++        verify(player, never()).pause()
++        verify(player, never()).seekToNextMediaItem()
++    }
++}

@@ -97,6 +97,7 @@ def create_app() -> FastAPI:
         playlists,
         playback,
         plays,
+        recognition,
         recommendations,
         recommendation_pauses,
         recording_feedback,
@@ -115,8 +116,10 @@ def create_app() -> FastAPI:
     from app.upload_ingress import UploadBodyLimitMiddleware
 
     app.state.smooth_plans = {}
+    app.state.recognition_limits = recognition.RecognitionLimits()
     app.add_middleware(UploadBodyLimitMiddleware)
     app.include_router(download_pages.router)
+    app.include_router(recognition.router)
     app.include_router(recording_feedback.router)
     app.include_router(recordings.router)
     for r in (auth.router, search.router, catalog.router, discography.router, downloads.router, listen.router, library.router, medialib.router,

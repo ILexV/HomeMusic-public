@@ -51,6 +51,7 @@ def hub_env(db_file: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> I
     monkeypatch.setenv("HUB_SECRET_KEY", Fernet.generate_key().decode())
     monkeypatch.setenv("DISABLE_BACKGROUND", "true")
     monkeypatch.setenv("LLM_API_KEY", "")
+    monkeypatch.setenv("AUDD_API_TOKEN", "")
     monkeypatch.setenv("ND_SCAN_POLL_S", "0")
     monkeypatch.setenv("EMBEDDER_URL", "")  # a test that needs it mocks its own
     monkeypatch.setenv("LASTFM_API_KEY", "")

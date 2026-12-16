@@ -91,6 +91,20 @@ tracks first heard from a mix/the wave in the period that later got an own ♥ o
 (`album, playlist, search, artist, liked, library`); `quality {events_without_context, events_without_playback,
 scrobbles, legacy_finishes, inferred_launches, inferred_playlist_mixes, reconstructed_waves, first_event_at}`.
 
+## Microphone recognition
+
+Both endpoints require the current Hub session. `GET /api/recognition` returns `{enabled: boolean}`; an empty
+`AUDD_API_TOKEN` disables recognition. Record only on request, then ask for explicit permission to send **this**
+clip to AudD. `POST /api/recognition` requires `X-HomeMusic-Consent: audd`, `Content-Type: audio/wav` and a raw
+2–10 second mono PCM16 LE WAV at 16 kHz (canonical 44-byte header, no metadata, 64,044–320,044 bytes total).
+The Hub checks the body in memory before forwarding it to [AudD](https://docs.audd.io/) without account data.
+No stored clip, retries, automatic playback, download or preference change. `200` → `{artist, title}`; clients
+open the ordinary search with that text. That query follows the same history rules as a typed search.
+
+`404` no match, `403` missing consent, `400` invalid WAV, `413` too large, `415` wrong media type,
+`408` upload timeout (15 s), `429` too many attempts (per process: 1 concurrent / 6 per minute per account,
+4 concurrent / 30 per minute overall), `503` disabled, `502` provider error, `504` provider timeout (12 s).
+
 ## Search and catalog
 History belongs to the authenticated Hub account and is shared by browser sessions and the app's embedded PWA.
 It keeps the latest 30 distinct queries (case-insensitive Unicode comparison), newest first; repeating a query
