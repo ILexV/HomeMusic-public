@@ -270,6 +270,134 @@ def ev(kind: str, ref: str, position: float | None = None) -> dict[str, Any]:
             "position_s": position, "duration_s": 200, "client": "pwa"}
 
 
+async def test_preview_preserves_active_wave_and_offers_only_the_accepted_order(env, monkeypatch):
+    from app.db import session_scope
+    from app.models import DownloadBatch, PlayEvent, WaveSession
+
+    c = env["client"]
+    fake_sources(monkeypatch, [tr(5000 + i) for i in range(30)])
+    active = (await c.post("/api/wave/start", json={
+        "seed": {"ref": "dz:100"}, "mode": "discover", "preferences": {"discovery": "familiar"},
+    })).json()
+    sid = active["session_id"]
+    before = await wave_row(sid)
+    old_refs = {t["ref"] for t in active["tracks"]}
+    request = {"session_id": sid, "origin": "player", "client": "pwa-app",
+               "mode": "normal", "seed": {"genre": "rock"}, "preferences": {"discovery": "new"}}
+    r = await c.post("/api/wave/preview", json=request)
+    assert r.status_code == 200, r.text
+    draft = r.json()
+    first = {t["ref"] for t in draft["tracks"]}
+    assert len(first) == 5 and not first & old_refs
+    assert all(draft[key] == active[key] for key in ("mode", "seed", "preferences", "title"))
+    assert (await c.post(f"/api/wave/{draft['session_id']}/next", json={})).status_code == 404
+    other = (await c.post("/api/wave/preview", json={**request, "avoid": list(first)})).json()
+    new_refs = [t["ref"] for t in other["tracks"]]
+    assert len(new_refs) == 5 and not set(new_refs) & (first | old_refs)
+    new_id = other["session_id"]
+    async with session_scope() as s:
+        assert list(await s.scalars(select(WaveSession.id))) == [sid]
+        assert not await s.scalar(select(PlayEvent.id))
+        assert not await s.scalar(select(DownloadBatch.id))
+    assert not await wave_items(new_id) and not await wave_items(draft["session_id"])
+    unchanged = await wave_row(sid)
+    assert unchanged.updated_at == before.updated_at and unchanged.state_json == before.state_json
+    assert unchanged.next_calls == 0
+    assert all(item.handed_count == 1 for item in await wave_items(sid))
+    accepted = await c.post(f"/api/wave/{new_id}/accept", json={})
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["tracks"] == other["tracks"]
+    assert accepted.json()["session_id"] == new_id
+    assert [item.ref for item in await wave_items(new_id)] == new_refs
+    assert (await wave_row(new_id)).client == "pwa-app"
+    assert (await c.post(f"/api/wave/{new_id}/accept", json={})).status_code == 404
+    await wave.reset()
+    continued = await c.post(f"/api/wave/{new_id}/next", json={
+        "queued": new_refs[1:], "played": [ev("start", new_refs[0])]})
+    assert continued.status_code == 200 and continued.json()["recorded"]["accepted"] == 1
+    assert new_refs[0] not in {t["ref"] for t in continued.json()["tracks"]}
+    assert (await c.post(f"/api/wave/{draft['session_id']}/accept", json={})).status_code == 404
+
+
+async def test_preview_rechecks_blocks_and_ownership_before_promoting(env, monkeypatch):
+    from app.db import session_scope
+    from app.models import User
+
+    c = env["client"]
+    await history(env["admin"])
+    tracks = [tr(5000 + i) for i in range(20)]
+    for track in tracks:
+        track.artists.append("Кино")
+    fake_sources(monkeypatch, tracks)
+    draft = (await c.post("/api/wave/preview", json={})).json()
+    sid = draft["session_id"]
+    assert draft["tracks"]
+    async with session_scope() as s:
+        other = await s.get(User, await add_user("other"))
+    for action in (wave.poll_preview, wave.accept_preview):
+        with pytest.raises(wave.WaveError) as err:
+            await action(other, sid)
+        assert err.value.status == 404
+    res = await c.post("/api/recommendations/pauses", json={"action": "block_artist", "ref": "dz:100"})
+    assert res.status_code == 201, res.text
+    assert (await c.post(f"/api/wave/{sid}/accept", json={})).status_code == 409
+    assert not await wave_row(sid) and not await wave_items(sid)
+    new = await c.post("/api/wave/preview", json={})
+    assert new.status_code == 200 and not new.json()["tracks"]
+
+
+async def test_preview_rejects_an_old_mood_and_unavailable_audio_without_substitution(env, monkeypatch):
+    from app import listen
+
+    c = env["client"]
+    fake_sources(monkeypatch, [tr(5000 + i) for i in range(20)])
+    first = (await c.post("/api/wave/start", json={"seed": {"ref": "dz:100"}})).json()
+    sid = first["session_id"]
+    old = (await c.post("/api/wave/preview", json={"session_id": sid})).json()
+    await c.post(f"/api/wave/{sid}/next", json={"preferences": {"discovery": "new"}})
+    assert (await c.post(f"/api/wave/{old['session_id']}/accept", json={})).status_code == 409
+    assert not await wave_row(old["session_id"])
+    new = (await c.post("/api/wave/preview", json={"session_id": sid})).json()
+    assert new["preferences"]["discovery"] == "new"
+
+    async def prepare(uid, refs, *, timeout_s):
+        return {ref: "unavailable" if ref == new["tracks"][0]["ref"] else "ready" for ref in refs}
+
+    monkeypatch.setattr(listen, "prepare_full", prepare)
+    assert (await c.post(f"/api/wave/{new['session_id']}/accept", json={})).status_code == 409
+    assert not await wave_row(new["session_id"]) and not await wave_items(new["session_id"])
+
+
+async def test_pending_genre_preview_polls_without_exposures_and_consumes_once(env, monkeypatch):
+    from app import listen
+
+    c = env["client"]
+    seed = {"genre": "rock", "second_genre": "pop", "first_percent": 70}
+    ready = False
+
+    async def genre_tracks(genre, page):
+        return [tr((5000 if genre == "rock" else 6000) + i) for i in range(36)] if not page else []
+
+    async def prepare(uid, refs, *, timeout_s):
+        assert uid != env["admin"]  # a draft never replaces the active recording reserve
+        return {ref: "ready" if ready else "pending" for ref in refs}
+
+    monkeypatch.setattr(wave, "genre_tracks", genre_tracks)
+    monkeypatch.setattr(listen, "prepare_full", prepare)
+    draft = (await c.post("/api/wave/preview", json={"seed": seed})).json()
+    sid = draft["session_id"]
+    assert draft["pending"] and not draft["tracks"]
+    assert (await c.post(f"/api/wave/{sid}/accept", json={})).status_code == 409
+    ready = True
+    shown = (await c.post(f"/api/wave/{sid}/preview", json={})).json()
+    assert shown["seed"] == seed
+    assert [t["ref"][3] for t in shown["tracks"]] == list("56555")
+    assert not await wave_row(sid) and not await wave_items(sid)
+    both = await asyncio.gather(*(c.post(f"/api/wave/{sid}/accept", json={}) for _ in range(2)))
+    assert sorted(r.status_code for r in both) == [200, 404]
+    assert [row.handed_count for row in await wave_items(sid)] == [1] * 5
+
+
 async def test_nothing_to_start_from(env) -> None:
     r = await env["client"].post("/api/wave/start", json={})
 

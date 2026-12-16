@@ -2,7 +2,8 @@ import { Button, Palette } from "std-widgets.slint";
 import { Theme, ScrollPort } from "theme.slint";
 import { AudioPanel } from "audio.slint";
 import { ModesPanel, ModeRecommendation } from "modes.slint";
-import { StreamInfoPanel } from "stream-info.slint";
+import { StreamInfoPanel, RecordingRow } from "stream-info.slint";
+export { RecordingRow }
 import { OfflinePanel, OfflineRow } from "offline.slint";
 import { LyricsPanel, LyricLine } from "lyrics.slint";
 import { SmartPlaylistsPanel, SmartPlaylistRow, SmartRuleRow } from "smart_playlists.slint";
@@ -34,6 +35,9 @@ export component ToolsWindow inherits Window {
     in-out property <int> modes-shuffle;
     in-out property <bool> modes-smart-enabled: true;
     in-out property <bool> modes-can-smart;
+    in property <bool> modes-can-smooth;
+    in property <bool> modes-smoothing;
+    callback modes-smooth();
     in-out property <string> modes-status;
     in-out property <[ModeRecommendation]> modes-recommendations;
     callback modes-set-repeat(int);
@@ -48,6 +52,15 @@ export component ToolsWindow inherits Window {
     in-out property <string> info-download;
     in-out property <string> info-message;
     callback info-refresh();
+    in property <[RecordingRow]> recordings;
+    in property <string> recording-selected;
+    in property <string> recording-audition;
+    in property <string> recording-status;
+    in property <bool> recording-busy;
+    in property <bool> recording-available;
+    callback load-recordings();
+    callback compare-recording(string);
+    callback choose-recording(string);
     in-out property <[OfflineRow]> offline-rows;
     in-out property <string> offline-status;
     in-out property <string> offline-usage;
@@ -133,12 +146,23 @@ export component ToolsWindow inherits Window {
     in-out property <bool> recommendations-unseen;
     in-out property <int> recommendations-target;
     in property <[string]> recommendations-targets;
+    in property <[string]> recommendations-artists;
+    callback recommendations-block-artist(string);
     in property <string> recommendations-status;
     in property <string> recommendations-wave-status;
+    in property <string> recommendations-preview-note;
+    in property <string> recommendations-preview-tracks;
+    in property <bool> recommendations-preview-busy;
+    in property <bool> recommendations-accepting;
     in property <string> recommendations-quality;
     in property <string> recommendations-explanation;
     in property <[RecommendationRow]> recommendations-pauses;
     in property <[RecommendationRow]> recommendations-releases;
+    in property <[RecommendationRow]> recommendations-subscriptions;
+    in-out property <[RecommendationRow]> recommendations-artist-results;
+    in-out property <string> recommendations-artist-query;
+    callback recommendations-find-artist(string);
+    callback recommendations-subscribe(string, bool);
     in property <bool> recommendations-busy;
     in property <bool> recommendations-wave-active;
     in property <bool> recommendations-recording-reported;
@@ -147,6 +171,9 @@ export component ToolsWindow inherits Window {
     callback recommendations-retry-recording();
     callback recommendations-refresh();
     callback recommendations-start-wave();
+    callback recommendations-preview-wave();
+    callback recommendations-accept-wave();
+    callback recommendations-discard-wave();
     callback recommendations-apply-wave();
     callback recommendations-load-wave();
     callback recommendations-target-changed();
@@ -173,7 +200,7 @@ export component ToolsWindow inherits Window {
                         { panel: 7, group: "Подключение и файлы", name: "Учётная запись" },
                         { panel: 6, group: "", name: "Устройства" },
                         { panel: 3, group: "", name: "Офлайн-музыка" },
-                        { panel: 2, group: "Инструменты", name: "Источник трека" },
+                        { panel: 2, group: "Инструменты", name: "Источник и версии" },
                         { panel: 4, group: "", name: "Текст песни" },
                         { panel: 5, group: "", name: "Умные плейлисты" },
                     ] : VerticalLayout {
@@ -203,6 +230,8 @@ export component ToolsWindow inherits Window {
             if root.active-panel == 1 : ModesPanel {
                 repeat-mode: root.modes-repeat; shuffle-mode: root.modes-shuffle;
                 smart-enabled: root.modes-smart-enabled; can-smart: root.modes-can-smart;
+                can-smooth: root.modes-can-smooth; smoothing: root.modes-smoothing;
+                smooth => { root.modes-smooth(); }
                 status: root.modes-status; recommendations: root.modes-recommendations;
                 set-repeat(value) => { root.modes-set-repeat(value); }
                 set-shuffle(value) => { root.modes-set-shuffle(value); }
@@ -214,6 +243,12 @@ export component ToolsWindow inherits Window {
                 title: root.info-title; source: root.info-source; kind: root.info-kind;
                 format: root.info-format; download: root.info-download; message: root.info-message;
                 refresh => { root.info-refresh(); }
+                recordings: root.recordings; selected: root.recording-selected;
+                audition: root.recording-audition; status: root.recording-status;
+                busy: root.recording-busy; available: root.recording-available;
+                load-recordings => { root.load-recordings(); }
+                compare(key) => { root.compare-recording(key); }
+                choose(key) => { root.choose-recording(key); }
             }
             if root.active-panel == 3 : OfflinePanel {
                 rows: root.offline-rows; status: root.offline-status; usage: root.offline-usage;
@@ -291,12 +326,23 @@ export component ToolsWindow inherits Window {
                 unseen <=> root.recommendations-unseen;
                 target <=> root.recommendations-target;
                 targets: root.recommendations-targets;
+                artists: root.recommendations-artists;
+                block-artist(artist) => { root.recommendations-block-artist(artist); }
                 status: root.recommendations-status;
                 wave-status: root.recommendations-wave-status;
+                preview-note: root.recommendations-preview-note;
+                preview-tracks: root.recommendations-preview-tracks;
+                preview-busy: root.recommendations-preview-busy;
+                accepting: root.recommendations-accepting;
                 quality: root.recommendations-quality;
                 explanation: root.recommendations-explanation;
                 pauses: root.recommendations-pauses;
                 releases: root.recommendations-releases;
+                subscriptions: root.recommendations-subscriptions;
+                artist-results <=> root.recommendations-artist-results;
+                artist-query <=> root.recommendations-artist-query;
+                find-artist(query) => { root.recommendations-find-artist(query); }
+                subscribe(artist, subscribe) => { root.recommendations-subscribe(artist, subscribe); }
                 busy: root.recommendations-busy;
                 wave-active: root.recommendations-wave-active;
                 recording-reported: root.recommendations-recording-reported;
@@ -305,6 +351,9 @@ export component ToolsWindow inherits Window {
                 retry-recording => { root.recommendations-retry-recording(); }
                 refresh => { root.recommendations-refresh(); }
                 start-wave => { root.recommendations-start-wave(); }
+                preview-wave => { root.recommendations-preview-wave(); }
+                accept-wave => { root.recommendations-accept-wave(); }
+                discard-wave => { root.recommendations-discard-wave(); }
                 apply-wave => { root.recommendations-apply-wave(); }
                 load-wave => { root.recommendations-load-wave(); }
                 target-changed => { root.recommendations-target-changed(); }

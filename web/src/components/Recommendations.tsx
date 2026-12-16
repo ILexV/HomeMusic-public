@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { errorMessage } from '../api/client';
 import { recommendationsApi, type PauseAction } from '../api/recommendations';
+import { hubEvents } from '../lib/events';
 import { useAsync } from '../lib/hooks';
-import { interruptRecording, retryRecording } from '../lib/listen';
+import { interruptRecording, pruneBlockedRecommendations, retryRecording } from '../lib/listen';
 import { Link } from '../lib/router';
 import { useSession } from '../lib/session';
+import { refreshSmartRecommendations } from '../lib/smartShuffle';
 import { refreshWaveRecommendations } from '../lib/wave';
 import { Button, ErrorState, Loading, Notice } from './ui';
 
@@ -12,7 +14,19 @@ export const PAUSE_LABELS: Record<PauseAction, string> = {
   today: 'Не предлагать до конца дня',
   week: 'Пауза трека на 7 дней',
   less_artist: 'Меньше исполнителя на 30 дней',
+  block_track: 'Не предлагать этот трек',
+  block_artist: 'Не предлагать исполнителя',
 };
+
+// Connected tabs receive this change together, including the tab that made it.
+export function refreshAfterRestriction(permanent: boolean) {
+  if (permanent) {
+    if (hubEvents.connected) return;
+    void pruneBlockedRecommendations();
+    refreshSmartRecommendations();
+  }
+  refreshWaveRecommendations();
+}
 
 /** Fetch only recorded reasons, and only when expanded; never guess from today's taste. */
 export function RecommendationExplanation({ context, refId, songId, reasons }: {
@@ -32,42 +46,66 @@ export function RecommendationExplanation({ context, refId, songId, reasons }: {
   </details>;
 }
 
-export function TemporaryTrackActions({ refId, songId }: { refId: string; songId?: string | null }) {
+type TrackIdentity = { refId: string; songId?: string | null };
+
+export function TemporaryTrackActions({ refId, songId }: TrackIdentity) {
   const { me } = useSession();
-  const [busy, setBusy] = useState<PauseAction | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  return <TrackRestrictions key={`${me.id}:${refId}:${songId ?? ''}`} refId={refId} songId={songId} />;
+}
+
+function TrackRestrictions({ refId, songId }: TrackIdentity) {
+  const [open, setOpen] = useState(false);
+  const participants = useAsync((signal) => recommendationsApi.artists(refId, songId, signal), [refId, songId], open);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ permanent: boolean; message: string; error?: boolean } | null>(null);
   const request = useRef<AbortController | null>(null);
-  useEffect(() => {
-    request.current = null;
-    setBusy(null); setMessage(null); setError(null);
-    return () => request.current?.abort();
-  }, [me.id, refId, songId]);
-  const pause = async (action: PauseAction) => {
+  useEffect(() => () => request.current?.abort(), []);
+  const pause = async (action: PauseAction, artist?: string) => {
     if (request.current) return;
     const ctl = new AbortController();
     request.current = ctl;
-    setBusy(action); setError(null); setMessage(null);
+    setBusy(artist ?? action); setFeedback(null);
     try {
-      const saved = await recommendationsApi.pause(action, { ref: refId, nd_song_id: songId }, ctl.signal);
+      const saved = await recommendationsApi.pause(action, { ref: refId, nd_song_id: songId, artist }, ctl.signal);
       if (ctl.signal.aborted) return;
-      setMessage(`${saved.label} · до ${new Date(saved.expires_at).toLocaleString()}`);
-      refreshWaveRecommendations();
-    } catch (e) { if (!ctl.signal.aborted) setError(errorMessage(e)); }
-    finally { if (!ctl.signal.aborted) { request.current = null; setBusy(null); } }
+      const permanent = saved.expires_at === null;
+      const message = saved.expires_at ? `${saved.label} · до ${new Date(saved.expires_at).toLocaleString()}`
+        : `Больше не предлагаем: ${saved.label}. Блокировку можно снять в любой момент.`;
+      setFeedback({ permanent, message });
+      refreshAfterRestriction(permanent);
+    } catch (e) {
+      if (!ctl.signal.aborted) setFeedback({ permanent: action.startsWith('block_'), message: errorMessage(e), error: true });
+    } finally { if (!ctl.signal.aborted) { request.current = null; setBusy(null); } }
   };
-  return <details className="text-sm">
-    <summary className="cursor-pointer py-2 text-muted">Временно не рекомендовать</summary>
-    <p className="mb-2 text-xs text-muted">Это не дизлайк. Песня продолжит играть; вручную её можно слушать всегда. До конца дня — по часовому поясу сервера.</p>
-    <div className="flex flex-wrap gap-2">{(Object.keys(PAUSE_LABELS) as PauseAction[]).map((action) =>
-      <Button key={action} small busy={busy === action} disabled={!!busy} onClick={() => void pause(action)}>{PAUSE_LABELS[action]}</Button>)}</div>
-    {message && <div className="mt-2"><Notice kind="info">{message}</Notice></div>}
-    {error && <div className="mt-2"><Notice kind="error">{error}</Notice></div>}
-    <Link to="/recommendations/pauses" className="mt-2 inline-block py-2 text-accent hover:underline">Все паузы и отмена</Link>
-  </details>;
+  const status = feedback &&
+    <div className="mt-2" role="status"><Notice kind={feedback.error ? 'error' : 'info'}>{feedback.message}</Notice></div>;
+  return <>
+    <details className="text-sm">
+      <summary className="cursor-pointer py-2 text-muted">Временно не рекомендовать</summary>
+      <p className="mb-2 text-xs text-muted">Это не дизлайк. Песня продолжит играть; вручную её можно слушать всегда. До конца дня — по часовому поясу сервера.</p>
+      <div className="flex flex-wrap gap-2">{(['today', 'week', 'less_artist'] as const).map((action) =>
+        <Button key={action} small busy={busy === action} disabled={!!busy} onClick={() => void pause(action)}>{PAUSE_LABELS[action]}</Button>)}</div>
+      {!feedback?.permanent && status}
+      <Link to="/recommendations/pauses" className="mt-2 inline-block py-2 text-accent hover:underline">Все паузы и отмена</Link>
+    </details>
+    <details className="text-sm" onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary className="cursor-pointer py-2 text-muted">Исключить из рекомендаций</summary>
+      <p className="mb-2 text-xs text-muted">До отмены. Текущая песня продолжит играть. Лайки, плейлисты и ручное воспроизведение не изменятся.</p>
+      <Button small busy={busy === 'block_track'} disabled={!!busy} onClick={() => void pause('block_track')}>{PAUSE_LABELS.block_track}</Button>
+      {open && (participants.loading ? <Loading text="Ищем исполнителей…" />
+        : participants.error ? <ErrorState text={participants.error} onRetry={() => participants.reload()} />
+        : <div className="mt-3 space-y-2">
+          <p className="text-xs text-muted">Или выберите исполнителя. Исключим и совместные треки с его участием.</p>
+          <div className="flex flex-wrap gap-2">{participants.data?.artists.map((artist) =>
+            <Button key={artist} small busy={busy === artist} disabled={!!busy} onClick={() => void pause('block_artist', artist)}>Не предлагать: {artist}</Button>)}</div>
+        </div>)}
+      {feedback?.permanent && status}
+      <Link to="/recommendations/pauses" className="mt-2 inline-block py-2 text-accent hover:underline">Паузы и блокировки</Link>
+    </details>
+  </>;
 }
 
-export function RecordingFeedback({ refId, binding }: { refId: string; binding?: string | null }) {
+export function RecordingFeedback({ refId, sourceRef = refId, binding }: { refId: string; sourceRef?: string; binding?: string | null }) {
   const { me } = useSession();
   const [saved, setSaved] = useState<{ id: number; message: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -76,7 +114,7 @@ export function RecordingFeedback({ refId, binding }: { refId: string; binding?:
   useEffect(() => {
     setSaved(null); setError(null); setBusy(false);
     return () => { active.current?.abort(); active.current = null; };
-  }, [me.id, refId]);
+  }, [me.id, refId, sourceRef]);
   const submit = async (undo = false) => {
     if (active.current || (!undo && !binding)) return;
     const ctl = new AbortController(); active.current = ctl;
@@ -86,8 +124,8 @@ export function RecordingFeedback({ refId, binding }: { refId: string; binding?:
         await recommendationsApi.undoRecording(saved.id, ctl.signal);
         if (!ctl.signal.aborted) setSaved(null);
       } else if (binding) {
-        const actual = await recommendationsApi.currentRecording(refId, ctl.signal);
-        const result = await recommendationsApi.wrongRecording(refId, actual.binding, ctl.signal);
+        const actual = await recommendationsApi.currentRecording(sourceRef, ctl.signal);
+        const result = await recommendationsApi.wrongRecording(sourceRef, actual.binding, ctl.signal);
         if (!ctl.signal.aborted) {
           setSaved(result);
           interruptRecording(refId, binding);

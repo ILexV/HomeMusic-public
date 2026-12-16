@@ -1,10 +1,18 @@
 """Server-bound recording observations and reversible, account-owned file reports."""
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Index, String, UniqueConstraint
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models import Base, utcnow
+
+
+class RecordingPreference(Base):
+    __tablename__ = "recording_preferences"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    ref: Mapped[str] = mapped_column(String(512), primary_key=True)
+    candidate_json: Mapped[dict] = mapped_column(JSON)
 
 
 class RecordingBinding(Base):

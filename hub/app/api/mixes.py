@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import time
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,13 +27,72 @@ from app.config import get_settings
 from app.db import get_session
 from app.jobs.queue import notify
 from app.library.owned import annotate_tracks
-from app.mixes import core
+from app.mixes import core, rhythm, smooth
 from app.mixes.build import GENERATOR_TITLES, MODE_TITLES
 from app.models import Job, Mix, MixItem, Track, User
+from app.recommendation_policy import read_policy
 from app.recommendations import stored_reasons
 from app.services import svc
 
 router = APIRouter(tags=["mixes"])
+
+
+RecordingRef = Annotated[str, StringConstraints(pattern=r"^(nd|dz|hm|file):.+$", max_length=512)]
+
+
+class SmoothIn(BaseModel):
+    refs: list[RecordingRef | None] = Field(min_length=2, max_length=5000)
+    daily: bool = False
+    keep_first: bool = False
+
+
+@router.get("/api/mixes/rhythm")
+async def recording_rhythm(ref: RecordingRef, user: User = Depends(current_user)):
+    files = await smooth.sources(user.id, [ref])
+    data = await rhythm.analyze(files[ref].path) if ref in files else None
+    if not data:
+        raise HTTPException(404, "Для этой записи недостаточно данных о ритме и тональности")
+    return data
+
+
+async def _advance(request: Request, user_id: int, plan: smooth.Plan) -> dict:
+    plans = request.app.state.smooth_plans
+    if plan.busy:
+        raise HTTPException(409, "Подготовка уже идёт")
+    plan.busy = True
+    try:
+        if not plan.processed:
+            plan.files = await smooth.sources(user_id, plan.refs)
+        await plan.advance()
+        if plan.processed == len(plan.refs):
+            return await plan.finish(user_id)
+        plan.until = time.monotonic() + 90
+        return {"ticket": plan.ticket, "processed": plan.processed}
+    finally:
+        plan.busy = False
+        if not plan.processed or plan.processed == len(plan.refs):
+            del plans[user_id]
+
+
+@router.post("/api/mixes/smooth")
+async def smooth_start(body: SmoothIn, request: Request, user: User = Depends(current_user)):
+    plans = request.app.state.smooth_plans
+    now = time.monotonic()
+    for uid in [uid for uid, p in plans.items() if not p.busy and p.until <= now]:
+        del plans[uid]
+    if (user.id not in plans and len(plans) >= 32) or (user.id in plans and plans[user.id].busy):
+        raise HTTPException(429, "Анализ занят. Повторите чуть позже.")
+    plan = smooth.Plan(body.refs, body.daily, body.keep_first)
+    plans[user.id] = plan
+    return await _advance(request, user.id, plan)
+
+
+@router.post("/api/mixes/smooth/{ticket}")
+async def smooth_more(ticket: str, request: Request, user: User = Depends(current_user)):
+    plan = request.app.state.smooth_plans.get(user.id)
+    if not plan or ticket != plan.ticket or plan.until <= time.monotonic():
+        raise HTTPException(404, "Подготовка устарела. Запустите плавный микс заново.")
+    return await _advance(request, user.id, plan)
 
 
 async def mix_out(s: AsyncSession, mix: Mix, user_id: int) -> MixOut:
@@ -40,8 +102,11 @@ async def mix_out(s: AsyncSession, mix: Mix, user_id: int) -> MixOut:
     annotated = await annotate_tracks(s, [t for t in tracks if t.source != "nd"], user_id)
     by_ref = {t.ref: t for t in annotated}
     out: list[MixTrackOut] = []
+    policy = await read_policy(s, user_id, permanent_only=True)
     for i, t in zip(items, tracks, strict=True):
         base = by_ref.get(t.ref)
+        if policy.permanent(t.ref, i.nd_song_id or (base.nd_song_id if base else None), t.artist, t.title, t.artists):
+            continue
         d = base.model_dump() if base is not None else {**t.model_dump(), "owned": bool(i.nd_song_id),
                                                         "library_track_id": i.track_id}
         if i.nd_song_id:

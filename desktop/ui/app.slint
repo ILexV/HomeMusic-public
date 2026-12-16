@@ -6,8 +6,8 @@ export { VisualizationMode }
 
 export { ItemActions, TrackList, TrackPlacement } from "item-menus.slint";
 import { AlbumItem, AlbumSections, ArtistItem, CatalogHit, HomeRow, HomeSection, QueueItem } from "types.slint";
-import { ToolsWindow, ModeRecommendation, OfflineRow, LyricLine, SmartPlaylistRow, SmartRuleRow, DeviceRow, RecommendationRow } from "tools.slint";
-export { ToolsWindow, ModeRecommendation, OfflineRow, LyricLine, SmartPlaylistRow, SmartRuleRow, DeviceRow, RecommendationRow }
+import { ToolsWindow, ModeRecommendation, OfflineRow, LyricLine, SmartPlaylistRow, SmartRuleRow, DeviceRow, RecommendationRow, RecordingRow } from "tools.slint";
+export { ToolsWindow, ModeRecommendation, OfflineRow, LyricLine, SmartPlaylistRow, SmartRuleRow, DeviceRow, RecommendationRow, RecordingRow }
 import { DiscographyPanel } from "discography.slint";
 export { Discography } from "discography.slint";
 import { SimilarPanel } from "similar.slint";
@@ -133,6 +133,8 @@ export component AppWindow inherits Window {
     in-out property <[HomeSection]> home-sections;
     in-out property <[string]> wave-genres;
     in-out property <bool> wave-start-busy;
+    in property <string> release-notice;
+    callback release-notice-action(bool);
 
     callback play-pause();
     callback stop();
@@ -316,7 +318,7 @@ export component AppWindow inherits Window {
                             spacing: 8px;
                             cross-axis-alignment: center;
 
-                            HorizontalLayout {
+                            if root.release-notice == "" : HorizontalLayout {
                                 horizontal-stretch: 0;
                                 spacing: 6px;
                                 cross-axis-alignment: center;
@@ -332,13 +334,49 @@ export component AppWindow inherits Window {
                                     vertical-alignment: center;
                                 }
                             }
-                            Text {
+                            if root.release-notice == "" : Text {
                                 text: root.error != "" ? root.error : root.status;
                                 color: root.error != "" ? Theme.orange : Theme.dim;
                                 font-size: 11px;
                                 overflow: elide;
                                 vertical-alignment: center;
                                 horizontal-stretch: 1;
+                            }
+                            if root.release-notice != "" : HorizontalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 4px;
+                                notice-keys := FocusScope {
+                                    horizontal-stretch: 1;
+                                    height: 22px;
+                                    accessible-role: button;
+                                    accessible-label: "Новый релиз: " + root.release-notice + ". Открыть альбом";
+                                    accessible-action-default => { root.release-notice-action(true); }
+                                    key-pressed(event) => {
+                                        if event.text == Key.Return || event.text == " " {
+                                            if !event.repeat { root.release-notice-action(true); }
+                                            return accept;
+                                        }
+                                        reject
+                                    }
+                                    Rectangle {
+                                        background: notice-touch.has-hover || notice-keys.has-focus ? Theme.raised : transparent;
+                                        HorizontalLayout {
+                                            spacing: 5px;
+                                            Text {
+                                                text: "Новый релиз: " + root.release-notice;
+                                                color: Theme.text; font-size: 12px; overflow: elide;
+                                                horizontal-stretch: 1; vertical-alignment: center;
+                                            }
+                                            Text { text: "Открыть"; font-size: 12px; color: Theme.orange; vertical-alignment: center; }
+                                        }
+                                        notice-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.release-notice-action(true); }
+                                        }
+                                        Tooltip { text: @markdown("Новый релиз: \{root.release-notice} · Открыть альбом"); }
+                                    }
+                                }
+                                TitleButton { glyph: "×"; tip: "Скрыть уведомление"; clicked => { root.release-notice-action(false); } }
                             }
                             TitleButton { icon: "settings"; tip: "Настройки плеера и подключение"; clicked => { root.open-tools(); } }
                             ModeSwitch {

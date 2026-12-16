@@ -111,6 +111,108 @@ async def test_library_search_finds_substrings_regardless_of_unicode_case(env, m
         assert {t["nd_song_id"] for t in response.json()["library"]} == expected, query
 
 
+async def test_library_only_does_not_send_the_query_to_external_catalogs(env, monkeypatch):
+    from app.services import svc
+
+    # A catalog failure would still yield HTTP 200; assert that no request was attempted.
+    from unittest.mock import AsyncMock
+
+    deezer, hitmoz = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(svc, "deezer", deezer)
+    monkeypatch.setattr(svc, "hitmoz_catalog", hitmoz)
+    response = await env["client"].get("/api/search", params={"q": "Кино", "library_only": 1})
+    assert response.status_code == 200
+    assert [t["nd_song_id"] for t in response.json()["library"]] == ["ndK"]
+    assert not deezer.mock_calls and not hitmoz.mock_calls
+
+
+@pytest.fixture
+def library_search(env, monkeypatch):
+    from app.services import svc
+
+    monkeypatch.setattr(svc, "deezer", None)
+    monkeypatch.setattr(svc, "hitmoz_catalog", None)
+
+    async def search(q):
+        response = await env["client"].get("/api/search", params={"q": q})
+        assert response.status_code == 200, response.text
+        return [t["nd_song_id"] for t in response.json()["library"]]
+
+    return search
+
+
+async def test_search_typing_variants_across_library_tags(library_search):
+    await add_track("The Weeknd", "Blinding Lights", "weeknd", album="After Hours")
+    await add_track("Oxxxymiron", "Город под подошвой", "ox")
+    await add_track("Miyagi", "Captain", "mi")
+    await add_track("Linkin Park", "Numb", "lp")
+    await add_track("Eminem", "Lose Yourself", "em")
+    await add_track("Король и Шут", "Лесник (Live)", "kish")
+    await add_track("Земфира", "Самолёт", "zem")
+    for query, expected in [
+        ("викенд", "weeknd"), ("оксимирон", "ox"), ("миаги", "mi"), ("линкин парк", "lp"),
+        ("rbyj", "ndK"), ("ьшнфпш", "mi"), ("emniем", "em"), ("корольишут", "kish"),
+        ("Zemfira", "zem"), ("САМОЛЕТ", "zem"), ("Земифра", "zem"), ("земира", "zem"),
+        ("afterhours", "weeknd"), ("hours — викенд ligths", "weeknd"), ("live лесник", "kish"),
+    ]:
+        assert (await library_search(query))[0] == expected, query
+
+    assert await library_search("кно") == []  # no one-letter guesses on a three-letter query
+    assert await library_search("Eminem Numb") == []  # don't ignore unmatched words
+    assert await library_search("Кино X") == []
+
+
+async def test_library_search_prioritizes_exact_fields_then_personal_history(library_search):
+    from sqlalchemy import select
+
+    from app.db import session_scope
+    from app.models import PlayEvent, User, utcnow
+
+    await add_track("A", "Gravtiy", "typo")
+    await add_track("B", "Gravity Waves", "partial")
+    await add_track("C", "Swim", "album", album="Gravity")
+    await add_track("Gravity", "Dive", "artist", deezer_track_id="121")
+    await add_track("D", "Gravity", "title")
+
+    async with session_scope() as s:
+        admin = await s.scalar(select(User).where(User.nd_username == "admin"))
+        other = User(nd_username="guest", nd_password_enc="unused")
+        s.add(other)
+        await s.flush()
+        for i, (user, song, ref) in enumerate([
+            (other, "title", None), (other, "title", None), (admin, "partial", None),
+            (admin, "partial", None), (admin, None, "dz:121"), (admin, "typo", None),
+        ]):
+            s.add(PlayEvent(user_id=user.id, event_id=str(i), ts=utcnow(), kind="finish",
+                            nd_song_id=song, ref=ref, client="pwa"))
+
+    assert await library_search("Gravity") == ["artist", "album", "title", "partial", "typo"]
+    async with session_scope() as s:
+        for i in range(2):
+            s.add(PlayEvent(user_id=admin.id, event_id=f"new-{i}", ts=utcnow(), kind="finish",
+                            nd_song_id="title", client="navidrome"))
+    assert (await library_search("Gravity"))[0] == "title"
+
+
+async def test_library_search_ranks_before_limiting_and_observes_changes(library_search):
+    from app.db import session_scope
+    from app.models import Track
+
+    for n in range(20):
+        await add_track("Север", f"Полюс {n}", f"song-{n}")
+    assert (await library_search("полюс"))[0] == "song-0"
+    track_id = await add_track("Группа", "Полюс", "new")
+    assert (await library_search("полюс"))[0] == "new"
+    async with session_scope() as s:
+        track = await s.get(Track, track_id)
+        track.title = "Станция"
+    assert "new" not in await library_search("полюс")
+    assert await library_search("станция") == ["new"]
+    async with session_scope() as s:
+        await s.delete(await s.get(Track, track_id))
+    assert await library_search("станция") == []
+
+
 @pytest.mark.parametrize("failed", ["artist", "album", "track"])
 async def test_search_keeps_available_sections_on_partial_catalog_failure(env, monkeypatch, failed):
     from app.catalog.deezer import BASE_URL

@@ -4,6 +4,8 @@ import { ApiError, UNAUTHORIZED_EVENT, api, errorMessage, resetApiSession } from
 import type { MeOut } from './api/types';
 import { MiniPlayer, PlayerSpacer } from './components/MiniPlayer';
 import { Overlays } from './components/Overlays';
+import { ReleaseNotifications } from './components/ReleaseNotifications';
+import { WavePreviewDialog } from './components/WavePreview';
 import { TabBar, type Tab } from './components/TabBar';
 import { ErrorState, Spinner, cx } from './components/ui';
 import { STANDALONE } from './lib/embedded';
@@ -96,7 +98,7 @@ const ROUTES: RouteDef[] = [
   ['/more', 'more', () => <MorePage />],
   ['/recommendations', 'more', () => <RecommendationQualityPage />],
   ['/recommendations/pauses', 'more', () => <RecommendationPausesPage />],
-  ['/releases', 'more', () => <ReleasesPage />],
+  ['/releases', 'more', (_, r) => <ReleasesPage tab={r.query.get('tab')} />],
   ['/admin', 'more', () => <AdminPage />],
   ['/admin/system', 'more', () => <SystemHealthPage />],
   ['/admin/user/:id', 'more', (p) => <AdminUserPage key={p.id} id={Number(p.id)} />],
@@ -226,7 +228,7 @@ export function App() {
   return (
     <SessionContext.Provider key={me.id} value={{ me, logout }}>
       <main className={cx('mx-auto min-h-dvh', wide ? 'max-w-6xl' : 'max-w-2xl', !fullPlayer && 'pb-[calc(var(--tabbar-h)+16px+env(safe-area-inset-bottom))]')}>
-        {resolved?.node}
+        <ReleaseNotifications>{resolved?.node}</ReleaseNotifications>
         {!fullPlayer && <PlayerSpacer />}
       </main>
       {!fullPlayer && (
@@ -236,6 +238,7 @@ export function App() {
         </>
       )}
       <Overlays />
+      <WavePreviewDialog />
     </SessionContext.Provider>
   );
 }

@@ -49,12 +49,12 @@ export interface RecommendationQuality {
   limitations: string[];
 }
 
-export type PauseAction = 'today' | 'week' | 'less_artist';
+export type PauseAction = 'today' | 'week' | 'less_artist' | 'block_track' | 'block_artist';
 export interface RecommendationPause {
   id: number;
   action: PauseAction;
   label: string;
-  expires_at: string;
+  expires_at: string | null;
   ref: string | null;
   nd_song_id: string | null;
   artist: string | null;
@@ -79,6 +79,14 @@ export interface Releases {
   items: Release[];
 }
 
+interface QueuedRecommendation {
+  ref?: string | null;
+  nd_song_id?: string | null;
+  artist?: string | null;
+  title?: string | null;
+  artists?: readonly (string | { name: string })[] | null;
+}
+
 export const recommendationsApi = {
   currentRecording: (ref: string, signal?: AbortSignal) =>
     request<{ ref: string; binding: string }>('GET', withQuery('/api/recording-feedback/current', { ref }), { signal }),
@@ -91,8 +99,15 @@ export const recommendationsApi = {
   explain: (context: string, ref: string, nd_song_id?: string | null, signal?: AbortSignal) =>
     request<{ reasons: string[] }>('GET', withQuery('/api/recommendations/explain', { context, ref, nd_song_id }), { signal }),
   pauses: (signal?: AbortSignal) => request<{ items: RecommendationPause[] }>('GET', '/api/recommendations/pauses', { signal }),
-  pause: (action: PauseAction, track: { ref?: string; nd_song_id?: string | null }, signal?: AbortSignal) =>
-    request<RecommendationPause>('POST', '/api/recommendations/pauses', { json: { action, ref: track.ref, nd_song_id: track.nd_song_id }, signal }),
+  artists: (ref: string, nd_song_id?: string | null, signal?: AbortSignal) =>
+    request<{ artists: string[] }>('GET', withQuery('/api/recommendations/pauses/artists', { ref, nd_song_id }), { signal }),
+  blocked: (items: readonly QueuedRecommendation[], signal?: AbortSignal) =>
+    request<{ blocked: number[] }>('POST', '/api/recommendations/pauses/blocked', {
+      json: { items: items.map(({ ref, nd_song_id, artist, title, artists }) =>
+        ({ ref, nd_song_id, artist, title, artists: artists?.map((a) => typeof a === 'string' ? a : a.name) })) }, signal,
+    }),
+  pause: (action: PauseAction, track: { ref?: string; nd_song_id?: string | null; artist?: string }, signal?: AbortSignal) =>
+    request<RecommendationPause>('POST', '/api/recommendations/pauses', { json: { action, ...track }, signal }),
   unpause: (id: number, signal?: AbortSignal) => request<void>('DELETE', `/api/recommendations/pauses/${id}`, { signal }),
   releases: (period: ReleasePeriod, unseen: boolean, signal?: AbortSignal) =>
     request<Releases>('GET', withQuery('/api/releases', { period, unseen }), { signal }),

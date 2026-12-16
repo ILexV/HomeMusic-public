@@ -22,7 +22,7 @@ def _without_sound(inputs: build.ReplayInputs, profile: Profile, cfg):
     for entry in inputs.candidates:
         c = copy(entry.candidate)
         c.sim, c.familiar, c.novelty = None, False, None
-        reason = "temporary_pause" if entry.blocked else build.keep_reason(c, profile, cfg)
+        reason = entry.restriction or build.keep_reason(c, profile, cfg)
         contributions = None
         if reason is None:
             build.apply_score(c, inputs.weights, profile, entry.multiplier)

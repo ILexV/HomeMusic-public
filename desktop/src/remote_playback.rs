@@ -114,6 +114,14 @@ pub(crate) fn bind(ctx: &Context, tools: &crate::ToolsWindow) -> Rc<State> {
 }
 
 impl State {
+    pub(crate) fn can_compare(&self) -> bool {
+        if self.detached.get() { return true; }
+        let view = self.view.borrow();
+        !matches!(text(&view["handoff"], "phase"), "preparing" | "stopping" | "starting")
+            && self.pending.borrow().is_none() && self.commands.borrow().is_empty()
+            && (!self.participating.get() || self.last_success.get().is_some_and(|at| at.elapsed() <= Duration::from_secs(12)))
+    }
+
     fn owner(&self) -> String { text(&self.view.borrow(), "owner").to_owned() }
     fn revision(&self) -> u64 { self.view.borrow()["revision"].as_u64().unwrap_or(0) }
 

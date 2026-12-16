@@ -11,13 +11,17 @@ const stubs = {
   react: 'export const useSyncExternalStore = (_, snapshot) => snapshot();',
   '../api/client': `export class ApiError extends Error { constructor(status, message) { super(message); this.status = status; } }
     harness.ApiError = ApiError;
+    export const request = (method, path, opts) => harness.request(path, opts);
     export const errorMessage = e => e.message;
     export const api = { waveStart: body => harness.start(body), waveNext: (id, body) => harness.next(id, body) };`,
   './embedded': 'export const EMBEDDED = false;',
+  './events': 'export const hubEvents = { on(name, listener) { harness[name] = listener; } };',
   './listen': `export const getListenState = () => harness.state;
     export const listenAll = (tracks, options) => { harness.starts++; harness.state = { track: tracks[0], queue: tracks, index: 0, context: options.context }; };
     export const replaceUpcoming = tracks => { harness.replacements++; harness.state = { ...harness.state, queue: [...harness.state.queue.slice(0, harness.state.index + 1), ...tracks] }; };`,
-  './player': 'export const canPlayAll = () => false; export const canPlayWave = () => false; export const playWave = () => { throw Error("native"); };',
+  './player': `export const canPlayAll = () => !!harness.native; export const canPlayWave = canPlayAll;
+    export const NATIVE_PLAYING_EVENT = 'hm:native-playing', NATIVE_QUEUE_EVENT = 'hm:native-queue';
+    export const playWave = w => harness.native.push(w);`,
   './plays': 'export const onPlayEvent = listener => { harness.event = listener; };',
   './ui': 'export const toastError = message => harness.errors.push(message);',
 };
@@ -44,14 +48,119 @@ function tab() {
   const saved = new Map();
   const h = { state: { track: null, queue: [], index: -1, context: 'other' }, starts: 0, replacements: 0, errors: [],
     start: async () => response('first', ['dz:1', 'dz:2']), next: async () => response('first', ['dz:3']) };
-  const context = vm.createContext({ harness: h, console, setTimeout: () => 0,
-    window: { addEventListener() {} },
+  const context = vm.createContext({ harness: h, console, setTimeout: () => 0, AbortController, clearTimeout() {},
+    window: { addEventListener(name, callback) { h[name] = callback; }, setTimeout(fn) { h.poll = fn; return 1; } },
     localStorage: { getItem: key => saved.get(key) ?? null, setItem: (key, value) => saved.set(key, value), removeItem: key => saved.delete(key) },
   });
   vm.runInContext(bundle, context);
   context.Wave.restoreWave(1);
   return { wave: context.Wave, h, saved };
 }
+
+test('preview, refresh and discard do not touch the playing queue, storage or event delivery', async () => {
+  const { wave, h, saved } = tab();
+  await wave.startWave(null, 'home_card');
+  const before = h.state;
+  const stored = saved.get('hm-wave-session:1');
+  const calls = [];
+  h.request = async (path, { json }) => {
+    calls.push([path, json]);
+    return response('draft', ['dz:8', 'dz:9']);
+  };
+  await wave.previewWave({ genre: 'rock' });
+  assert.equal(calls[0][0], '/api/wave/preview');
+  assert.equal(calls[0][1].session_id, 'first');
+  assert.deepEqual([...calls[0][1].avoid], ['dz:1', 'dz:2']);
+  await wave.previewWave();
+  assert.deepEqual([...calls[1][1].avoid], ['dz:8', 'dz:9', 'dz:1', 'dz:2']);
+  wave.discardWavePreview();
+  await wave.acceptWavePreview();
+  assert.equal(calls.length, 2);
+  assert.equal(h.state, before);
+  assert.equal(saved.get('hm-wave-session:1'), stored);
+  assert.equal(h.starts, 1);
+  assert.equal(h.replacements, 0);
+  assert.equal(wave.useWave().id, 'first');
+});
+
+test('pending preview polls its own draft, then explicit acceptance starts exactly once', async () => {
+  const { wave, h } = tab();
+  const seed = { genre: 'rock' };
+  const accepted = deferred();
+  const ready = { ...response('draft', ['dz:5', 'dz:6'], calm), seed };
+  const calls = [];
+  h.request = async (path, { json }) => {
+    calls.push(path);
+    if (path.endsWith('/accept')) return accepted.promise;
+    if (path === '/api/wave/draft/preview') return ready;
+    assert.deepEqual(json.seed, seed);
+    assert.deepEqual(json.preferences, calm);
+    return { ...response('draft', []), pending: true };
+  };
+  wave.setStartPreferences(calm);
+  await wave.previewWave(seed);
+  await wave.acceptWavePreview();
+  assert.equal(calls.length, 1);
+  h.poll();
+  await setImmediate();
+  assert.equal(h.starts, 0);
+  const first = wave.acceptWavePreview();
+  await wave.acceptWavePreview();
+  assert.deepEqual(calls, ['/api/wave/preview', '/api/wave/draft/preview', '/api/wave/draft/accept']);
+  accepted.resolve(ready);
+  await first;
+  assert.equal(h.starts, 1);
+  assert.deepEqual(Array.from(h.state.queue, t => t.ref), ['dz:5', 'dz:6']);
+  assert.equal(h.state.context, 'wave:draft');
+  assert.equal(wave.useWave().preview, null);
+  assert.deepEqual({ ...wave.useWave().genreSeed }, seed);
+});
+
+test('late previews, stale accepts, new blocks and failed commits cannot replace playback', async () => {
+  for (const change of ['account', 'queue', 'block', 'failure', 'different order']) {
+    const { wave, h } = tab();
+    await wave.startWave(null, 'home_card');
+    const late = deferred(), accept = deferred();
+    h.request = () => late.promise;
+    const old = wave.previewWave();
+    h.request = async () => response('new', ['dz:7', 'dz:8']);
+    await wave.previewWave();
+    late.resolve(response('old', ['dz:9']));
+    await old;
+    assert.equal(wave.useWave().preview.wave.session_id, 'new');
+    h.request = () => accept.promise;
+    const pending = wave.acceptWavePreview();
+    if (change === 'account') wave.restoreWave(2);
+    if (change === 'queue') h.state = { ...h.state, queue: [...h.state.queue, track('dz:10')] };
+    if (change === 'block') h.recommendation_blocks();
+    if (change === 'failure') accept.reject(new h.ApiError(409, 'blocked'));
+    else accept.resolve(response('new', change === 'different order' ? ['dz:8', 'dz:7'] : ['dz:7', 'dz:8']));
+    await pending;
+    assert.equal(h.starts, 1, change);
+    assert.equal(h.state.track.ref, 'dz:1');
+    if (change === 'failure' || change === 'different order') assert.ok(wave.useWave().preview.error);
+    else assert.equal(wave.useWave().preview, null);
+  }
+});
+
+test('WebView keeps the native station and hands off only the accepted wave', async () => {
+  const { wave, h } = tab();
+  h.native = [];
+  await wave.startWave({ ref: 'dz:100' }, 'player');
+  const bodies = [];
+  h.request = async (_, { json }) => { bodies.push(json); return response('next', ['dz:7']); };
+  await wave.previewWave();
+  assert.equal(bodies[0].session_id, 'first');
+  assert.equal(h.native.length, 1);
+  await wave.acceptWavePreview();
+  assert.deepEqual(h.native.map(w => w.session_id), ['first', 'next']);
+  assert.equal(h.starts, 0);
+  h['hm:native-queue']();
+  await wave.previewWave();
+  assert.equal(bodies.at(-1).session_id, undefined);
+  h['hm:native-playing']();
+  assert.equal(wave.useWave().preview, null);
+});
 
 test('preference changes replace only upcoming and persist within the active wave', async () => {
   const { wave, h, saved } = tab();
@@ -125,6 +234,25 @@ test('late next after playback advances is re-requested rather than requeueing c
   assert.equal(calls, 2);
   assert.deepEqual(Array.from(h.state.queue, t => t.ref), ['dz:1', 'dz:2', 'dz:4']);
   assert.equal(h.replacements, 1);
+});
+
+test('a block invalidates already preparing choices without interrupting the current song', async () => {
+  const { wave, h } = tab();
+  await wave.startWave(null, 'home_card');
+  const current = h.state.track;
+  const stale = deferred(), fresh = deferred();
+  let calls = 0;
+  h.next = () => ++calls === 1 ? stale.promise : fresh.promise;
+  wave.updateWavePreferences(calm);
+  h.recommendation_blocks();
+  stale.resolve(response('first', ['dz:blocked'], calm));
+  await setImmediate();
+  assert.equal(h.replacements, 0);
+  fresh.resolve(response('first', ['dz:allowed'], calm));
+  await setImmediate();
+  assert.equal(h.starts, 1);
+  assert.equal(h.state.track, current);
+  assert.deepEqual(Array.from(h.state.queue, t => t.ref), ['dz:1', 'dz:allowed']);
 });
 
 test('retrying a pending explicit seed continues its existing server session', async () => {

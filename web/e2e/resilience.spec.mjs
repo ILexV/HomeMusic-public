@@ -23,6 +23,109 @@ async function playLibrary(page, user) {
   await expect.poll(async () => Number(await page.getByRole('slider', { name: 'Перемотка', exact: true }).inputValue())).toBeGreaterThan(0);
 }
 
+test('personal recording comparison pauses playback, keeps the original queue and allows reset', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await playLibrary(page, 'versions');
+  await page.getByText('Выбрать другую запись', { exact: true }).click();
+  const compare = page.getByRole('button', { name: 'Слушать 30 с' });
+  const sample = page.waitForResponse(r => r.url().includes('/api/listen/stream?') && r.url().includes('audition=true'));
+  await compare.click();
+  expect((await sample).ok()).toBe(true);
+  await expect(page.getByRole('button', { name: 'Остановить', exact: true })).toBeVisible();
+  const slider = page.getByRole('slider', { name: 'Перемотка', exact: true });
+  const position = Number(await slider.inputValue());
+  await page.getByRole('button', { name: 'Выбрать', exact: true }).click();
+  await expect(page.getByText('Выбрано', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Слушать', exact: true })).toBeVisible();
+  await expect.poll(() => slider.inputValue()).toBe(String(position));
+  await page.getByRole('button', { name: 'Слушать', exact: true }).click();
+  await expect.poll(async () => Number(await slider.inputValue())).toBeGreaterThan(position);
+  await page.getByRole('button', { name: 'Вернуть автоподбор' }).click();
+  await expect(page.getByText('из библиотеки', { exact: true })).toBeVisible();
+  await expect(page.getByText('Выбрано', { exact: true })).toBeHidden();
+});
+
+test('permanent restriction leaves manual playback running and can be removed', async ({ page }) => {
+  await playLibrary(page, 'blocks');
+  await page.getByText('Исключить из рекомендаций', { exact: true }).click();
+  const saved = page.waitForResponse(r => r.url().endsWith('/api/recommendations/pauses') && r.request().method() === 'POST');
+  await page.getByRole('button', { name: 'Не предлагать: HomeMusic test' }).click();
+  expect((await saved).status()).toBe(201);
+  const slider = page.getByRole('slider', { name: 'Перемотка', exact: true });
+  const position = Number(await slider.inputValue());
+  await expect.poll(async () => Number(await slider.inputValue())).toBeGreaterThan(position);
+  await page.getByRole('link', { name: 'Паузы и блокировки' }).click();
+  const undo = page.getByRole('button', { name: 'Снять блокировку' });
+  await undo.click();
+  await expect(undo).toBeHidden();
+});
+
+test('library search finds a transposition despite a catalog outage', async ({ page }) => {
+  await login(page, 'fuzzy', '/search');
+  await page.getByRole('searchbox', { name: 'Поиск' }).fill('Browesr tone');
+  await expect(page.getByRole('region', { name: 'В библиотеке' }).getByText('Browser tone')).toBeVisible();
+});
+
+test('alternative wave leaves playback alone until accepted via F5 or the mobile card', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await playLibrary(page, 'variant');
+  await page.evaluate(() => { location.hash = '/home'; });
+  await page.getByRole('combobox', { name: 'Жанр волны' }).selectOption('rock');
+  const player = page.getByRole('region', { name: 'Прослушивание' });
+  const position = player.getByRole('slider', { name: 'Перемотка' });
+  const start = Number(await position.inputValue());
+  await page.getByRole('button', { name: 'Другой вариант' }).click();
+  await expect(page.getByText('Browser rock', { exact: true })).toBeVisible();
+  await expect.poll(async () => Number(await position.inputValue())).toBeGreaterThan(start);
+  await page.getByRole('button', { name: 'Оставить как есть' }).click();
+  await expect(player.getByText('Browser tone', { exact: true })).toBeVisible();
+  await page.keyboard.press('F5');
+  const accept = page.getByRole('button', { name: 'Слушать этот вариант' });
+  await expect(accept).toBeVisible();
+  await expect(player.getByText('Browser tone', { exact: true })).toBeAttached();
+  await accept.click();
+  await expect(player.getByText('Browser rock', { exact: true })).toBeVisible();
+});
+
+test('subscription opens the exact album once, retains history and never downloads it', async ({ page }) => {
+  const downloads = [];
+  page.on('request', r => { if (r.method() === 'POST' && r.url().includes('/api/download')) downloads.push(r.url()); });
+  await login(page, 'subscriptions', '/releases?tab=notifications');
+  const banner = page.locator('aside[role=status]');
+  await banner.getByRole('link', { name: 'Northern Lights — Midnight Sun' }).click();
+  await expect(page).toHaveURL(url => url.hash === '#/album/dz%3A901');
+  await expect(page.getByText('Midnight Sun', { exact: true }).first()).toBeVisible();
+  await page.evaluate(() => { location.hash = '/releases?tab=subscriptions'; });
+  await page.getByRole('link', { name: 'Northern Lights', exact: true }).click();
+  await page.getByRole('button', { name: 'Отписаться', exact: true }).click();
+  await page.getByRole('button', { name: 'Подписаться', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Отписаться', exact: true })).toBeEnabled();
+  await page.evaluate(() => { location.hash = '/releases?tab=notifications'; });
+  const claim = page.waitForResponse(r => r.url().endsWith('/api/releases/notifications/claim'));
+  await page.getByRole('button', { name: 'Проверить сейчас' }).click();
+  expect((await (await claim).json()).items).toEqual([]);
+  await expect(banner).toBeHidden();
+  await expect(page.getByRole('link', { name: /Midnight Sun/ })).toHaveCount(1);
+  expect(downloads).toEqual([]);
+});
+
+test('smooth mix previews real BPM, plays the matching neighbour and leaves likes in place', async ({ page }) => {
+  await login(page, 'smooth', '/liked');
+  await page.getByRole('button', { name: 'Плавный микс' }).click();
+  const plan = page.getByRole('region', { name: 'Плавный микс' });
+  await expect(plan.getByRole('listitem')).toHaveText([/Pulse 1.*120 BPM · 8B/, /Pulse 3.*120 BPM · 8B/, /Pulse 2.*96 BPM · 8A/]);
+  await plan.getByRole('button', { name: 'Слушать микс' }).click();
+  await openPlayer(page);
+  await page.getByText('Темп и тональность', { exact: true }).click();
+  await expect(page.getByText(/в сетке ударов: 32/)).toBeVisible();
+  const rows = page.getByRole('region', { name: 'Очередь', exact: true }).getByRole('listitem');
+  await expect(rows).toHaveText([/Pulse 1/, /Pulse 3/, /Pulse 2/]);
+  await page.getByRole('button', { name: 'Следующий трек', exact: true }).first().click();
+  await expect(rows.nth(1)).toHaveAttribute('aria-current', 'true');
+  await page.evaluate(() => { location.hash = '/liked'; });
+  await expect(page.getByRole('button', { name: /Pulse [123]/ }).filter({ hasText: /^Pulse/ })).toHaveText([/Pulse 1/, /Pulse 2/, /Pulse 3/]);
+});
+
 test('genre wave starts distinct sessions, retries only its own pending session and keeps playing until ready', async ({ page }) => {
   await playLibrary(page, 'genre');
   await page.evaluate(() => { location.hash = '/home'; });
@@ -111,7 +214,7 @@ test('embedded genre wave sends both genres and their balance without restarting
 });
 
 test('assistant search results play, like and download separately, including after reopening the chat', async ({ page }) => {
-  await login(page, 'alice', '/assistant');
+  await login(page, 'assistant-search', '/assistant');
   await page.getByRole('textbox', { name: 'Сообщение ассистенту' }).fill('Найди песни Browser');
   await page.getByRole('button', { name: 'Отправить' }).click();
   const list = page.getByRole('list', { name: 'Найденные песни' });
@@ -444,6 +547,25 @@ test('explicit logout and account switch do not expose the previous queue or dow
   await expect(page.getByText('Сейчас ничего не играет', { exact: true })).toBeVisible();
 });
 
+test('device handoff stops a comparison and transfers only the original paused song', async ({ page, context }) => {
+  await playLibrary(page, 'compare-handoff');
+  const source = page.getByRole('region', { name: 'Устройства и общий сеанс' });
+  await source.getByRole('button', { name: 'Сделать этот браузер владельцем' }).click();
+  await expect(source).toContainText('Владелец: Браузер (здесь)');
+  await page.getByText('Выбрать другую запись', { exact: true }).click();
+  await page.getByRole('button', { name: 'Слушать 30 с' }).click();
+  const stop = page.getByRole('button', { name: 'Остановить', exact: true });
+  await expect(stop).toBeVisible();
+  await expect(source).toContainText('Пауза · 1 / 1');
+  const target = await context.newPage();
+  await target.goto('/#/player');
+  const devices = target.getByRole('region', { name: 'Устройства и общий сеанс' });
+  await devices.getByRole('button', { name: 'Слушать здесь', exact: true }).click();
+  await expect(devices).toContainText('Передача завершена', { timeout: 30_000 });
+  await expect(stop).toBeHidden();
+  await expect(devices).toContainText('Пауза · 1 / 1');
+  await expect(target.getByText('из библиотеки', { exact: true })).toBeVisible();
+});
 test('device handoff prepares real audio, stops the source and starts the target', async ({ page, context }) => {
   await playLibrary(page, 'handoff');
   const source = page.getByRole('region', { name: 'Устройства и общий сеанс' });

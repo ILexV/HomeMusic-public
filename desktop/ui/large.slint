@@ -413,6 +413,25 @@ export component Large inherits Rectangle {
                         }
                     }
                 }
+                if !root.album-open && !root.home-open && !root.catalog-open && root.search != "" : VerticalLayout {
+                    spacing: 4px;
+                    if root.hits.length == 0 : Text {
+                        text: root.catalog-note;
+                        color: Theme.muted;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                    if root.hits.length > 0 : ScrollPort {
+                        min-height: 96px;
+                        max-height: 32px + root.hits.length * 72px;
+                        vertical-stretch: 1;
+                        for hit[index] in root.hits : CatalogRow {
+                            hit: hit;
+                            source: index;
+                            clicked => { root.pick-hit(index); }
+                        }
+                    }
+                }
                 if !root.album-open : Text {
                     height: 26px;
                     text: root.catalog-open ? "Поиск в сети" : (root.home-open ? root.home-title : "Исполнители и альбомы");

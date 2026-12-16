@@ -4,7 +4,9 @@ import type { CatalogArtist, MixMode, MixOut, MixSettingsOut, MixTodayOut, MixTr
 import { TrackRow, listenTrack } from '../components/catalog';
 import { Icon } from '../components/Icon';
 import { RecommendationExplanation } from '../components/Recommendations';
+import { SmoothMix } from '../components/SmoothMix';
 import { Button, Cover, ErrorState, IconButton, PageHeader, ProgressBar, Segmented, SkeletonRows, Spinner, cx } from '../components/ui';
+import { useHubEvent } from '../lib/events';
 import { fmtLength, plural } from '../lib/format';
 import { useAsync, useDebounced, useInterval } from '../lib/hooks';
 import { listenAll } from '../lib/listen';
@@ -59,6 +61,7 @@ export function MixCover({ tracks, className, large }: { tracks: readonly MixTra
 /** Top of the catalog: today's mix, the build under way, or «Что вы слушаете?». */
 export function MixCard() {
   const res = useAsync((s) => api.mixToday(s), []);
+  useHubEvent('recommendation_blocks', () => res.reload(true));
   const today = res.data;
   useInterval(() => res.reload(true), today && (today.building || (today.mix && (today.mix.ready < today.mix.total || today.mix.playlist_status !== 'published'))) ? POLL_MS : null);
   if (!today) return null;
@@ -120,6 +123,7 @@ export function MixPage({ id }: { id: number }) {
   const { me } = useSession();
   // an unknown mix (an old link) is null: the page goes to today's
   const res = useAsync((s) => Promise.all([api.mix(id, s).catch((e) => (e instanceof ApiError && e.status === 404 ? null : Promise.reject(e))), api.mixToday(s)]), [id]);
+  useHubEvent('recommendation_blocks', () => res.reload(true));
   const [rebuilding, setRebuilding] = useState(false);
   const [modeBusy, setModeBusy] = useState(false);
   const mix: MixOut | null | undefined = res.data?.[0];
@@ -156,16 +160,12 @@ export function MixPage({ id }: { id: number }) {
       (t) => t.nd_song_id,
       from,
     );
-  const playAll =
-    tracks.length === 0
-      ? null
-      : canPlayAll()
-        ? () => playTracks(tracks, undefined, context, 'mix_page')
-        : oldApp
-          ? tracks.some((t) => t.owned && t.nd_song_id)
-            ? () => playOld()
-            : null
-          : () => listenAll(tracks.map(listenTrack), { context, origin: 'mix_page' });
+  const play = (list: MixTrackOut[], smooth = false) => {
+    if (canPlayAll()) playTracks(list, undefined, context, 'mix_page');
+    else if (oldApp) playList(list, t => t.nd_song_id);
+    else listenAll(list.map(listenTrack), { context, origin: 'mix_page', shuffle: smooth ? false : undefined });
+  };
+  const playable = oldApp ? tracks.filter(t => t.owned && t.nd_song_id) : tracks;
 
   const setMode = async (mode: MixMode) => {
     if (mode === settings.mode) return;
@@ -221,7 +221,8 @@ export function MixPage({ id }: { id: number }) {
         </div>
       </div>
 
-      <div className="px-4 pb-2">{playAll && <Button variant="primary" icon="play" block onClick={playAll}>Слушать всё</Button>}</div>
+      <div className="px-4 pb-2">{playable.length > 0 && <Button variant="primary" icon="play" block onClick={() => play(playable)}>Слушать всё</Button>}</div>
+      <SmoothMix tracks={playable} daily play={list => play(list, true)} />
 
       {current && <MixModes settings={settings} busy={modeBusy} building={building} isAdmin={me.is_admin} onMode={setMode} onRebuild={rebuild} />}
 

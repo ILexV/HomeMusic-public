@@ -5,7 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.schemas import PlayEventsOut, TrackOut, WaveNextIn, WaveOut, WaveStartIn, WaveTrackOut
+from app.api.schemas import PlayEventsOut, TrackOut, WaveNextIn, WaveOut, WavePreviewIn, WaveStartIn, WaveTrackOut
 from app.auth import current_user
 from app.db import get_session
 from app.library.owned import annotate_tracks
@@ -62,12 +62,45 @@ async def similar(ref: str = Query(min_length=4, max_length=64, pattern=r"^(nd|d
 async def start(body: WaveStartIn | None = None, user: User = Depends(current_user),
                 s: AsyncSession = Depends(get_session, scope="function")):
     """Start a personal, genre, track or artist wave. Only ready full recordings are handed out."""
-    body = body or WaveStartIn()
+    return await _new_wave(body or WaveStartIn(), user, s)
+
+
+@router.post("/preview", response_model=WaveOut)
+async def preview(body: WavePreviewIn, user: User = Depends(current_user),
+                  s: AsyncSession = Depends(get_session, scope="function")):
+    """Inspect a different wave. Its temporary ID cannot be used for playback until explicitly accepted."""
+    return await _new_wave(body, user, s)
+
+
+async def _new_wave(body: WaveStartIn, user: User, s: AsyncSession) -> WaveOut:
     try:
         b = await wave.start(user, body.seed.model_dump(exclude_none=True) if body.seed else None, body.mode,
                              origin=body.origin, client=body.client, restart_of=body.restart_of,
-                             request=body.model_dump(mode="json", exclude_none=True),
-                             preferences=body.preferences.model_dump() if body.preferences is not None else None)
+                             request=body.model_dump(mode="json", exclude_none=True, exclude={"avoid"}),
+                             preferences=body.preferences.model_dump() if body.preferences is not None else None,
+                             preview=body if isinstance(body, WavePreviewIn) else None)
+    except wave.WaveError as e:
+        raise HTTPException(e.status, str(e)) from e
+    return await wave_out(s, b, user.id)
+
+
+@router.post("/{preview_id}/preview", response_model=WaveOut)
+async def poll_preview(preview_id: str, user: User = Depends(current_user),
+                       s: AsyncSession = Depends(get_session, scope="function")):
+    """Continue preparing this preview without advancing a session."""
+    try:
+        b = await wave.poll_preview(user, preview_id)
+    except wave.WaveError as e:
+        raise HTTPException(e.status, str(e)) from e
+    return await wave_out(s, b, user.id)
+
+
+@router.post("/{preview_id}/accept", response_model=WaveOut)
+async def accept(preview_id: str, user: User = Depends(current_user),
+                 s: AsyncSession = Depends(get_session, scope="function")):
+    """Start exactly the displayed list, or reject it if it can no longer play."""
+    try:
+        b = await wave.accept_preview(user, preview_id)
     except wave.WaveError as e:
         raise HTTPException(e.status, str(e)) from e
     return await wave_out(s, b, user.id)

@@ -14,21 +14,21 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use md5::{Digest, Md5};
 use serde_json::{json, Value};
 use slint::{ComponentHandle, ModelRc, VecModel};
-use crate::{hub::Hub, navidrome::ServerConfig, queue::{Item, Queue}};
+use crate::{hub::Hub, navidrome::ServerConfig, queue::{Item, Queue}, recordings::Preferences};
 
 const DEFAULT_QUOTA: u64 = 2 * 1024 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
 const QUOTA_ERROR: &str = "Недостаточно места: снимите закрепление, удалите записи или увеличьте лимит";
 const INDEX_ERROR: &str = "Индекс офлайн повреждён или отсутствует; восстановите index.json или очистите хранилище";
 
-#[derive(Clone)]
-struct Entry { key: String, item: Item, bytes: u64, pinned: bool, touched: u64 }
+#[derive(Clone, PartialEq, Eq)]
+struct Entry { key: String, item: Item, bytes: u64, pinned: bool, touched: u64, recording: String }
 struct Index { entries: Vec<Entry>, quota: u64, writable: bool }
 #[derive(Clone)]
 struct View { entries: Vec<Entry>, quota: u64, status: String, busy: bool, progress: i32, revision: u64, list_revision: u64 }
 
 enum Command {
-    Save(Vec<Item>, bool, u64), Pin(String, bool), Remove(String), Clear, Quota(u64), Refresh,
+    Save(Vec<Item>, bool, u64, Arc<Preferences>), Pin(String, bool), Remove(String), Clear, Quota(u64), Refresh,
 }
 
 pub(crate) struct Cache {
@@ -39,6 +39,11 @@ pub(crate) struct Cache {
     tx: mpsc::SyncSender<Command>,
     receiver: Mutex<Option<mpsc::Receiver<Command>>>,
     initial: Mutex<Option<Index>>,
+}
+
+// The cache index needs an equality check, never the actual provider file ref.
+fn recording_key(file: Option<&str>) -> String {
+    file.map(|file| format!("{:x}", Md5::digest(file.as_bytes()))).unwrap_or_default()
 }
 
 fn key(item: &Item) -> Option<String> {
@@ -76,7 +81,7 @@ fn parse_item(value: &Value) -> Option<Item> {
 fn persist(root: &Path, index: &Index) -> Result<(), String> {
     if !index.writable { return Err("Хранилище недоступно; очистите его для восстановления".into()) }
     let entries: Vec<Value> = index.entries.iter().map(|e| json!({"item": item_json(&e.item), "bytes": e.bytes,
-        "pinned": e.pinned, "touched": e.touched})).collect();
+        "pinned": e.pinned, "touched": e.touched, "recording": e.recording})).collect();
     let bytes = serde_json::to_vec(&json!({"version": 1, "quota": index.quota, "entries": entries})).map_err(|_| disk_error())?;
     let temp = root.join("index.pending");
     let mut file = File::create(&temp).map_err(|_| disk_error())?;
@@ -119,6 +124,7 @@ fn load(root: &Path) -> Result<Index, String> {
             match fs::symlink_metadata(audio_path(root, &key)) {
                 Ok(m) if m.is_file() && m.len() == bytes => index.entries.push(Entry {
                     key, item, bytes, pinned, touched: row["touched"].as_u64().unwrap_or(0),
+                    recording: row["recording"].as_str().unwrap_or("").into(),
                 }),
                 Ok(_) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -151,9 +157,15 @@ impl Cache {
             busy: false, progress: 0, revision: 1, list_revision: 1 }), protected: Mutex::new(None), epoch: AtomicU64::new(1),
             tx, receiver: Mutex::new(Some(rx)), initial: Mutex::new(Some(index)) })
     }
-    pub(crate) fn local_path(&self, item: &Item) -> Option<String> {
+    pub(crate) fn local_path(&self, item: &Item, prefs: Option<&Preferences>) -> Option<String> {
         let key = key(item)?;
-        let bytes = self.view.lock().unwrap().entries.iter().find(|e| e.key == key)?.bytes;
+        let view = self.view.lock().unwrap();
+        let entry = view.entries.iter().find(|e| e.key == key)?;
+        if let Some(prefs) = prefs.filter(|p| p.known) {
+            if entry.recording != recording_key(prefs.selected(item)) { return None; }
+        }
+        let bytes = entry.bytes;
+        drop(view);
         let path = audio_path(&self.root, &key);
         let metadata = fs::symlink_metadata(&path).ok()?;
         (metadata.file_type().is_file() && metadata.len() == bytes).then(|| path.to_string_lossy().into_owned())
@@ -191,7 +203,7 @@ impl Cache {
         std::thread::spawn(move || {
             while let Ok(command) = rx.recv() {
                 let result = match command {
-                    Command::Save(items, pinned, epoch) => cache.save_batch(&mut index, items, pinned, epoch, &config, &hub),
+                    Command::Save(items, pinned, epoch, prefs) => cache.save_batch(&mut index, items, pinned, epoch, &config, &hub, &prefs),
                     Command::Pin(key, pinned) => {
                         let previous = index.entries.iter().find(|e| e.key == key).map(|e| e.pinned);
                         if let Some(entry) = index.entries.iter_mut().find(|e| e.key == key) { entry.pinned = pinned; }
@@ -273,7 +285,7 @@ impl Cache {
     fn check_cancel(&self, epoch: u64) -> Result<(), String> {
         if self.epoch.load(Ordering::SeqCst) != epoch { Err("Загрузка отменена; завершённые записи сохранены".into()) } else { Ok(()) }
     }
-    fn save_batch(&self, index: &mut Index, items: Vec<Item>, pinned: bool, epoch: u64, config: &ServerConfig, hub: &Hub) -> Result<String, String> {
+    fn save_batch(&self, index: &mut Index, items: Vec<Item>, pinned: bool, epoch: u64, config: &ServerConfig, hub: &Hub, prefs: &Preferences) -> Result<String, String> {
         if !index.writable { return Err("Хранилище недоступно; очистите его для восстановления".into()) }
         self.reconcile(index)?;
         let mut seen = HashSet::new();
@@ -285,7 +297,7 @@ impl Cache {
             let Some(key) = key(&item) else { continue };
             if !seen.insert(key.clone()) { continue }
             self.status(format!("Загрузка: {}", item.title), true, 0);
-            match self.save_one(index, &item, pinned, epoch, config, hub) {
+            match self.save_one(index, &item, pinned, epoch, config, hub, prefs.selected(&item)) {
                 Ok(()) => saved += 1,
                 Err(error) => { errors += 1; last_error = error; }
             }
@@ -296,9 +308,12 @@ impl Cache {
         else if saved == 0 { Err("В очереди нет библиотечных или сетевых треков для сохранения".into()) }
         else { Ok(format!("Доступно без сети: {saved} записей")) }
     }
-    fn save_one(&self, index: &mut Index, item: &Item, pinned: bool, epoch: u64, config: &ServerConfig, hub: &Hub) -> Result<(), String> {
+    fn save_one(&self, index: &mut Index, item: &Item, pinned: bool, epoch: u64, config: &ServerConfig, hub: &Hub, file: Option<&str>) -> Result<(), String> {
         let key = key(item).ok_or_else(|| "Этот трек уже является локальным файлом".to_string())?;
         if let Some(position) = index.entries.iter().position(|e| e.key == key) {
+            if index.entries[position].recording != recording_key(file) {
+                return Err("Сохранена другая версия. Удалите старую офлайн-копию и сохраните песню заново.".into());
+            }
             let previous = index.entries[position].pinned;
             index.entries[position].pinned |= pinned;
             index.entries[position].touched = stamp();
@@ -306,7 +321,10 @@ impl Cache {
             if result.is_err() { index.entries[position].pinned = previous; }
             return result;
         }
-        let response = if !item.id.is_empty() {
+        let response = if file.is_some() {
+            // The Hub retains the preferred candidate even after its search offer expires.
+            hub.full_stream(&crate::recordings::reference(item).ok_or("Нет ссылки на песню")?)?
+        } else if !item.id.is_empty() {
             ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(8)).timeout_read(Duration::from_secs(20))
                 .timeout(Duration::from_secs(600)).build().get(&crate::navidrome::stream_url(config, &item.id)).call()
                 .map_err(|_| "Не удалось загрузить полный трек из библиотеки".to_string())?
@@ -317,9 +335,9 @@ impl Cache {
             return Err("Сервер вернул не аудиозапись".into());
         }
         let expected = response.header("Content-Length").and_then(|s| s.parse::<u64>().ok());
-        self.store_reader(index, item, pinned, epoch, response.into_reader(), expected)
+        self.store_reader(index, item, pinned, epoch, response.into_reader(), expected, file)
     }
-    fn store_reader(&self, index: &mut Index, item: &Item, pinned: bool, epoch: u64, mut reader: impl Read, expected: Option<u64>) -> Result<(), String> {
+    fn store_reader(&self, index: &mut Index, item: &Item, pinned: bool, epoch: u64, mut reader: impl Read, expected: Option<u64>, recording: Option<&str>) -> Result<(), String> {
         self.check_cancel(epoch)?;
         let key = key(item).unwrap();
         if let Some(bytes) = expected { self.make_room(index, bytes)?; }
@@ -350,7 +368,7 @@ impl Cache {
             validate_audio(&temp, item.duration_s, || self.check_cancel(epoch))?;
             self.check_cancel(epoch)?;
             fs::rename(&temp, audio_path(&self.root, &key)).map_err(|_| disk_error())?;
-            index.entries.push(Entry { key: key.clone(), item: canonical(item), bytes, pinned, touched: stamp() });
+            index.entries.push(Entry { key: key.clone(), item: canonical(item), bytes, pinned, touched: stamp(), recording: recording_key(recording) });
             if let Err(error) = persist(&self.root, index) {
                 index.entries.retain(|e| e.key != key);
                 let _ = fs::remove_file(audio_path(&self.root, &key));
@@ -484,16 +502,16 @@ impl State {
     fn save(&self, current: bool, pinned: bool) {
         let queue = self.ctx.queue.borrow();
         let items = if current { queue.current().cloned().into_iter().collect() } else { queue.items().to_vec() };
-        self.cache().send(Command::Save(items, pinned, self.cache().epoch.load(Ordering::SeqCst)));
+        self.cache().send(Command::Save(items, pinned, self.cache().epoch.load(Ordering::SeqCst), self.ctx.hub.recordings.borrow().clone()));
     }
     fn play(&self, selected: &str) {
         let entries = self.rows.borrow();
         let mut items = Vec::new();
         let mut selected_index = None;
         for entry in entries.iter() {
-            if self.cache().local_path(&entry.item).is_none() { continue }
+            if self.cache().local_path(&entry.item, None).is_none() { continue }
             if entry.key == selected { selected_index = Some(items.len()); }
-            // Keep canonical metadata; current_target resolves the managed copy before network.
+            // Keep canonical metadata. A changed personal choice supersedes a stale copy.
             items.push(entry.item.clone());
         }
         let Some(index) = selected_index else { self.cache().status("Локальный файл удалён; обновите список", false, 0); self.cache().send(Command::Refresh); return };
@@ -503,9 +521,6 @@ impl State {
         drop(entries);
         self.ctx.launch_queue(queue, crate::queue::Start::Manual);
     }
-}
-impl PartialEq for Entry {
-    fn eq(&self, other: &Self) -> bool { self.key == other.key && self.item == other.item && self.bytes == other.bytes && self.pinned == other.pinned }
 }
 
 pub(crate) fn bind(ctx: &crate::feature_context::Context, tools: &crate::ToolsWindow) -> Rc<State> {
@@ -557,14 +572,35 @@ mod tests {
         out.extend(1u16.to_le_bytes()); out.extend(1u16.to_le_bytes()); out.extend(8000u32.to_le_bytes()); out.extend(16000u32.to_le_bytes());
         out.extend(2u16.to_le_bytes()); out.extend(16u16.to_le_bytes()); out.extend(b"data"); out.extend(len.to_le_bytes()); out.resize(44 + len as usize, 0); out
     }
-    fn save(cache: &Cache, index: &mut Index, id: &str, pinned: bool) -> Result<(), String> { let data = wav(); cache.store_reader(index, &item(id), pinned, cache.epoch.load(Ordering::SeqCst), data.as_slice(), Some(data.len() as u64)) }
+    fn save(cache: &Cache, index: &mut Index, id: &str, pinned: bool) -> Result<(), String> { let data = wav(); cache.store_reader(index, &item(id), pinned, cache.epoch.load(Ordering::SeqCst), data.as_slice(), Some(data.len() as u64), None) }
+    #[test]
+    fn cached_versions_never_override_a_different_personal_choice_or_an_undo() {
+        let dir = Temp::new(); let cache = Cache::at(dir.0.clone());
+        let mut index = cache.initial.lock().unwrap().take().unwrap();
+        save(&cache, &mut index, "original", true).unwrap();
+        let data = wav();
+        cache.store_reader(&mut index, &item("chosen"), true, 1, data.as_slice(), None, Some("file:p:secret")).unwrap();
+        let reopened = Cache::at(dir.0.clone());
+        let choices = |file: &str| Preferences::parse(&json!({"items":[
+            {"ref":"nd:original","file_ref":file}, {"ref":"nd:chosen","file_ref":file}
+        ]})).unwrap();
+        let prefs = choices("file:p:secret");
+        assert!(reopened.local_path(&item("original"), Some(&prefs)).is_none());
+        assert!(reopened.local_path(&item("chosen"), Some(&prefs)).is_some());
+        assert!(reopened.local_path(&item("chosen"), Some(&choices("file:p:other"))).is_none());
+        let automatic = Preferences::parse(&json!({"items":[]})).unwrap();
+        assert!(reopened.local_path(&item("chosen"), Some(&automatic)).is_none());
+        assert!(reopened.local_path(&item("original"), Some(&automatic)).is_some());
+        assert!(reopened.local_path(&item("chosen"), Some(&Preferences::default())).is_some());
+        assert!(!fs::read_to_string(dir.0.join("index.json")).unwrap().contains("secret"));
+    }
     #[test]
     fn saved_bytes_survive_restart_without_persisted_credentials() {
         let dir = Temp::new(); let cache = Cache::at(dir.0.clone()); let mut index = cache.initial.lock().unwrap().take().unwrap();
         save(&cache, &mut index, "one", true).unwrap(); cache.publish(&index);
-        let reopened = Cache::at(dir.0.clone()); assert!(reopened.local_path(&item("one")).is_some());
+        let reopened = Cache::at(dir.0.clone()); assert!(reopened.local_path(&item("one"), None).is_some());
         let persisted = fs::read_to_string(dir.0.join("index.json")).unwrap(); assert!(!persisted.contains("secret"));
-        fs::remove_file(reopened.local_path(&item("one")).unwrap()).unwrap(); assert!(reopened.local_path(&item("one")).is_none());
+        fs::remove_file(reopened.local_path(&item("one"), None).unwrap()).unwrap(); assert!(reopened.local_path(&item("one"), None).is_none());
     }
     #[test]
     fn quota_evicts_only_unpinned_and_not_current() {
@@ -580,11 +616,11 @@ mod tests {
     #[test]
     fn incomplete_or_cancelled_download_never_becomes_available() {
         let dir = Temp::new(); let cache = Cache::at(dir.0.clone()); let mut index = cache.initial.lock().unwrap().take().unwrap(); let data = wav();
-        assert!(cache.store_reader(&mut index, &item("short"), true, 1, &data[..100], Some(data.len() as u64)).is_err());
-        assert!(cache.store_reader(&mut index, &item("chunked-short"), true, 1, &data[..100], None).is_err());
-        cache.cancel(); assert!(cache.store_reader(&mut index, &item("cancel"), true, 1, data.as_slice(), Some(data.len() as u64)).is_err());
+        assert!(cache.store_reader(&mut index, &item("short"), true, 1, &data[..100], Some(data.len() as u64), None).is_err());
+        assert!(cache.store_reader(&mut index, &item("chunked-short"), true, 1, &data[..100], None, None).is_err());
+        cache.cancel(); assert!(cache.store_reader(&mut index, &item("cancel"), true, 1, data.as_slice(), Some(data.len() as u64), None).is_err());
         let mut preview = item("preview"); preview.duration_s = 180;
-        assert!(cache.store_reader(&mut index, &preview, true, 2, data.as_slice(), None).is_err());
+        assert!(cache.store_reader(&mut index, &preview, true, 2, data.as_slice(), None, None).is_err());
         assert!(index.entries.is_empty()); assert!(!fs::read_dir(&dir.0).unwrap().any(|e| e.unwrap().path().extension().is_some_and(|e| e == "part")));
     }
     #[test]
@@ -595,10 +631,10 @@ mod tests {
             let mut index = cache.initial.lock().unwrap().take().unwrap();
             let data = fs::read(root.join(name)).unwrap();
             let mut track = item(name); track.duration_s = 2;
-            cache.store_reader(&mut index, &track, true, 1, data.as_slice(), Some(data.len() as u64))
+            cache.store_reader(&mut index, &track, true, 1, data.as_slice(), Some(data.len() as u64), None)
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let reopened = Cache::at(dir.0.clone());
-            let path = reopened.local_path(&track).expect("complete recording survives restart");
+            let path = reopened.local_path(&track, None).expect("complete recording survives restart");
             assert_eq!(fs::read(path).unwrap(), data);
         }
     }
@@ -631,12 +667,12 @@ mod tests {
         let mut index = cache.initial.lock().unwrap().take().unwrap();
         save(&cache, &mut index, "keep", true).unwrap();
         let data = wav(); let reader = Cancelling { data: data.as_slice(), cache: &cache };
-        assert!(cache.store_reader(&mut index, &item("cancel-race"), true, 1, reader, Some(data.len() as u64)).is_err());
+        assert!(cache.store_reader(&mut index, &item("cancel-race"), true, 1, reader, Some(data.len() as u64), None).is_err());
         assert_eq!(index.entries.len(), 1);
         assert_eq!(index.entries[0].item.id, "keep");
         let reopened = Cache::at(dir.0.clone());
-        assert!(reopened.local_path(&item("keep")).is_some());
-        assert!(reopened.local_path(&item("cancel-race")).is_none());
+        assert!(reopened.local_path(&item("keep"), None).is_some());
+        assert!(reopened.local_path(&item("cancel-race"), None).is_none());
     }
     #[test]
     fn corrupt_index_cannot_bypass_quota_before_explicit_clear() {

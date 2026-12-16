@@ -210,9 +210,14 @@ impl Hub {
         Ok(())
     }
 
-    pub fn search(&self, query: &str) -> Result<Vec<CatalogHit>, String> {
-        let path = format!("/api/search?q={}", encode(query.trim()));
-        let body = self.send("GET", &path, None)?;
+    pub fn search(&self, query: &str, library_only: bool) -> Result<Vec<CatalogHit>, String> {
+        let scope = if library_only { "&library_only=1" } else { "" };
+        let path = format!("/api/search?q={}{scope}", encode(query.trim()));
+        let mut body = self.send("GET", &path, None)?;
+        // Older Hubs may ignore the scope. Never offer online downloads in the library pane.
+        if library_only {
+            if let Some(map) = body.as_object_mut() { map.retain(|k, _| k == "library"); }
+        }
         Ok(parse_search(&body))
     }
 
@@ -539,25 +544,19 @@ pub fn parse_search(value: &Value) -> Vec<CatalogHit> {
             }
         }
     }
-    let mut tracks = Vec::new();
-    if let Some(rows) = value.get("tracks").and_then(Value::as_array) {
-        tracks.extend(rows.iter().take(25));
-    }
-    if tracks.is_empty() {
-        if let Some(rows) = value.get("library").and_then(Value::as_array) {
-            tracks.extend(rows.iter().take(25));
-        }
-    }
-    for track in tracks {
-        let Some(hit) = track_hit(track) else {
-            continue;
-        };
-        let key = if hit.nd_song_id.is_empty() {
-            hit.reference.clone()
-        } else {
-            hit.nd_song_id.clone()
-        };
-        if seen.insert(key) {
+    // The library is independently ranked by the Hub (including corrected
+    // queries). Never hide those results just because the catalog also replied.
+    let mut songs = HashSet::new();
+    let mut refs = HashSet::new();
+    for section in ["library", "tracks"] {
+        for track in value[section].as_array().into_iter().flatten().take(25) {
+            let Some(mut hit) = track_hit(track) else { continue };
+            if !hit.nd_song_id.is_empty() && !songs.insert(hit.nd_song_id.clone()) { continue; }
+            if !hit.reference.is_empty() && !refs.insert(hit.reference.clone()) && section == "tracks" { continue; }
+            if section == "library" {
+                hit.owned = true;
+                hit.availability = Availability::Library;
+            }
             hits.push(hit);
         }
     }
@@ -669,7 +668,7 @@ fn clock(seconds: u32) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
-fn encode(text: &str) -> String {
+pub(super) fn encode(text: &str) -> String {
     let mut out = String::new();
     for byte in text.bytes() {
         match byte {
@@ -1142,23 +1141,12 @@ pub(super) fn playable(row: &Value) -> Option<Playable> {
     if nd_song_id.is_empty() && reference.is_empty() {
         return None;
     }
-    let artist = {
-        let artist = text(row, "artist");
-        if !artist.is_empty() {
-            artist
-        } else {
-            row.get("artists")
-                .and_then(Value::as_array)
-                .map(|names| {
-                    names
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default()
-        }
-    };
+    // Keep guests in the queue credit even if the catalog also supplies a
+    // primary artist. Prepared recommendation checks submit this display credit.
+    let names = row.get("artists").and_then(Value::as_array);
+    let artist = if let Some(names) = names.filter(|names| names.len() > 1 || row["artist"].as_str().unwrap_or("").trim().is_empty()) {
+        names.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
+    } else { text(row, "artist") };
     let title = text(row, "title");
     if title.is_empty() && artist.is_empty() {
         return None;
@@ -1318,7 +1306,7 @@ mod tests {
         let mut item = crate::queue::Item::file("", "Diamond Baby");
         item.id = "removed-library-id".into();
         item.listen_ref = "dz:2190239".into();
-        let (target, cookie) = crate::stream_target(&item, &config, &hub, true).unwrap();
+        let (target, cookie) = crate::stream_target(&item, &config, &hub, true, false).unwrap();
         let mut player = crate::player::Player::open(crate::player::PlayerOptions { null_audio: true });
         player.load_cookie(&target, &cookie).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1363,6 +1351,21 @@ mod tests {
             "http://127.0.0.1:8080"
         );
         assert_eq!(hub_base("not a url", ""), "");
+    }
+
+    #[test]
+    fn library_choice_uses_authenticated_hub_but_reset_returns_to_navidrome() {
+        let config = crate::navidrome::ServerConfig { hub: "https://hub.test".into(), ..Default::default() };
+        let hub = Hub::from_config(&config);
+        hub.set_cookie("session".into());
+        let mut item = crate::queue::Item::file("", "Track");
+        item.id = "A&B".into();
+        let (url, cookie) = crate::stream_target(&item, &config, &hub, false, true).unwrap();
+        assert_eq!(url, "https://hub.test/api/listen/stream?ref=nd%3AA%26B&full=1");
+        assert_eq!(cookie, "session");
+        let (url, cookie) = crate::stream_target(&item, &config, &hub, false, false).unwrap();
+        assert!(url.starts_with(&config.server));
+        assert!(cookie.is_empty());
     }
 
     #[test]
@@ -1452,6 +1455,24 @@ mod tests {
         let dumped = format!("{hits:?}");
         assert!(!dumped.contains("example.test"));
         assert!(!dumped.contains("secret"));
+    }
+
+    #[test]
+    fn corrected_library_hits_keep_their_order_and_do_not_repeat_in_catalog_results() {
+        let hits = parse_search(&serde_json::json!({
+            "library": [
+                {"title":"Первый","nd_song_id":"song1","ref":"dz:1"},
+                {"title":"Второй","nd_song_id":"song2"}
+            ],
+            "tracks":[
+                {"title":"Duplicate","ref":"dz:1"},
+                {"title":"Also duplicate","ref":"dz:2","owned":true,"nd_song_id":"song2"},
+                {"title":"Catalog","ref":"dz:3"}
+            ]
+        }));
+        assert_eq!(hits.iter().map(|h| h.title.as_str()).collect::<Vec<_>>(), ["Первый","Второй","Catalog"]);
+        assert_eq!(hits[1].action(), "играть");
+        assert_eq!(hits[1].nd_song_id, "song2");
     }
 
     #[test]
@@ -1582,6 +1603,7 @@ mod tests {
             "tracks": [{
                 "ref": "nd:s2",
                 "title": "Только библиотека",
+                "artist": "A",
                 "artists": ["A", "B"],
                 "duration_s": 10,
                 "stream_url": "https://example.test/stream?token=secret"

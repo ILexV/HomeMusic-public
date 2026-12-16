@@ -57,6 +57,10 @@ function tab({ rejectPlay = false, rejectResolve = false, saved = new Map(), off
         h.batches.push(JSON.parse(options.body));
         return Response.json({ accepted: h.batches.at(-1).events.length, duplicates: 0, rejected: [] });
       }
+      if (path === '/api/recommendations/pauses/blocked') {
+        const { items } = JSON.parse(options.body);
+        return Response.json({ blocked: items.flatMap((item, i) => item.artist === 'Artist' ? [i] : []) });
+      }
       h.requests.push(path);
       if (rejectResolve) return Response.json({ detail: 'No full recording' }, { status: 503 });
       return Response.json({ ref: 'dz:1', kind: 'full', duration_s: 180, stream_url: '/audio' });
@@ -73,6 +77,47 @@ test('wave stream, resolver and reserve prefetch require full recordings', async
   assert.equal(new URL(h.audio.src, 'http://hub').searchParams.get('full'), '1');
   assert.equal(h.requests.length, 2);
   for (const request of h.requests) assert.equal(new URL(request, 'http://hub').searchParams.get('full'), '1');
+});
+
+test('a permanent block prunes prepared choices, not the current song or a manual duplicate', async () => {
+  for (const context of ['wave:one', 'mix:1', 'playlist:mine']) {
+    const { listen, h } = tab();
+    const next = context.startsWith('playlist') ? { ...tracks[1], rec: { label: 'Suggestion', session: 's' } } : tracks[1];
+    listen.listenAll([tracks[0], next, { ...tracks[0], ref: 'dz:3', artist: 'Other' }], { context });
+    listen.playNext([tracks[1]]);
+    await setImmediate();
+    h.audio.dispatchEvent(new Event('playing'));
+    listen.pruneBlockedRecommendations();
+    await setImmediate();
+    const state = listen.getListenState();
+    assert.deepEqual(Array.from(state.queue, t => t.ref), ['dz:1', 'dz:2', 'dz:3']);
+    assert.equal(state.queue[1].addedByHand, true);
+    assert.equal(state.phase, 'playing');
+    assert.equal(state.index, 0);
+    if (context.startsWith('wave')) {
+      listen.replaceUpcoming([{ ...tracks[0], ref: 'dz:4' }]);
+      assert.deepEqual(Array.from(listen.getListenState().queue, t => t.ref), ['dz:1', 'dz:2', 'dz:4']);
+    }
+  }
+});
+
+test('switching a version keeps pause and queue, seeks only for comparable cuts and never reports a skip', async () => {
+  for (const duration of [180, 220]) {
+    const { listen, h } = tab();
+    listen.listenAll(tracks, { context: 'album:dz:1' });
+    await setImmediate();
+    h.audio.dispatchEvent(new Event('playing'));
+    listen.seek(42);
+    listen.pause();
+    const before = listen.getListenState();
+    listen.reloadRecording(before.track, duration);
+    await setImmediate();
+    const after = listen.getListenState();
+    assert.equal(after.phase, 'paused');
+    assert.equal(after.position, duration === 180 ? 42 : 0);
+    assert.equal(after.queue, before.queue);
+    assert.deepEqual(h.events.filter(e => e.kind !== 'progress').map(e => e.kind), ['start', 'interrupted']);
+  }
 });
 
 test('manual catalog playback keeps its ordinary resolver contract', async () => {

@@ -1014,6 +1014,13 @@ class WaveStartIn(BaseModel):
     restart_of: str | None = Field(default=None, max_length=32)
 
 
+class WavePreviewIn(WaveStartIn):
+    # With a playing wave the Hub, not a possibly stale client, supplies the seed, mode and mood.
+    session_id: str | None = Field(default=None, min_length=1, max_length=32)
+    avoid: list[Annotated[str, StringConstraints(min_length=1, max_length=128)]] = Field(
+        default_factory=list, max_length=50)
+
+
 class WaveNextIn(BaseModel):
     # the events since the previous call (`PlayEventIn` each, validated one by one); stored with context wave:<id>
     played: list[Any] = Field(default_factory=list, max_length=500)

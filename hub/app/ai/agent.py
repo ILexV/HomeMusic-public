@@ -311,7 +311,7 @@ class ChatTools:
         from app.api.search import search_library
         from app.mixes.resolve import library_track
 
-        rows = await search_library(self.s, q, limit=min(limit, 50))
+        rows = await search_library(self.s, q, self.user.id, limit=min(limit, 50))
         self._show_tracks([TrackOut(**library_track(t).model_dump(), owned=True, library_track_id=t.id,
                                     nd_song_id=t.nd_song_id) for t in rows if t.nd_song_id or t.deezer_track_id])
         return table(["track_id", "song_id", "track", "album"], [[t.id, t.nd_song_id, label(t), t.album] for t in rows])

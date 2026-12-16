@@ -177,6 +177,9 @@ fn measure(track: &AudioTrack, cancel: &AtomicU64, id: u64) -> Option<Measuremen
         Ok(())
     }).ok()?;
     super::apply_cookie(&mpv, &track.cookie);
+    if !track.cookie.is_empty() {
+        mpv.command("change-list", &["http-header-fields", "append", "X-HomeMusic-Prefetch: 1"]).ok()?;
+    }
     mpv.command("loadfile", &[&track.target, "replace"]).ok()?;
     let deadline = Instant::now() + Duration::from_secs(180);
     let mut loaded = false;

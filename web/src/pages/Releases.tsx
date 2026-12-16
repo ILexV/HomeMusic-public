@@ -1,21 +1,29 @@
 import { useEffect, useRef, useState } from 'react';
 import { errorMessage } from '../api/client';
 import { recommendationsApi, type Release, type ReleasePeriod } from '../api/recommendations';
+import { NotificationHistory } from '../components/ReleaseNotifications';
+import { SubscriptionList } from '../components/Subscriptions';
 import { Button, Cover, ErrorState, Loading, Notice, PageHeader, Segmented } from '../components/ui';
 import { useAsync } from '../lib/hooks';
-import { Link, enc } from '../lib/router';
+import { Link, enc, navigate } from '../lib/router';
 import { useSession } from '../lib/session';
 
-export function ReleasesPage() {
+export function ReleasesPage({ tab }: { tab: string | null }) {
   const [period, setPeriod] = useState<ReleasePeriod>('week');
   const [unseen, setUnseen] = useState(false);
+  const section = tab === 'subscriptions' || tab === 'notifications' ? tab : 'feed';
   return <div>
     <PageHeader title="Новые релизы" />
     <div className="space-y-4 px-4 pb-6">
-      <p className="text-sm text-muted">Новое у исполнителей из вашего профиля вкуса. Без автоматических лайков и скачиваний.</p>
-      <Segmented label="Период релизов" value={period} onChange={setPeriod} options={[{ value: 'week', label: 'За 7 дней' }, { value: 'month', label: 'За 30 дней' }]} />
-      <label className="flex min-h-11 items-center gap-3 text-sm"><input type="checkbox" checked={unseen} onChange={(e) => setUnseen(e.target.checked)} className="h-5 w-5 accent-accent" />Только непрочитанные</label>
-      <ReleaseList key={`${period}:${unseen}`} period={period} unseen={unseen} />
+      <Segmented label="Раздел релизов" value={section}
+        onChange={(value) => navigate(value === 'feed' ? '/releases' : `/releases?tab=${value}`, { replace: true })}
+        options={[{ value: 'feed', label: 'Лента' }, { value: 'subscriptions', label: 'Подписки' }, { value: 'notifications', label: 'Уведомления' }]} />
+      {section === 'subscriptions' ? <SubscriptionList /> : section === 'notifications' ? <NotificationHistory /> : <>
+        <p className="text-sm text-muted">Новое у исполнителей из ваших подписок и профиля вкуса. Без автоматических лайков и скачиваний.</p>
+        <Segmented label="Период релизов" value={period} onChange={setPeriod} options={[{ value: 'week', label: 'За 7 дней' }, { value: 'month', label: 'За 30 дней' }]} />
+        <label className="flex min-h-11 items-center gap-3 text-sm"><input type="checkbox" checked={unseen} onChange={(e) => setUnseen(e.target.checked)} className="h-5 w-5 accent-accent" />Только непрочитанные</label>
+        <ReleaseList key={`${period}:${unseen}`} period={period} unseen={unseen} />
+      </>}
     </div>
   </div>;
 }

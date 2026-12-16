@@ -18,6 +18,8 @@ type Bridge = {
 
 /** The app's player started (sent by the app, and by `playSongs` right away): page listening stops. */
 export const NATIVE_PLAYING_EVENT = 'hm:native-playing';
+/** Unlike a playback notification (which can be a resume), this replaces any wave handed to the app. */
+export const NATIVE_QUEUE_EVENT = 'hm:native-queue';
 
 function bridge(): Bridge | undefined {
   return (window as unknown as { HomeMusicAndroid?: Bridge }).HomeMusicAndroid;
@@ -104,6 +106,7 @@ export function playMixed(list: ReadonlyArray<{ song_id: string } | HubItem>, in
 function playQueue(items: QueueItem[], selected: number | null, context = routeContext(), origin?: LaunchOrigin) {
   const b = bridge();
   if (!b?.playQueue || items.length === 0) return;
+  window.dispatchEvent(new Event(NATIVE_QUEUE_EVENT));
   window.dispatchEvent(new Event(NATIVE_PLAYING_EVENT));
   const launch = newLaunch(context, origin);
   const choseTrack = selected !== null && selected >= 0 && selected < items.length;

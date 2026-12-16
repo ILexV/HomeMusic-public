@@ -9,7 +9,7 @@ from itertools import zip_longest
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,9 +22,10 @@ from app.config import get_settings
 from app.db import get_session
 from app.events import bus
 from app.library.owned import annotate_albums, annotate_tracks
-from app.matching.normalize import has_cyrillic, normalize_title
+from app.library.search import rank_library
+from app.matching.normalize import has_cyrillic
 from app.matching.select import rank_candidates
-from app.models import SearchHistory, Track, User, utcnow
+from app.models import PlayEvent, SearchHistory, Track, User, utcnow
 from app.providers.base import TrackQuery
 from app.services import svc
 
@@ -79,39 +80,34 @@ async def clear_search_history(user: User = Depends(current_user),
     return {"ok": True}
 
 
-async def search_library(s: AsyncSession, q: str, limit: int = 20) -> list[Track]:
-    needle = q.casefold()
-    if not needle:
+async def search_library(s: AsyncSession, q: str, user_id: int, limit: int = 20) -> list[Track]:
+    q = q.strip()
+    if not q or limit <= 0:
         return []
-    rows = (
-        await s.execute(
-            select(Track)
-            .where(or_(*(func.instr(func.unicode_casefold(field), needle) > 0
-                         for field in (Track.title, Track.artist, Track.album))))
-            .limit(limit)
-        )
-    ).scalars().all()
-    if rows:
-        return list(rows)
-    # No literal phrase: allow normalized words across different fields.
-    words = normalize_title(q).text.split()
-    if not words:
+    # Read current tags, not ORM objects or a cached list of tracks. Only the top hits need full metadata.
+    rows = (await s.execute(select(
+        Track.id, Track.title, Track.artist, Track.album, Track.nd_song_id, Track.deezer_track_id
+    ))).all()
+    if not rows:
         return []
-    out = []
-    for t in (await s.execute(select(Track))).scalars():
-        hay = normalize_title(f"{t.artist} {t.title} {t.album or ''}").text
-        if all(w in hay for w in words):
-            out.append(t)
-            if len(out) >= limit:
-                break
-    return out
+    plays = (await s.execute(select(PlayEvent.nd_song_id, PlayEvent.ref).where(
+        PlayEvent.user_id == user_id, PlayEvent.target_type == "track", PlayEvent.kind == "finish",
+        PlayEvent.superseded_scrobble.is_(False),
+    ).order_by(PlayEvent.ts.desc(), PlayEvent.id.desc()).limit(1000))).all()
+    ids = await asyncio.to_thread(rank_library, rows, q, plays, limit)
+    if not ids:
+        return []
+    tracks = {t.id: t for t in (await s.scalars(select(Track).where(Track.id.in_(ids))))}
+    return [tracks[i] for i in ids if i in tracks]
 
 
 @router.get("", response_model=SearchOut)
-async def search(q: str = Query(min_length=1), user: User = Depends(current_user),
-                 s: AsyncSession = Depends(get_session, scope="function")):
+async def search(q: str = Query(min_length=1, max_length=512), user: User = Depends(current_user),
+                 s: AsyncSession = Depends(get_session, scope="function"), library_only: bool = False):
     q = q.strip()
-    out = SearchOut(library=[track_out(t) for t in await search_library(s, q)])
+    out = SearchOut(library=[track_out(t) for t in await search_library(s, q, user.id)])
+    if library_only:
+        return out
 
     async def section[T](label: str, request: Awaitable[T]) -> T | None:
         try:

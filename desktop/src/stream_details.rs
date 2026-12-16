@@ -19,6 +19,7 @@ struct Details {
 
 struct Reply {
     token: Option<u64>,
+    revision: u64,
     details: Details,
 }
 
@@ -27,6 +28,7 @@ pub(crate) struct State {
     tools: slint::Weak<crate::ToolsWindow>,
     timer: slint::Timer,
     token: Cell<Option<u64>>,
+    revision: Cell<u64>,
     local: Cell<bool>,
     full_only: Cell<bool>,
     pending: Cell<bool>,
@@ -41,7 +43,7 @@ pub(crate) fn bind(ctx: &Context, tools: &crate::ToolsWindow) -> Rc<State> {
     let (sender, receiver) = mpsc::sync_channel(1);
     let state = Rc::new(State {
         ctx: ctx.clone(), tools: tools.as_weak(), timer: slint::Timer::default(),
-        token: Cell::new(None), pending: Cell::new(false), refreshed: Cell::new(None),
+        token: Cell::new(None), revision: Cell::new(0), pending: Cell::new(false), refreshed: Cell::new(None),
         local: Cell::new(false),
         full_only: Cell::new(false),
         details: RefCell::new(Details::default()), sender, receiver,
@@ -63,12 +65,14 @@ impl State {
     fn tick(&self) {
         let Some(tools) = self.tools.upgrade() else { return; };
         let token = self.ctx.queue.borrow().current_token();
-        if self.token.replace(token) != token {
+        let revision = self.ctx.hub.recording_revision.get();
+        let changed = self.revision.replace(revision) != revision;
+        if self.token.replace(token) != token || changed {
             self.refreshed.set(None);
             *self.details.borrow_mut() = Details::default();
             self.technical.borrow_mut().clear();
             let queue = self.ctx.queue.borrow();
-            self.local.set(queue.current().is_some_and(|item| self.ctx.hub.offline.local_path(item).is_some()
+            self.local.set(queue.current().is_some_and(|item| self.ctx.hub.offline.local_path(item, Some(&self.ctx.hub.recordings.borrow())).is_some()
                 || !item.path.is_empty() && !item.path.starts_with("http://") && !item.path.starts_with("https://")));
             self.full_only.set(self.ctx.hub.wave.borrow().on() || queue.context().starts_with("mix:") || queue.index().and_then(|index| queue.recommendation(index)).is_some());
             tools.set_info_title(queue.current().map(|item| format!("{} — {}", item.artist, item.title)).unwrap_or_default().into());
@@ -79,7 +83,7 @@ impl State {
         }
         while let Ok(reply) = self.receiver.try_recv() {
             self.pending.set(false);
-            if reply.token == token {
+            if reply.token == token && reply.revision == revision {
                 tools.set_info_source(reply.details.source.as_str().into());
                 tools.set_info_kind(reply.details.kind.as_str().into());
                 tools.set_info_download(reply.details.download.as_str().into());
@@ -117,6 +121,7 @@ impl State {
             && tools.window().is_visible() && tools.get_active_panel() == 2);
         if !due || self.pending.get() { return; }
         let Some(item) = self.ctx.queue.borrow().current().cloned() else { return; };
+        let preferred = self.ctx.hub.recordings.borrow().selected(&item).is_some();
         let local = self.local.get();
         let full_only = self.full_only.get();
         let previous = (!self.details.borrow().kind.is_empty()).then(|| self.details.borrow().clone());
@@ -124,18 +129,18 @@ impl State {
         let sender = self.sender.clone();
         self.pending.set(true);
         std::thread::spawn(move || {
-            let details = resolve(&hub, &item, local, full_only, previous);
-            let _ = sender.send(Reply { token, details });
+            let details = resolve(&hub, &item, local, full_only, preferred, previous);
+            let _ = sender.send(Reply { token, revision, details });
         });
     }
 }
 
-fn resolve(hub: &crate::hub::Hub, item: &crate::queue::Item, local: bool, full_only: bool, previous: Option<Details>) -> Details {
+fn resolve(hub: &crate::hub::Hub, item: &crate::queue::Item, local: bool, full_only: bool, preferred: bool, previous: Option<Details>) -> Details {
     if local {
         return Details { source: "Этот компьютер".into(), kind: "Локальный файл".into(),
             download: "Доступен без сети".into(), message: String::new() };
     }
-    if !item.id.is_empty() {
+    if !preferred && !item.id.is_empty() {
         let source = hub.send("GET", &format!("/api/library/track-source?nd_song_id={}", encode(&item.id)), None)
             .ok().and_then(|body| body.get("source").and_then(Value::as_str).map(str::to_owned));
         return Details { source: source.map(|s| provider(&s)).unwrap_or_else(|| "Navidrome".into()),
@@ -145,7 +150,8 @@ fn resolve(hub: &crate::hub::Hub, item: &crate::queue::Item, local: bool, full_o
         return Details { source: "Внешний URL".into(), kind: "Прямой поток".into(),
             download: "Не добавлен в библиотеку".into(), message: String::new() };
     }
-    let reference = encode(&item.listen_ref);
+    let reference = encode(&crate::recordings::reference(item).unwrap_or_else(|| item.listen_ref.as_str().into()));
+    let full_only = full_only || preferred;
     let mut details = if let Some(previous) = previous { previous } else { match hub.send("GET", &format!("/api/listen?ref={reference}&full={full_only}"), None) {
         Ok(body) => {
             let kind = body.get("kind").and_then(Value::as_str).unwrap_or("");
@@ -166,7 +172,7 @@ fn resolve(hub: &crate::hub::Hub, item: &crate::queue::Item, local: bool, full_o
     details
 }
 
-fn provider(name: &str) -> String {
+pub(super) fn provider(name: &str) -> String {
     match name { "hitmoz" => "Hitmo", "hitmos_fm" => "Hitmos.fm", "ytdlp" => "YouTube / yt-dlp",
         "deezer" => "Deezer", "upload" => "Загруженный файл", "manual" => "Импортированный файл", other => other }.into()
 }

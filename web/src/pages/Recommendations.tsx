@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { errorMessage } from '../api/client';
-import { recommendationsApi } from '../api/recommendations';
-import { PAUSE_LABELS } from '../components/Recommendations';
+import { recommendationsApi, type RecommendationPause } from '../api/recommendations';
+import { PAUSE_LABELS, refreshAfterRestriction } from '../components/Recommendations';
 import { Button, ErrorState, Loading, Notice, PageHeader, Segmented } from '../components/ui';
 import { useAsync } from '../lib/hooks';
 import { Link } from '../lib/router';
 import { useSession } from '../lib/session';
-import { refreshWaveRecommendations } from '../lib/wave';
+import { useHubEvent } from '../lib/events';
 
 const rate = (n: number | null) => n === null ? 'Недостаточно данных' : `${(n * 100).toLocaleString(undefined, { maximumFractionDigits: 1 })} %`;
 const credit = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 });
@@ -21,7 +21,7 @@ export function RecommendationQualityPage() {
     <div className="space-y-4 px-4 pb-6">
       <Segmented label="Период качества" value={days} onChange={setDays} options={[{ value: '7', label: '7 дней' }, { value: '30', label: '30 дней' }, { value: '90', label: '90 дней' }]} />
       <p className="text-sm text-muted">Данные только вашего аккаунта. Повторы в подборках считаем по предложенным трекам, а возвраты к песням — по прослушиваниям и лайкам.</p>
-      <div className="flex flex-wrap gap-4 text-sm text-accent"><Link to="/recommendations/pauses">Временные паузы</Link><Link to="/releases">Новые релизы</Link></div>
+      <div className="flex flex-wrap gap-4 text-sm text-accent"><Link to="/recommendations/pauses">Паузы и блокировки</Link><Link to="/releases">Новые релизы</Link></div>
       {res.loading ? <Loading /> : res.error ? <ErrorState text={res.error} onRetry={() => res.reload()} /> : d && <>
         {!d.attempts && <Notice kind="info">Пока нет прослушиваний рекомендаций за этот период. Включите волну или микс — статистика появится после прослушивания.</Notice>}
         {d.offer_repeats && <section className="space-y-1 rounded-xl bg-surface p-4">
@@ -109,11 +109,15 @@ export function RecommendationQualityPage() {
 export function RecommendationPausesPage() {
   const { me } = useSession();
   const res = useAsync((signal) => recommendationsApi.pauses(signal), [me.id]);
+  useHubEvent('recommendation_blocks', () => res.reload(true));
   const [busy, setBusy] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const active = useRef<AbortController | null>(null);
-  useEffect(() => () => active.current?.abort(), [me.id]);
-  const remove = async (id: number) => {
+  useEffect(() => {
+    setBusy(null); setError(null);
+    return () => { active.current?.abort(); active.current = null; };
+  }, [me.id]);
+  const remove = async ({ id, expires_at }: RecommendationPause) => {
     if (active.current) return;
     const ctl = new AbortController(); active.current = ctl;
     setBusy(id); setError(null);
@@ -121,21 +125,21 @@ export function RecommendationPausesPage() {
       await recommendationsApi.unpause(id, ctl.signal);
       if (ctl.signal.aborted) return;
       res.setData((data) => data && ({ items: data.items.filter((p) => p.id !== id) }));
-      refreshWaveRecommendations();
+      refreshAfterRestriction(expires_at === null);
     } catch (e) { if (!ctl.signal.aborted) setError(errorMessage(e)); }
     finally { if (!ctl.signal.aborted) { active.current = null; setBusy(null); } }
   };
   return <div>
-    <PageHeader title="Паузы рекомендаций" />
+    <PageHeader title="Паузы и блокировки" />
     <div className="space-y-4 px-4 pb-6">
-      <p className="text-sm text-muted">Только для волны, миксов и умного перемешивания. Не меняет лайки и не запрещает слушать вручную. Добавить паузу можно в плеере у текущего трека.</p>
+      <p className="text-sm text-muted">Ограничения действуют только в ваших рекомендациях. Лайки, свои плейлисты и ручное воспроизведение не меняются. Добавить ограничение можно в плеере у текущего трека.</p>
       {error && <Notice kind="error">{error}</Notice>}
-      {res.loading ? <Loading /> : res.error ? <ErrorState text={res.error} onRetry={() => res.reload()} /> : !res.data?.items.length ? <p className="py-8 text-center text-muted">Активных пауз нет</p> :
+      {res.loading ? <Loading /> : res.error ? <ErrorState text={res.error} onRetry={() => res.reload()} /> : !res.data?.items.length ? <p className="py-8 text-center text-muted">Нет активных пауз и блокировок</p> :
         <ul className="space-y-3">{res.data.items.map((pause) => <li key={pause.id} className="rounded-xl bg-surface p-3">
           <h2 className="break-words font-semibold">{pause.label}</h2>
           <p className="mt-1 text-sm text-muted">{PAUSE_LABELS[pause.action]}</p>
-          <p className="mt-1 text-xs text-muted">До {new Date(pause.expires_at).toLocaleString()}</p>
-          <Button small className="mt-3" disabled={busy !== null} busy={busy === pause.id} onClick={() => void remove(pause.id)}>Отменить паузу</Button>
+          <p className="mt-1 text-xs text-muted">{pause.expires_at ? `До ${new Date(pause.expires_at).toLocaleString()}` : 'Без срока · до отмены'}</p>
+          <Button small className="mt-3" disabled={busy !== null} busy={busy === pause.id} onClick={() => void remove(pause)}>{pause.expires_at ? 'Отменить паузу' : 'Снять блокировку'}</Button>
         </li>)}</ul>}
       <Link to="/recommendations" className="inline-block py-2 text-sm text-accent">Качество и источники</Link>
     </div>

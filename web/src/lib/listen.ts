@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { api, errorMessage, isAbort, listenStreamUrl } from '../api/client';
+import { recommendationsApi } from '../api/recommendations';
 import type { LaunchOrigin, ListenOut, PlayTrigger } from '../api/types';
 import { startDownload } from './actions';
 import { hubEvents } from './events';
@@ -29,6 +30,8 @@ export interface ListenTrack {
   ref: string;
   /** Never substitute a catalog preview, including when queued or restored later. */
   fullOnly?: boolean;
+  /** Manual additions inside an automatic queue are not recommendations. */
+  addedByHand?: boolean;
   /** the library song, when the track is one: the Hub knows a playlist's song by this id (`idOf`) */
   nd_song_id?: string | null;
   /** a recommendation of the smart shuffle (`lib/smartShuffle.ts`): ✨ in the player and the queue; `label` — «Рекомендация
@@ -387,6 +390,7 @@ function play(a: HTMLAudioElement) {
 /** A natural transition also skips unplayable successors; a button or list launch still reports the error. */
 function start(queue: readonly ListenTrack[], index: number, trigger: PlayTrigger | null, skipUnavailable = false, position = 0, autoplay = true) {
   if (!applyingShared && !localPlaybackAllowed()) return;
+  audition?.stop();
   occurrence = newEventId();
   const track = queue[index];
   const a = el();
@@ -434,13 +438,14 @@ function start(queue: readonly ListenTrack[], index: number, trigger: PlayTrigge
  * open: once sound plays, the source shown is asked for again (the Hub has it in memory). */
 let refreshed: string | null = null;
 function refreshInfo() {
-  const ref = state.track?.ref;
+  const ref = state.info?.ref;
+  const request = resolving;
   if (!ref || refreshed === ref || state.info?.kind !== 'full') return;
   refreshed = ref;
   const ctl = new AbortController();
   const timeout = setTimeout(() => ctl.abort(), 8000);
   api.listen(ref, ctl.signal, !!state.track?.fullOnly || onWave()).then(
-    (info) => state.track?.ref === ref && set({ info }),
+    (info) => resolving === request && set({ info }),
     () => {},
   ).finally(() => clearTimeout(timeout));
 }
@@ -633,6 +638,7 @@ export function restoreListening(account: number | null) {
     // Restored queues never resume behind an existing remote owner or after a lost lease.
     start(saved.queue, saved.index, null, false, saved.position, false);
     smartHooks?.restored();
+    pruneBlockedRecommendations();
   } catch { /* Ignore an incomplete or obsolete snapshot. */ }
 }
 
@@ -769,7 +775,7 @@ export function cycleRepeat() {
 export function playNext(tracks: readonly ListenTrack[]) {
   if (!tracks.length) return;
   if (!state.track) return startList(tracks[0], 'auto', tracks);
-  const added = tracks.map((t) => ({ ...t })); // own objects: the same track may be in the queue twice
+  const added = tracks.map((t) => ({ ...t, addedByHand: true }));
   set({ queue: [...state.queue.slice(0, state.index + 1), ...added, ...state.queue.slice(state.index + 1)] });
   prefetchNext();
 }
@@ -779,7 +785,7 @@ export function addToQueue(tracks: readonly ListenTrack[]) {
   if (!tracks.length) return;
   if (!state.track) return startList(tracks[0], 'auto', tracks);
   const ended = state.phase === 'ended';
-  set({ queue: [...state.queue, ...tracks.map((t) => ({ ...t }))] });
+  set({ queue: [...state.queue, ...tracks.map((t) => ({ ...t, addedByHand: true }))] });
   if (ended) start(state.queue, state.index + 1, 'auto', true);
   else prefetchNext();
 }
@@ -824,10 +830,49 @@ export function extendQueue(list: readonly ListenTrack[]) {
 export function replaceUpcoming(list: readonly ListenTrack[]) {
   if (!state.track) return;
   const ended = state.phase === 'ended';
-  set({ queue: [...state.queue.slice(0, state.index + 1), ...list] });
+  const queue = [...state.queue.slice(0, state.index + 1), ...list];
+  if (onWave()) {
+    for (let i = state.index + 1; i < state.queue.length; i++) {
+      if (state.queue[i].addedByHand) queue.splice(i, 0, state.queue[i]);
+    }
+  }
+  set({ queue });
   if (ended && hasNext(state)) start(state.queue, state.index + 1, 'auto', true);
   else if (state.phase !== 'error') prefetchNext();
 }
+
+/** Filter the exact queued occurrences we checked, never another account or a later manual addition. */
+let pendingBlocks: AbortController | null = null;
+export function pruneBlockedRecommendations() {
+  pendingBlocks?.abort();
+  const automatic = onWave() || state.context.startsWith('mix:');
+  const upcoming = state.queue.filter((t, i) => i > state.index && !t.addedByHand && (automatic || t.rec));
+  if (!upcoming.length) return;
+  const ctl = new AbortController();
+  pendingBlocks = ctl;
+  const account = sessionAccount;
+  async function prune() {
+    for (let start = 0; start < upcoming.length; start += 1000) {
+      const batch = upcoming.slice(start, start + 1000);
+      const { blocked } = await recommendationsApi.blocked(batch, ctl.signal);
+      if (ctl.signal.aborted || sessionAccount !== account) return;
+      if (!blocked.length) continue;
+      const removed = new Set(blocked.map((i) => batch[i]));
+      const queue = state.queue.filter((track, i) => i <= state.index || !removed.has(track));
+      if (queue.length !== state.queue.length) {
+        set({ queue });
+        prefetchNext();
+      }
+    }
+  }
+  void prune().catch((err) => {
+    // Keep the queue intact on a lost connection. Reconnect checks the outstanding choices again.
+    if (!isAbort(err)) console.warn('Не удалось проверить блокировки очереди', err);
+  });
+}
+
+hubEvents.on('recommendation_blocks', pruneBlockedRecommendations);
+hubEvents.on('reconnect', pruneBlockedRecommendations);
 
 export const hasNext = (s: ListenState) => s.index + 1 < s.queue.length;
 export const hasPrev = (s: ListenState) => s.index > 0;
@@ -869,11 +914,21 @@ export function retryRecording(ref: string) {
   start(state.queue, state.index, null);
 }
 
+/** A source switch is not a skip. Do not restart paused audio or seek into a different cut. */
+export function reloadRecording(track: ListenTrack, duration?: number | null) {
+  if (state.track !== track || !localPlaybackAllowed()) return;
+  const position = duration && state.duration && Math.abs(duration - state.duration) <= 2 ? state.position : 0;
+  reportEnd(false, false, true);
+  refreshed = null;
+  start(state.queue, state.index, null, false, position, listenBusy());
+}
+
 function resume() {
   if (!applyingShared && !localPlaybackAllowed(resume)) return;
   const a = audio;
   const track = state.track;
   if (!a || !track) return;
+  audition?.stop();
   if (state.phase === 'error' || state.phase === 'ended') return start(state.queue, state.index, null);
   set({ phase: state.info || state.position ? 'loading' : 'resolving' });
   play(a);
@@ -934,6 +989,7 @@ const sharedAdapter = {
     pause();
   },
   async unlock() {
+    audition?.stop();
     const a = el();
     if (canPlayAll()) throw new Error('В приложении используйте его плеер; для передачи сюда откройте обычный браузер.');
     if (!a.getAttribute('src')) throw new Error('Сначала передайте трек сюда. Если браузер запретит звук, разрешите его этой кнопкой и повторите передачу.');
@@ -1056,7 +1112,31 @@ const sharedAdapter = {
   },
 };
 
+/** Keep comparison audio out of the queue, but synchronously stop it on handoff or lease loss. */
+let audition: { audio: HTMLAudioElement; stop: () => void } | null = null;
+export function compareRecording(url: string, finished: (failed: boolean) => void) {
+  if (!localPlaybackAllowed()) return;
+  pause();
+  const sample = new Audio(url);
+  const stop = (failed = false) => {
+    if (audition?.audio !== sample) return;
+    audition = null;
+    sample.pause();
+    sample.removeAttribute('src');
+    sample.load();
+    finished(failed);
+  };
+  audition = { audio: sample, stop };
+  sample.volume = state.volume;
+  sample.onerror = () => stop(true);
+  sample.onended = () => stop();
+  sample.ontimeupdate = () => { if (sample.currentTime >= 30) stop(); };
+  void sample.play().catch(() => stop(true));
+  return stop;
+}
+
 export function pause() {
+  audition?.stop();
   if (!audio || !state.track || state.phase === 'error' || state.phase === 'ended') return;
   audio.pause();
   set({ phase: 'paused' });
@@ -1066,6 +1146,7 @@ export function setVolume(volume: number) {
   if (!Number.isFinite(volume)) return;
   const value = Math.max(0, Math.min(1, volume));
   if (audio) audio.volume = value;
+  if (audition) audition.audio.volume = value;
   set({ volume: value });
   try { localStorage.setItem(VOLUME_KEY, String(value)); } catch { /* storage is optional */ }
 }
@@ -1080,6 +1161,7 @@ export function seek(seconds: number) {
 
 /** Stops and hides the player. */
 export function stopListening() {
+  audition?.stop();
   reportEnd();
   resolving?.abort();
   resolving = null;

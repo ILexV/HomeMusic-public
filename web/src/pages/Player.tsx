@@ -4,8 +4,11 @@ import { LikeButton } from '../components/LikeButton';
 import { TrackMenuButton } from '../components/TrackMenu';
 import { Button, Cover, Empty, IconButton, Spinner, cx } from '../components/ui';
 import { PlaybackDevices } from '../components/PlaybackDevices';
+import { RecordingPicker } from '../components/RecordingPicker';
+import { SongRhythm } from '../components/SmoothMix';
 import { RecommendationExplanation, RecordingFeedback, TemporaryTrackActions } from '../components/Recommendations';
 import { WavePreferenceControls } from '../components/WavePreferences';
+import { WavePreviewButton } from '../components/WavePreview';
 import { fmtDuration, providerLabel } from '../lib/format';
 import {
   cycleRepeat,
@@ -64,7 +67,8 @@ export function PlayerPage() {
   const onWave = context.startsWith('wave:');
   const waiting = phase === 'resolving' || phase === 'loading';
   const playing = phase === 'playing' || waiting;
-  const owned = info?.kind === 'library';
+  const owned = info?.kind === 'library' || !!info?.nd_song_id;
+  const sourceRef = track.nd_song_id ? `nd:${track.nd_song_id}` : track.ref;
   const source = info?.kind === 'full' ? providerLabel(info.provider) : owned ? 'из библиотеки' : info?.kind === 'preview' ? 'превью 30 сек' : null;
   const shownPos = scrub ?? Math.min(position, duration || position);
   const pct = duration ? Math.min(100, (shownPos / duration) * 100) : 0;
@@ -212,9 +216,12 @@ export function PlayerPage() {
             songId={info?.nd_song_id ?? track.nd_song_id} reasons={track.explanation} />
         )}
         <TemporaryTrackActions key={track.ref} refId={track.ref} songId={info?.nd_song_id ?? track.nd_song_id} />
-        <RecordingFeedback key={`recording:${track.ref}`} refId={track.ref} binding={info?.kind === 'full' ? info.recording_binding : null} />
+        {/^(nd|dz|hm):/.test(sourceRef) && <RecordingPicker key={`picker:${sourceRef}`} track={track} sourceRef={sourceRef} />}
+        <SongRhythm key={`rhythm:${sourceRef}:${info?.recording_binding ?? ''}`} sourceRef={sourceRef} />
+        <RecordingFeedback key={`recording:${sourceRef}`} refId={track.ref} sourceRef={sourceRef} binding={info?.kind === 'full' ? info.recording_binding : null} />
         <Link to="/recommendations" className="inline-block py-2 text-sm text-accent">Качество и источники</Link>
       </div>
+      {onWave && <WavePreviewButton origin="player" />}
       {onWave && <WavePreferenceControls />}
 
       <Queue queue={queue} index={index} onWave={onWave} />
@@ -249,6 +256,7 @@ function Queue({ queue, index, onWave }: { queue: readonly ListenTrack[]; index:
           <li
             key={`${t.ref}:${i}`}
             ref={i === index ? current : undefined}
+            aria-current={i === index ? 'true' : undefined}
             className={cx('flex min-h-14 items-center gap-3 pl-4 pr-1', i < index && 'opacity-50', i === index && 'bg-fg/5')}
           >
             <button type="button" onClick={() => playQueueAt(i)} className="flex min-w-0 flex-1 items-center gap-3 py-1.5 text-left" aria-label={`Слушать «${t.title}»`}>

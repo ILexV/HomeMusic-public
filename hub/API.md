@@ -108,7 +108,7 @@ The old unscoped `hm.recentSearches` localStorage key is not imported into an ac
 
 | Method | Path | Response |
 |---|---|---|
-| GET | `/api/search?q=` | `SearchOut`: library tracks, artists and albums (12 each), and the first 25 catalog tracks with ownership. Deezer sections fail independently: a partial response is HTTP 200 with section warnings in `errors`; a failed artist lookup can fall back to hitmoz for Cyrillic queries. Library search matches a Unicode case-insensitive substring in title, artist or album (`%` and `_` are not wildcards); if no phrase matches, it tries normalized words across fields. `tracks_next` is the next catalog track offset, or `null` when there are no more tracks or the track lookup failed. |
+| GET | `/api/search?q=` | `SearchOut`: library tracks, artists and albums, and the first 25 catalog tracks with ownership. Query length 1–512. `library_only=1` returns only library matches without contacting external catalogs. Deezer sections fail independently: a partial response is HTTP 200 with section warnings in `errors`; a failed artist lookup can fall back to hitmoz for Cyrillic queries. Library matches are ranked before truncation: exact fields and literal substrings first, then normalized words across title/artist/album, compact spellings, keyboard layout, transliteration, phonetics and typos. `%` and `_` are not wildcards. Recent completed listens of this account break ties only. File matching for automatic downloads is unchanged. `tracks_next` is the next catalog track offset, or `null` when there are no more tracks or the track lookup failed. |
 | GET | `/api/search/tracks?q=&offset=&limit=25` | `SearchTracksOut` `{tracks, next_offset}` — further tracks of the same search from `offset` (`tracks_next`, then `next_offset`; `null` — the end). Without a Deezer `next` link, the Hub uses the reported `total` to detect the last page, even when full. Offsets count Deezer's results before deduplication, so a page may hold fewer tracks than `limit` and may repeat a track of an earlier page: the client drops those by `ref`. `502` if Deezer fails |
 | GET | `/api/search/providers?q=&provider=&group=` | `ProviderSearchOut`: raw downloadable files from hitmoz / hitmos_fm / ytdlp and re-uploads by small channels: `yt_reupload` (plain YouTube without official copies) and `soundcloud` (for a Russian track both are regular sources of downloads and listening, ahead of YouTube Music). `provider` — one source; `group=sources` — only the regular ones, `group=reuploads` — only re-uploads (slower: SoundCloud takes seconds, so the PWA asks for the two groups separately); no `group` — all. A re-upload has `extra.reupload=true`, `extra.channel`, `extra.original_title` (its own title; `artist`/`title` are parsed from it, either order of "Artist - Title"), `extra.uncensored` — the uploader's word: `true` for "(без цензуры)"/"(правильная версия)", `false` for "(без мата)"/clean, absent otherwise. The Hub remembers every file it returns (30 days): it can be listened to (`/api/listen*`) and downloaded (`track_refs`) by its ref `file:<provider>:<provider_id>` |
 | GET | `/api/catalog/artist/{ref}` | `ArtistPageOut` — `ref` like `dz:4505880` or `hm:123`; albums/singles/compilations sorted newest first |
@@ -166,6 +166,21 @@ that isn't a clean version (not an official YouTube Music copy: labels replace t
 re-upload titled "(без цензуры)" or uploaded before that date (`sources.reuploads`, its last few go to `candidates`).
 A possibly censored copy is the last resort and gets the warning «Возможна цензура: копий без цензуры не нашлось».
 A picked re-upload (a server-known file ref whose remembered metadata has `extra.reupload`) is looked up in Deezer for its tags.
+
+## Personal recording selection
+
+| Method | Path | Request → response |
+|---|---|---|
+| GET | `/api/recordings?ref=…` | A library or catalog song (`nd:`, `dz:`, `hm:`) → `{selected: file_ref\|null, items: [{file_ref,provider,artist,title,duration_s,bitrate_kbps}], partial}`. Duration and bitrate may be null; `partial` indicates provider failures. |
+| GET | `/api/listen/stream?ref=file:…&audition=1` | Comparison audio with Range support; clients pause normal playback and stop the sample after 30 s. No play events, feedback binding, wave evidence or import trigger. Non-file ref → `422`. |
+| PUT | `/api/recordings` | `{ref,file_ref}` → `{selected: file_ref}`. Only a server-offered file for this song and account within 30 minutes. Expired, mismatched or rejected file → `409`. |
+| DELETE | `/api/recordings?ref=…` | `{selected:null}`. Resume automatic selection. |
+| GET | `/api/recordings/preferences` | `{items:[{ref,file_ref}]}` for this account, including verified library/catalog aliases. |
+
+The preference overrides the automatic pick on `/api/listen` and `/api/listen/stream` (including an owned song).
+Keep the song's original identity in queues and events. A selected provider stream has `kind=full` and may also
+carry `nd_song_id`. A failed selection does not silently switch files. Reporting that recording as wrong clears
+its preference. Neither selection nor reset rewrites library audio, downloads, stars or playlists.
 
 ## Listening before download
 | Method | Path | Response |
@@ -333,6 +348,9 @@ must publish the exact schema together with server support. This extension does 
 | Method | Path | Body → Response |
 |---|---|---|
 | GET | `/api/mixes/today` | `MixTodayOut` `{mix: MixOut \| null, building, settings: MixSettingsOut, onboarding}`. `mix` — the user's current mix (lives until the next one); `null` — none yet. `building` — a build is queued or running. `onboarding` — no history, no picked artists and no mix: show «Что вы слушаете?» |
+| GET | `/api/mixes/rhythm?ref=…` | Local full recording only. `{bpm,camelot,energy,beats}` (Camelot `1A`…`12B`, energy 0–1, beat offsets in seconds). `404` if unavailable, longer than 30 minutes or inconclusive. Results are tied to the file version, not a title. |
+| POST | `/api/mixes/smooth` | `{refs:[string or null],daily?:bool,keep_first?:bool}` (2–5000 occurrences; null for local-only files). Returns `{order,features}` or `{ticket,processed}`. `order` is a permutation of zero-based input indices; `features` in **input** order are `{bpm,camelot,energy}` or null (fixed slot). `daily` rises then falls in energy, `keep_first` anchors current playback. Does not write playlists or download files. |
+| POST | `/api/mixes/smooth/{ticket}` | Continue analysis; same response. One pending plan per account, expires after 90 s idle or service restart. Stop polling to cancel. Unknown/foreign ticket → `404`, concurrent work → `409`/`429`. |
 | GET | `/api/mixes/{id}` | `MixOut`; another user's (not admin) or unknown → `404` |
 | GET | `/api/mixes/settings` | `MixSettingsOut` `{mode, mix_hour, timezone, next_build_at, nd_playlist_id, artists}` |
 | PUT | `/api/mixes/settings` | `MixSettingsIn` `{mode?: normal\|favorites\|discover, mix_hour?: 0…23}` → `MixSettingsOut` (else `422`). A new mode makes the next mix, a new hour — from the next day |
@@ -362,6 +380,9 @@ An ambiguous playlist creation is reconciled against its temporary remote name, 
 An endless stream for the user's taste: the Hub hands out 5 tracks at a time and picks again after every action.
 | Method | Path | Body → Response |
 |---|---|---|
+| POST | `/api/wave/preview` | `{session_id?,seed?,mode?,preferences?,origin?,client?,avoid?:string[]}` → `WaveOut` draft. With a current session, inherit its settings and exclude already heard/offered tracks. No playback session, exposure or queue change. |
+| POST | `/api/wave/{id}/preview` | Poll a pending draft → `WaveOut`. Unknown, foreign or expired (5 min or Hub restart) → `404`. |
+| POST | `/api/wave/{id}/accept` | Commit the displayed order as a real Wave → `WaveOut`; `409` if no longer playable. Only switch playback on success. |
 | GET | `/api/wave/similar?ref=…` | Read-only recommendations for a single `nd:…`, `dz:…`, `hm:…` or `file:…` track. Returns up to 12 `TrackOut` rows without starting a session or downloading audio; an empty list means no matches. |
 | POST | `/api/wave/start` | `WaveStartIn` `{seed?, mode?: normal\|favorites\|discover, origin?, client?, restart_of?}` → `WaveOut`. No `seed` — the user's own wave from the taste profile (no history and no picked artists → `409`). `seed.ref` (`dz:…` or `nd:<song>`) / `seed.nd_song_id` — «Волна по треку»: that track is `tracks[0]`. `seed.artist_ref` (`dz:…`) — a wave by the artist. `seed.nd_artist_id` — a wave by a Navidrome artist (the app's «Радиостанции»): the artist's library songs (generator `artist_songs`) with the radios of its Deezer artist (found by a song's catalog record or the exact name; none — the radios of its songs). The seed artist plays at most once in 3 tracks. `seed.genre` — a genre wave (see below). Unknown track/artist → `404`, invalid seed → `422`. `mode` — the familiar share as a mix's (default: the user's mix mode). May take up to ~10 s (the sources are asked; the profile is made) |
 | POST | `/api/wave/{session_id}/next` | `WaveNextIn` `{played: PlayEventIn[] (≤ 500), queued: [ref] (≤ 50)}` → `WaveOut` with `recorded` (`PlayEventsOut` of `played`). Unknown session, another user's, or not asked for 24 h → `404` «Волна закончилась» (start a new one) |
@@ -449,11 +470,17 @@ All routes require authentication and operate on the current account. Cross-acco
 |---|---|---|
 | GET | `/api/recommendations/quality?days=30` | `days`: 7, 30 or 90. `{days,since,until,attempts,starts,eligible_plays,completed,early_skips,playback_errors,interrupted,new_track_plays,new_track_likes,repeats,completion_rate,early_skip_rate,new_track_like_rate,repeat_rate,sources,offer_repeats,discovery_adoption,discovery_balance,limitations,metric_version,provenance,policy_cohorts,comparison,recordings}` |
 | GET | `/api/recommendations/explain?context=wave:…&ref=…&nd_song_id=…` | `{reasons: string[]}` from the owned recorded mix/wave/smart decision. Supply ref and/or song ID; both must identify that item. Missing historical snapshot returns an empty list. |
-| GET | `/api/recommendations/pauses` | `{items:[{id,action,label,expires_at,ref,nd_song_id,artist}]}`; integer IDs, UTC expiry, active entries only. |
-| POST | `/api/recommendations/pauses` | `{action:today|week|less_artist,ref?,nd_song_id?}` → `201`, one item. Identity/artist are resolved server-side; repeated equivalent active action returns the existing item. |
+| GET | `/api/recommendations/pauses` | `{items:[{id,action,label,expires_at,ref,nd_song_id,artist}]}`; integer IDs, UTC expiry (`null` for permanent blocks), active entries only. |
+| GET | `/api/recommendations/pauses/artists?ref=…&nd_song_id=…` | `{artists:string[]}` — verified participants for the given track identity. |
+| POST | `/api/recommendations/pauses` | `{action:today\|week\|less_artist\|block_track\|block_artist,ref?,nd_song_id?,artist?}` → `201`, one item. Choose a credited `artist` for a collaboration. Identity and credits are resolved server-side; repeated equivalent active action returns the existing item. |
+| POST | `/api/recommendations/pauses/blocked` | `{items:[{ref?,nd_song_id?,artist?,title?,artists?:string[]}]}` (up to 1000 prepared recommendations) → `{blocked:number[]}` zero-based indices. Do not submit manual additions or remove the current track. |
 | DELETE | `/api/recommendations/pauses/{id}` | `204`; immediate reversal. |
 | GET | `/api/releases?period=week&unseen=false` | `period`: week/month (7/30 calendar days). `{period,generated_at,partial,errors,items:[{ref,title,artist,artist_ref,cover_url,release_date,track_count,seen}]}`. Track count may be null. |
 | PUT | `/api/releases/seen` | `{ref,seen}` → same shape. Marking validates the catalog album; unmarking remains available during catalog outages. |
+| GET | `/api/releases/subscriptions` | `{items:[{ref,name}]}` — explicit subscriptions, independent of likes and taste. |
+| PUT | `/api/releases/subscriptions` | `{ref,subscribed}` → same. Requires an unambiguous `dz:<artist id>` and snapshots already published albums. Never enqueues downloads. |
+| POST | `/api/releases/notifications/claim` | `{items:[{ref,title,artist,artist_ref,release_date}],partial,errors}`. First device to claim an album wins per account, even across shared credits and re-subscription. Use `ref` to open the album. Checks rotate through up to 20 artists per request, with up to 300 albums per artist and hourly catalog caching. |
+| GET | `/api/releases/notifications` | Same shape, last 100 deliveries on any device. Reading history doesn't claim notifications. |
 | GET | `/api/recording-feedback/current?ref=…` | `{ref,binding}` for this account's latest actually served full-source recording, within 24 hours. `404` if absent; library files need recoverable provider provenance |
 | POST | `/api/recording-feedback` | `{ref,binding}` → `{id,ref,message}`. Excludes that provider file for this user and track, not the musical taste. `404` for another account/ref or unknown binding; `409` for stale, unserved, changed or unidentifiable recordings. Repeating the same report is idempotent |
 | DELETE | `/api/recording-feedback/{id}` | `204`, revoke an owned report; `404` otherwise. Does not delete any audio or alter other users' choices |
@@ -493,6 +520,7 @@ offer another recording and expose undo; catalog/library aliases of the rejected
 `today` expires at the next midnight in server `TIMEZONE`, `week` after 7 days, `less_artist` after 30 days.
 Track pauses exclude future recommendation selection; artist pauses demote it to 0.25, including negative scores.
 Neither changes likes/dislikes or prevents explicit playback.
+`block_artist` and `block_track` exclude recommendations for this account until removed. They do not stop the current song, block manual listening or remove the user's own playlist entries.
 
 Release targets come from onboarding and the current favorite ledger. Catalog work is bounded (20 artists,
 4 concurrent requests, 15-second overall deadline); caps/outages set `partial` and return available results.
@@ -692,6 +720,7 @@ over, liked albums and artists the library has get ★. The sign-in token is kep
 - `library` → `{kind: "imported"|"changed", album_id, track_id?}`
 - `import` → `{id, status}` when an import moves on (sign-in, fetched, a batch matched, done): refetch `/api/imports/{id}`
 - `search_history` → `{}` after saving/clearing the account's recent queries: refetch `/api/search/history`
+- `recommendation_blocks` → `{}` after changing a permanent restriction: recheck prepared recommendations for this account
 - `ping` → `{}` every 20 s
 
 ## Share target / system

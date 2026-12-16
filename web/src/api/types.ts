@@ -881,6 +881,7 @@ export interface HubEventMap {
   batch: BatchEvent;
   import: ImportEvent;
   search_history: Record<string, never>;
+  recommendation_blocks: Record<string, never>;
   ping: Record<string, never>;
   /** Pseudo event: the stream (re)connected after a drop; refetch state. */
   reconnect: Record<string, never>;

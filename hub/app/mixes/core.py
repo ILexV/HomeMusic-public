@@ -238,6 +238,8 @@ async def sync(mix_id: int, *, schedule: bool = True) -> None:
 
 async def _sync(mix_id: int, *, schedule: bool) -> None:
     """Commit the local composition and outbox before any Navidrome write."""
+    from app.recommendation_policy import read_policy
+
     async with session_scope() as s:
         mix = await s.get(Mix, mix_id)
         if mix is None or mix.status != "active":
@@ -253,6 +255,15 @@ async def _sync(mix_id: int, *, schedule: bool) -> None:
             if it.track_id and not it.nd_song_id:
                 it.nd_song_id = (await s.execute(select(Track.nd_song_id).where(Track.id == it.track_id))
                                  ).scalar_one_or_none()
+        # Filter publication, not the saved composition: undo restores even an already-built mix.
+        policy = await read_policy(s, mix.user_id, permanent_only=True)
+        if policy.permanent_aliases or policy.blocked_artists:
+            visible = []
+            for it in items:
+                t = (it.features_json or {}).get("track") or {}
+                if not policy.permanent(it.ref, it.nd_song_id, t.get("artist", ""), t.get("title", ""), t.get("artists")):
+                    visible.append(it)
+            items = visible
         reserve = [i for i in items if i.state == "reserve"]
         for it in items:
             dl = dls.get(it.download_item_id) if it.download_item_id else None

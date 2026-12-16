@@ -1,12 +1,14 @@
 """Release calendar boundaries, bounded public catalog reads and private reversible marks."""
 
-from datetime import UTC, date, datetime
+import asyncio
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 import respx
 from sqlalchemy import func, select
 
 from app import releases
+from app.catalog import cache
 from app.catalog.deezer import CatalogNotFound
 from app.catalog.models import CatalogAlbum, CatalogArtist, SearchResults
 from app.db import session_scope
@@ -68,6 +70,7 @@ async def env(hub_env, monkeypatch):
     from app.services import svc
 
     monkeypatch.setattr(releases, "utcnow", lambda: NOW)
+    monkeypatch.setattr(cache, "utcnow", lambda: releases.utcnow())
     nd, catalog = ND(), Catalog()
     app = create_app()
     async with app.router.lifespan_context(app):
@@ -251,6 +254,10 @@ async def test_release_routes_require_authentication(env):
     async with app_client(app, login=None) as client:
         assert (await client.get("/api/releases")).status_code == 401
         assert (await client.put("/api/releases/seen", json={"ref": "dz:10", "seen": True})).status_code == 401
+        assert (await client.get("/api/releases/subscriptions")).status_code == 401
+        assert (await client.put("/api/releases/subscriptions", json={"ref": "dz:1", "subscribed": True})).status_code == 401
+        assert (await client.get("/api/releases/notifications")).status_code == 401
+        assert (await client.post("/api/releases/notifications/claim")).status_code == 401
 
 
 async def test_favorite_track_artist_without_onboarding(env):
@@ -268,8 +275,6 @@ async def test_favorite_track_artist_without_onboarding(env):
 
 
 async def test_slow_catalog_is_bounded_and_keeps_completed_artists(env, monkeypatch):
-    import asyncio
-
     _, client, uid, catalog, _ = env
     await onboard(uid, ("dz:1", "dz:2"))
     monkeypatch.setattr(releases, "ARTIST_TIMEOUT_S", 2.0)
@@ -290,3 +295,161 @@ async def test_slow_catalog_is_bounded_and_keeps_completed_artists(env, monkeypa
     assert body["partial"] is True and body["errors"] == [releases.CATALOG_ERROR]
     assert [a["ref"] for a in body["items"]] == ["dz:10"]
     assert cancelled.is_set()
+
+
+SUBSCRIPTIONS = "/api/releases/subscriptions"
+HISTORY = "/api/releases/notifications"
+CLAIM = HISTORY + "/claim"
+
+
+async def subscribe(client, ref="dz:1", *, subscribed=True):
+    body = {"ref": ref, "subscribed": subscribed}
+    response = await client.put(SUBSCRIPTIONS, json=body)
+    assert response.status_code == 200, response.text
+    assert response.json() == body
+
+
+async def test_subscription_is_not_a_like_and_read_reversal_does_not_repeat_delivery(env, monkeypatch):
+    _, client, _, catalog, nd = env
+    await subscribe(client)
+    assert (await client.get(SUBSCRIPTIONS)).json()["items"] == [{"ref": "dz:1", "name": "Artist 1"}]
+    assert [a["ref"] for a in (await client.get("/api/releases")).json()["items"]] == ["dz:10"]
+    assert (await client.post(CLAIM)).json()["items"] == []  # released earlier today
+
+    # Expire the catalog cache. Same calendar day: a new upload and a late historical backfill.
+    monkeypatch.setattr(releases, "utcnow", lambda: NOW + timedelta(hours=2))
+    catalog.pages["1"].extend([row(11), row(11), row(12, "2026-11-12"), row(13, None), row(0)])
+    await subscribe(client)  # a retried PUT must not reset the baseline
+    body = (await client.post(CLAIM)).json()
+    assert body["items"] == [{"ref": "dz:11", "title": "Новый альбом", "artist": "Artist 1",
+                              "artist_ref": "dz:1", "release_date": "2026-11-13"}]
+    assert {a["ref"] for a in (await client.get("/api/releases?unseen=true")).json()["items"]} == {
+        "dz:10", "dz:11", "dz:12"}
+    for seen in (True, False):
+        assert (await client.put("/api/releases/seen", json={"ref": "dz:11", "seen": seen})).status_code == 200
+        assert (await client.post(CLAIM)).json()["items"] == []
+
+    catalog.down.add("1")
+    await subscribe(client, subscribed=False)
+    assert (await client.get(SUBSCRIPTIONS)).json()["items"] == []
+    assert (await client.get("/api/releases")).json()["items"] == []
+    assert (await client.get(HISTORY)).json()["items"] == body["items"]
+    async with session_scope() as s:
+        for model in (DownloadBatch, DownloadItem, Job, PlayEvent):
+            assert (await s.execute(select(func.count()).select_from(model))).scalar_one() == 0
+    assert nd.writes == 0
+
+
+async def test_baseline_includes_albums_released_since_last_feed_read(env, monkeypatch):
+    _, client, uid, catalog, _ = env
+    await onboard(uid)
+    assert [a["ref"] for a in (await client.get("/api/releases")).json()["items"]] == ["dz:10"]
+    catalog.pages["1"].append(row(11))
+    await subscribe(client)
+    catalog.pages["1"].append(row(12))
+    monkeypatch.setattr(releases, "utcnow", lambda: NOW + timedelta(hours=2))
+    assert [a["ref"] for a in (await client.post(CLAIM)).json()["items"]] == ["dz:12"]
+
+
+async def test_claim_is_atomic_per_account_and_album_across_devices(env, monkeypatch):
+    app, client, _, catalog, _ = env
+    # An upcoming collaboration appears on both subscribed artists' pages before its release day.
+    catalog.pages["2"] = [row(20, "2026-11-14")]
+    catalog.pages["1"].extend(catalog.pages["2"])
+    await subscribe(client)
+    await subscribe(client, "dz:2")
+    assert (await client.post(CLAIM)).json()["items"] == []
+    async with app_client(app, login=("other", "pw")) as other:
+        assert (await other.get(SUBSCRIPTIONS)).json()["items"] == []
+        await subscribe(other)
+        monkeypatch.setattr(releases, "utcnow", lambda: NOW + timedelta(days=1))
+        async with app_client(app) as second_device:
+            replies = await asyncio.gather(client.post(CLAIM), second_device.post(CLAIM))
+            assert [a["ref"] for r in replies for a in r.json()["items"]] == ["dz:20"]
+            assert [a["ref"] for a in (await second_device.get(HISTORY)).json()["items"]] == ["dz:20"]
+        assert (await other.get(HISTORY)).json()["items"] == []
+        assert [a["ref"] for a in (await other.post(CLAIM)).json()["items"]] == ["dz:20"]
+        await subscribe(other, subscribed=False)
+        assert len((await client.get(SUBSCRIPTIONS)).json()["items"]) == 2
+
+    # Unsubscribing while the album is delisted must not allow a second delivery on its return.
+    await subscribe(client, subscribed=False)
+    await subscribe(client, "dz:2", subscribed=False)
+    catalog.pages["1"] = []
+    monkeypatch.setattr(releases, "utcnow", lambda: NOW + timedelta(hours=26))
+    await subscribe(client)
+    catalog.pages["1"] = [row(20, "2026-11-14"), row(21, "2026-11-14")]
+    monkeypatch.setattr(releases, "utcnow", lambda: NOW + timedelta(hours=28))
+    assert [a["ref"] for a in (await client.post(CLAIM)).json()["items"]] == ["dz:21"]
+
+
+async def test_only_explicit_subscriptions_notify_and_partial_failure_is_recoverable(env, monkeypatch):
+    _, client, uid, catalog, _ = env
+    await onboard(uid)
+    assert (await client.post(CLAIM)).json()["items"] == []
+    assert catalog.calls == []
+    await subscribe(client, "dz:2")
+    await subscribe(client, "dz:3")
+    catalog.down.add("2")
+    catalog.pages = {"1": [row(11)], "2": [row(22)], "3": [row(33)]}
+    monkeypatch.setattr(releases, "utcnow", lambda: NOW + timedelta(hours=2))
+    response = await client.post(CLAIM)
+    assert response.json()["partial"] and "secret" not in response.text
+    assert [a["ref"] for a in response.json()["items"]] == ["dz:33"]
+    catalog.down.clear()
+    assert [a["ref"] for a in (await client.post(CLAIM)).json()["items"]] == ["dz:22"]
+    assert {a["ref"] for a in (await client.get("/api/releases")).json()["items"]} == {"dz:11", "dz:22", "dz:33"}
+
+
+async def test_poll_rotates_beyond_artist_budget_and_catches_up_after_a_long_absence(env, monkeypatch):
+    _, client, _, catalog, _ = env
+    await subscribe(client)
+    await subscribe(client, "dz:2")
+    monkeypatch.setattr(releases, "MAX_ARTISTS", 1)
+    monkeypatch.setattr(releases, "utcnow", lambda: NOW + timedelta(days=45))
+    catalog.down.add("1")
+    catalog.pages["2"] = [row(22, "2026-11-14")]
+    assert (await client.post(CLAIM)).json()["partial"]
+    assert [a["ref"] for a in (await client.post(CLAIM)).json()["items"]] == ["dz:22"]
+
+
+async def test_unsubscribe_during_catalog_lookup_suppresses_stale_result(env, monkeypatch):
+    _, client, _, catalog, _ = env
+    await subscribe(client)
+    monkeypatch.setattr(releases, "utcnow", lambda: NOW + timedelta(hours=2))
+    catalog.pages["1"] = [row(11)]
+    original = catalog.get_artist
+    started = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def delayed(id_):
+        started.set()
+        await resume.wait()
+        return await original(id_)
+
+    catalog.get_artist = delayed
+    async with asyncio.timeout(3):
+        async with asyncio.TaskGroup() as tasks:
+            poll = tasks.create_task(client.post(CLAIM))
+            await started.wait()
+            await subscribe(client, subscribed=False)
+            resume.set()
+    assert poll.result().json()["items"] == []
+    assert (await client.get(HISTORY)).json()["items"] == []
+
+
+async def test_subscription_rejects_unverifiable_artists_without_saving(env):
+    _, client, _, catalog, _ = env
+    for ref in ("hm:1", "nd:1", "dz:../1", "dz:01", "dz:0", "dz:1/"):
+        assert (await client.put(SUBSCRIPTIONS, json={"ref": ref, "subscribed": True})).status_code == 422
+    assert catalog.calls == []
+    catalog.down.add("1")
+    response = await client.put(SUBSCRIPTIONS, json={"ref": "dz:1", "subscribed": True})
+    assert response.status_code == 503 and "secret" not in response.text
+
+    async def mismatch(id_):
+        return CatalogArtist(id=id_, ref=f"dz:{id_}", source="hm", name="Другой исполнитель")
+
+    catalog.get_artist = mismatch
+    assert (await client.put(SUBSCRIPTIONS, json={"ref": "dz:1", "subscribed": True})).status_code == 404
+    assert (await client.get(SUBSCRIPTIONS)).json()["items"] == []

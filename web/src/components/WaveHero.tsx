@@ -5,6 +5,7 @@ import { Spinner } from './ui';
 import { WaveGlow } from './WaveGlow';
 import { useWaveGenre, WaveGenreSelect } from './WaveGenre';
 import { WavePreferenceControls } from './WavePreferences';
+import { WavePreviewButton } from './WavePreview';
 
 /** «Моя волна» as the hero of «Главная» on a computer (`useDesktop()`): no card, a living soft blob glows right on the
  * page background (a canvas wider than the column, its edges fade out); the title, the state line and the round play
@@ -64,6 +65,7 @@ export function WaveHero() {
         </button>
       </div>
     </div>
+    <WavePreviewButton seed={choice.seed} origin="home_card" />
     <WavePreferenceControls />
     </>
   );

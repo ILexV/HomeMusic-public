@@ -100,6 +100,7 @@ def create_app() -> FastAPI:
         recommendations,
         recommendation_pauses,
         recording_feedback,
+        recordings,
         releases,
         search,
         smart_shuffle,
@@ -113,9 +114,11 @@ def create_app() -> FastAPI:
                   openapi_url="/api/openapi.json", redoc_url=None)
     from app.upload_ingress import UploadBodyLimitMiddleware
 
+    app.state.smooth_plans = {}
     app.add_middleware(UploadBodyLimitMiddleware)
     app.include_router(download_pages.router)
     app.include_router(recording_feedback.router)
+    app.include_router(recordings.router)
     for r in (auth.router, search.router, catalog.router, discography.router, downloads.router, listen.router, library.router, medialib.router,
               uploads.router, playlists.router, plays.router, mixes.router, wave.router, smart_shuffle.router, imports.router, events.router, system.router, admin.router,
               insights.router, lyrics.router, smart_playlists.router, playback.router,

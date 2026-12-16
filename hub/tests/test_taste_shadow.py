@@ -13,7 +13,7 @@ from app.mixes.taste_snapshot import TasteEvent, TasteSnapshot, TrackMetadata
 
 
 def frozen(candidates, cfg, now, snapshot):
-    inputs = ReplayInputs(tuple(ReplayCandidate(c, False, 1.0) for c in candidates),
+    inputs = ReplayInputs(tuple(ReplayCandidate(c, None, 1.0) for c in candidates),
                           len(candidates), dict(cfg.weights), {})
     active = calculate_baseline(snapshot, now=now, timezone="UTC", mode="occurred-at")
     return inputs, profiles_for(snapshot, active, "UTC")

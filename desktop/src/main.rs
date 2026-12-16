@@ -33,6 +33,7 @@ mod smart_playlists;
 mod stream_details;
 mod connection_settings;
 mod recommendations;
+mod recordings;
 mod listening_events;
 
 use std::cell::{Cell, RefCell};
@@ -134,6 +135,8 @@ struct AlbumPreview {
 struct HubState {
     hub: Arc<hub::Hub>,
     offline: Arc<offline::Cache>,
+    recordings: RefCell<Arc<recordings::Preferences>>,
+    recording_revision: Cell<u64>,
     modes: RefCell<std::rc::Weak<queue_modes::State>>,
     marks: RefCell<hub::Marks>,
     pending_reference_stars: RefCell<HashSet<String>>,
@@ -208,6 +211,8 @@ impl HubState {
         Self {
             hub,
             offline: offline::Cache::open(config),
+            recordings: RefCell::default(),
+            recording_revision: Cell::new(0),
             modes: RefCell::new(std::rc::Weak::new()),
             marks: RefCell::new(hub::Marks::default()),
             pending_reference_stars: RefCell::new(HashSet::new()),
@@ -353,6 +358,7 @@ fn main() -> Result<(), slint::PlatformError> {
             None
         }
     };
+    let mut startup = recordings::Startup::None;
     if let Some(target) = std::env::args().nth(1) {
         let (title, meta) = track_label(&target);
         *queue.borrow_mut() = queue::Queue::from_path(&target, &title, &meta);
@@ -363,21 +369,13 @@ fn main() -> Result<(), slint::PlatformError> {
         *hub_state.album_id.borrow_mut() = saved.album_id;
         *hub_state.wave.borrow_mut() = saved.wave.unwrap_or_default();
         hub_state.playback_ready.set(true);
-        if queue.borrow().current().is_some() {
-            let _ = play_current_at(
-                &ui, &player, &queue, &config, &waves, &hub_state, saved.position_s, true, Start::Unknown,
-            );
-        } else {
-            show_queue(&ui, &queue.borrow(), &hub_state);
+        show_queue(&ui, &queue.borrow(), &hub_state);
+        if let Some(token) = queue.borrow().current_token() {
+            startup = recordings::Startup::Restore { token, position: saved.position_s };
         }
     } else {
         ui.set_queue_busy(true);
-        let config = (*config).clone();
-        let events = Arc::clone(&hub_state.events);
-        std::thread::spawn(move || {
-            let result = navidrome::load_queue(&config);
-            push_event(&events, HubEvent::QueueLoaded { ticket: 0, result });
-        });
+        startup = recordings::Startup::Library;
     }
     ui.set_library_busy(true);
     let catalog_config = (*config).clone();
@@ -405,7 +403,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let _offline = offline::bind(&feature_context, &tools);
     let _lyrics = lyrics::bind(&feature_context, &tools);
     let _smart_playlists = smart_playlists::bind(&feature_context, &tools);
-    let _remote_playback = remote_playback::bind(&feature_context, &tools);
+    let remote_playback = remote_playback::bind(&feature_context, &tools);
+    let _recordings = recordings::bind(&feature_context, &tools, remote_playback, startup);
     let _connection_settings = connection_settings::bind(&feature_context, &tools);
     let _recommendations = recommendations::bind(&feature_context, &tools);
     let tools_weak = tools.as_weak();
@@ -661,14 +660,8 @@ fn main() -> Result<(), slint::PlatformError> {
             return;
         }
         close_album(&ui, &hub_search);
-        if hub_search.catalog_open.get() {
-            clear_catalog(&ui, &hub_search);
-            if query.is_empty() {
-                return;
-            }
-            ui.set_catalog_busy(true);
-            ui.set_catalog_note("Поиск в сети…".into());
-        } else {
+        clear_catalog(&ui, &hub_search);
+        if !hub_search.catalog_open.get() {
             show_library_pane(&ui, &hub_search);
             let mut browser = browser_search.borrow_mut();
             browser.query = query.clone();
@@ -685,10 +678,10 @@ fn main() -> Result<(), slint::PlatformError> {
                 String::new().into()
             });
             show_browser(&ui, &mut browser, &hub_search);
-            if query.is_empty() {
-                return;
-            }
         }
+        if query.is_empty() { return; }
+        ui.set_catalog_busy(true);
+        ui.set_catalog_note("Ищем треки…".into());
         let hub = hub_search.clone();
         let config = config_search.clone();
         timer_search.start(
@@ -698,9 +691,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 if hub.search_generation.get() != ticket {
                     return;
                 }
-                if hub.catalog_open.get() {
-                    spawn_catalog_search(&hub, ticket, query.clone());
-                } else {
+                spawn_catalog_search(&hub, ticket, query.clone());
+                if !hub.catalog_open.get() {
                     let config = (*config).clone();
                     let events = Arc::clone(&hub.events);
                     let query = query.clone();
@@ -776,12 +768,20 @@ fn main() -> Result<(), slint::PlatformError> {
     connect_album_actions(&ui, &hub_state, &player, &queue, &config, &config_status, &waves);
     connect_queue_actions(&ui, &hub_state, &player, &queue, &config, &config_status, &waves);
 
+    let preview = || {
+        let tools = tools.as_weak();
+        move || {
+            if let Some(t) = tools.upgrade() { t.invoke_recommendations_preview_wave(); }
+        }
+    };
     let ui_back = ui.as_weak();
-    commands::bind_back_button(ui.window(), move || {
+    commands::bind_navigation(ui.window(), preview(), Some(move || {
         if let Some(ui) = ui_back.upgrade() {
             if ui.get_album_open() { ui.invoke_close_album(); }
         }
-    });
+    }));
+    commands::bind_navigation(tools.window(), preview(), None::<fn()>);
+    commands::bind_navigation(explore.window(), preview(), None::<fn()>);
 
     let ui_nav = ui.as_weak();
     let hub_nav = hub_state.clone();
@@ -1638,11 +1638,7 @@ fn dispatch(
                 player.borrow_mut().toggle();
             }
         }
-        Command::Pause => {
-            if player.borrow().snapshot().playing {
-                player.borrow_mut().toggle();
-            }
-        }
+        Command::Pause => player.borrow_mut().set_paused(true),
         Command::Stop => {
             record_playback(ui, hub, &queue.borrow(), &player.borrow().snapshot(), false);
             player.borrow_mut().stop();
@@ -1901,7 +1897,8 @@ fn remember_note(ui: &AppWindow, player: &Player, hub: &HubState, fallback: &str
 fn spawn_catalog_search(hub: &HubState, ticket: u64, query: String) {
     let client = Arc::clone(&hub.hub);
     let events = Arc::clone(&hub.events);
-    std::thread::spawn(move || match client.search(&query) {
+    let library_only = !hub.catalog_open.get();
+    std::thread::spawn(move || match client.search(&query, library_only) {
         Ok(hits) => push_event(&events, HubEvent::Hits { ticket, hits }),
         Err(message) => push_event(&events, HubEvent::Miss { ticket, message }),
     });
@@ -1952,7 +1949,11 @@ fn show_hits(ui: &AppWindow, hits: &[hub::CatalogHit]) {
         .collect::<Vec<_>>();
     ui.set_hits(slint::ModelRc::from(Rc::new(slint::VecModel::from(rows))));
     let note = if hits.is_empty() {
-        format!("По запросу «{}» ничего не найдено.", ui.get_search().trim())
+        if ui.get_catalog_open() {
+            format!("По запросу «{}» ничего не найдено.", ui.get_search().trim())
+        } else {
+            "Треков в библиотеке не найдено.".to_owned()
+        }
     } else {
         format!("{} найдено", hits.len())
     };
@@ -2153,9 +2154,9 @@ fn apply_hub_events(
                 *hub.hub_note.borrow_mut() = text;
             }
             HubEvent::Hits { ticket, hits } => {
-                if hub.catalog_open.get() && ticket == hub.search_generation.get() {
+                if ticket == hub.search_generation.get() {
                     *hub.hits.borrow_mut() = hits;
-                    hub.hub_note.borrow_mut().clear();
+                    if hub.catalog_open.get() { hub.hub_note.borrow_mut().clear(); }
                     ui.set_catalog_busy(false);
                     refresh_hits = true;
                 }
@@ -2168,7 +2169,7 @@ fn apply_hub_events(
                 }
             }
             HubEvent::Miss { ticket, message } => {
-                if hub.catalog_open.get() && ticket == hub.search_generation.get() {
+                if ticket == hub.search_generation.get() {
                     ui.set_catalog_busy(false);
                     ui.set_catalog_note(message.into());
                 }
@@ -2239,27 +2240,8 @@ fn apply_hub_events(
                     continue;
                 }
                 hub.wave_busy.set(false);
-                *hub.hub_note.borrow_mut() = batch.notice.clone();
-                if !batch.tracks.is_empty() && !batch.session_id.is_empty() {
-                    cancel_queue_load(ui, hub);
-                    *hub.wave.borrow_mut() = hub::WaveLive {
-                        id: batch.session_id.clone(),
-                        personal,
-                        origin,
-                        pending: Vec::new(),
-                        asking: false,
-                        preferences: batch.preferences,
-                        notice: batch.notice,
-                        retry_at: None,
-                        exhausted: false,
-                    };
-                    *hub.album_id.borrow_mut() = String::new();
-                    let mut next = queue_from_playables(&batch.title, &batch.tracks);
-                    next.set_context(format!("wave:{}", batch.session_id));
-                    let moved = next.select(0);
-                    next.inherit_preferences(&queue.borrow());
-                    *queue.borrow_mut() = next;
-                    jump(ui, player, queue, config, status, waves, hub, moved, Start::Auto);
+                if install_wave(ui, hub, queue, batch, personal, origin) {
+                    jump(ui, player, queue, config, status, waves, hub, true, Start::Auto);
                 }
             }
             HubEvent::WaveMore(batch) => {
@@ -2328,7 +2310,7 @@ fn apply_hub_events(
         show_browser(ui, &mut browser.borrow_mut(), hub);
         refresh_track_likes(ui, &queue.borrow(), hub);
     }
-    if refresh_hits && hub.catalog_open.get() {
+    if refresh_hits {
         show_hits(ui, &hub.hits.borrow());
     }
     if refresh_rows {
@@ -2660,6 +2642,27 @@ fn pick_home_row(
     refresh_home(ui, hub, player.borrow().snapshot().playing || playing);
 }
 
+// Only a started or explicitly accepted session may enter the playback path.
+fn install_wave(
+    ui: &AppWindow, hub: &HubState, queue: &RefCell<queue::Queue>,
+    batch: hub::WaveBatch, personal: bool, origin: String,
+) -> bool {
+    hub.hub_note.borrow_mut().clone_from(&batch.notice);
+    if batch.session_id.is_empty() || batch.tracks.is_empty() { return false; }
+    let mut next = queue_from_playables(&batch.title, &batch.tracks);
+    if !next.select(0) { return false; }
+    next.set_context(format!("wave:{}", batch.session_id));
+    next.inherit_preferences(&queue.borrow());
+    cancel_queue_load(ui, hub);
+    *hub.wave.borrow_mut() = hub::WaveLive {
+        id: batch.session_id, personal, origin, preferences: batch.preferences,
+        notice: batch.notice, ..Default::default()
+    };
+    hub.album_id.borrow_mut().clear();
+    *queue.borrow_mut() = next;
+    true
+}
+
 fn begin_wave(ui: &AppWindow, hub: &HubState, seed: Option<hub::WaveSeed>, origin: &'static str) {
     cancel_queue_load(ui, hub);
     let ticket = hub.queue_generation.get();
@@ -2954,7 +2957,7 @@ fn play_current_at(
     loaded
 }
 
-/// URL plus a Hub session cookie. The cookie is empty for a library song or a local file.
+/// Only a Hub URL may carry a session cookie.
 fn current_target(
     queue: &queue::Queue,
     config: &navidrome::ServerConfig,
@@ -2970,10 +2973,11 @@ fn item_target(
     hub: &HubState,
     full_only: bool,
 ) -> Option<(String, String)> {
-    if let Some(path) = hub.offline.local_path(item) {
+    let prefs = hub.recordings.borrow();
+    if let Some(path) = hub.offline.local_path(item, Some(&prefs)) {
         return Some((path, String::new()));
     }
-    stream_target(item, config, &hub.hub, full_only)
+    stream_target(item, config, &hub.hub, full_only, prefs.selected(item).is_some())
 }
 
 fn stream_target(
@@ -2981,14 +2985,19 @@ fn stream_target(
     config: &navidrome::ServerConfig,
     hub: &hub::Hub,
     full_only: bool,
+    preferred: bool,
 ) -> Option<(String, String)> {
     // A catalog identity survives cleanup of yesterday's mix; its library ID may not.
     // The Hub serves the library copy while it exists and resolves a source otherwise.
-    if !item.id.is_empty() && (item.listen_ref.is_empty() || item.listen_ref.starts_with("nd:")) {
+    if !preferred && !item.id.is_empty() && (item.listen_ref.is_empty() || item.listen_ref.starts_with("nd:")) {
         return Some((navidrome::stream_url(config, &item.id), String::new()));
     }
-    if !item.listen_ref.is_empty() {
-        let url = hub.listen_url(&item.listen_ref, full_only);
+    if preferred || !item.listen_ref.is_empty() {
+        let url = if preferred {
+            hub.listen_url(&recordings::reference(item)?, true)
+        } else {
+            hub.listen_url(&item.listen_ref, full_only)
+        };
         let cookie = hub.session_token();
         if url.is_empty() || cookie.is_empty() {
             return None;

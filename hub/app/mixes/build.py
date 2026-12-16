@@ -120,7 +120,7 @@ class GenResult:
 @dataclass(frozen=True)
 class ReplayCandidate:
     candidate: Cand
-    blocked: bool
+    restriction: str | None
     multiplier: float
 
 
@@ -897,7 +897,7 @@ async def build(p: Profile, mode: str, gens: dict[str, Gen] | None = None,
     rejected = dict.fromkeys(REJECT_REASONS, 0)
     kept = []
     for c in cands.values():
-        reason = "temporary_pause" if policy.blocked(c) else keep_reason(c, p, cfg)
+        reason = policy.rejection(c) or keep_reason(c, p, cfg)
         if reason is None:
             kept.append(c)
         else:
@@ -930,7 +930,7 @@ async def build(p: Profile, mode: str, gens: dict[str, Gen] | None = None,
     if capture_replay:
         captured = tuple(
             ReplayCandidate(replace(c, familiar=False, novelty=None, score=0, parts=None, known=None, explanation=[]),
-                            policy.blocked(c), policy.multiplier(c))
+                            policy.rejection(c), policy.multiplier(c))
             for c in islice(cands.values(), 500))
         replay = ReplayInputs(captured, len(cands), dict(weights), vectors, share)
     return Built(active=active, reserve=reserve, title=title, description=description, stats=stats, replay=replay)

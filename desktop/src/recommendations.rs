@@ -1,4 +1,7 @@
 //! Account-scoped recommendation tools. All HTTP runs on workers; only replies touch Slint.
+mod preview;
+mod releases;
+
 use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use std::rc::Rc;
@@ -10,11 +13,16 @@ use crate::{feature_context::Context, hub, RecommendationRow, ToolsWindow};
 
 enum Job {
     View { page: i32, key: String, generation: u64 },
+    Artists { target: String },
     Pause, Undo,
+    Prune { generation: u64, rows: Vec<u64> },
     Explain { target: String },
     Wave { session: String, instance: u64, played: Vec<Value> },
     Download { ticket: u64 },
     Seen,
+    ArtistSearch { generation: u64 },
+    Subscription,
+    Claim,
     Recording { token: Option<u64>, instance: u64, reference: String },
     UndoRecording,
 }
@@ -24,9 +32,14 @@ pub(crate) struct State {
     ctx: Context, tools: slint::Weak<ToolsWindow>, timer: slint::Timer,
     tx: Sender<Reply>, rx: Receiver<Reply>, requests: Cell<usize>,
     revision: Cell<u64>, selected: RefCell<Vec<u64>>, active: Cell<bool>,
+    displayed_current: Cell<Option<u64>>,
     view_generation: Cell<u64>,
-    policy_refresh: Cell<bool>,
+    policy_refresh: Cell<Option<u64>>,
+    policy_generation: Cell<u64>,
+    artist_target: RefCell<String>,
     starting: Cell<bool>,
+    preview: RefCell<Option<preview::Draft>>,
+    notices: RefCell<releases::Notices>,
     recording: RefCell<Option<(u64, String)>>,
 }
 
@@ -34,10 +47,27 @@ pub(crate) fn bind(ctx: &Context, tools: &ToolsWindow) -> Rc<State> {
     let (tx, rx) = mpsc::channel();
     let state = Rc::new(State { ctx: ctx.clone(), tools: tools.as_weak(), timer: slint::Timer::default(),
         tx, rx, requests: Cell::new(0), revision: Cell::new(0), selected: RefCell::new(Vec::new()), active: Cell::new(false),
-        view_generation: Cell::new(0), policy_refresh: Cell::new(false), starting: Cell::new(false),
-        recording: RefCell::new(None) });
+        view_generation: Cell::new(0), policy_refresh: Cell::new(None), policy_generation: Cell::new(0),
+        artist_target: RefCell::default(), displayed_current: Cell::new(None), starting: Cell::new(false),
+        preview: RefCell::default(), notices: RefCell::default(), recording: RefCell::new(None) });
     let weak = Rc::downgrade(&state);
-    tools.on_recommendations_refresh(move || { if let Some(s) = weak.upgrade() { s.refresh(); } });
+    tools.on_recommendations_preview_wave(move || { if let Some(s) = weak.upgrade() { s.preview_wave(); } });
+    let weak = Rc::downgrade(&state);
+    tools.on_recommendations_accept_wave(move || { if let Some(s) = weak.upgrade() { s.accept_wave(); } });
+    let weak = Rc::downgrade(&state);
+    tools.on_recommendations_discard_wave(move || { if let Some(s) = weak.upgrade() { s.discard_wave(); } });
+    let weak = Rc::downgrade(&state);
+    tools.on_recommendations_find_artist(move |query| { if let Some(s) = weak.upgrade() { s.find_artist(&query); } });
+    let weak = Rc::downgrade(&state);
+    tools.on_recommendations_subscribe(move |artist, subscribe| { if let Some(s) = weak.upgrade() {
+        s.request(Job::Subscription, "PUT", "/api/releases/subscriptions".into(),
+            Some(json!({"ref": artist.as_str(), "subscribed": subscribe})));
+    } });
+    let weak = Rc::downgrade(&state);
+    tools.on_recommendations_refresh(move || { if let Some(s) = weak.upgrade() {
+        s.refresh();
+        if s.tools.upgrade().is_some_and(|t| t.get_recommendations_page() == 2) { s.check_upcoming(); }
+    } });
     let weak = Rc::downgrade(&state);
     tools.on_recommendations_start_wave(move || { if let Some(s) = weak.upgrade() { s.start_wave(); } });
     let weak = Rc::downgrade(&state);
@@ -46,10 +76,15 @@ pub(crate) fn bind(ctx: &Context, tools: &ToolsWindow) -> Rc<State> {
     tools.on_recommendations_load_wave(move || { if let Some(s) = weak.upgrade() { s.load_wave(); } });
     let weak = Rc::downgrade(&state);
     tools.on_recommendations_target_changed(move || { if let Some(s) = weak.upgrade() {
-        if let Some(t) = s.tools.upgrade() { t.set_recommendations_explanation("".into()); }
+        if let Some(t) = s.tools.upgrade() {
+            t.set_recommendations_explanation("".into());
+            s.clear_artists(&t);
+        }
     } });
     let weak = Rc::downgrade(&state);
-    tools.on_recommendations_pause_track(move |action| { if let Some(s) = weak.upgrade() { s.pause(&action); } });
+    tools.on_recommendations_pause_track(move |action| { if let Some(s) = weak.upgrade() { s.pause(&action, ""); } });
+    let weak = Rc::downgrade(&state);
+    tools.on_recommendations_block_artist(move |artist| { if let Some(s) = weak.upgrade() { s.pause("block_artist", &artist); } });
     let weak = Rc::downgrade(&state);
     tools.on_recommendations_undo_pause(move |id| { if let Some(s) = weak.upgrade() {
         s.request(Job::Undo, "DELETE", format!("/api/recommendations/pauses/{}", encode(&id)), None);
@@ -80,11 +115,15 @@ pub(crate) fn bind(ctx: &Context, tools: &ToolsWindow) -> Rc<State> {
     if let Some(ui) = ctx.ui.upgrade() {
         let weak = Rc::downgrade(&state);
         ui.on_album_download(move || { if let Some(s) = weak.upgrade() { s.download_album(); } });
+        let weak = Rc::downgrade(&state);
+        ui.on_release_notice_action(move |open| { if let Some(s) = weak.upgrade() { s.dismiss_notice(open); } });
     }
     let weak = Rc::downgrade(&state);
     state.timer.start(slint::TimerMode::Repeated, Duration::from_millis(250), move || {
         if let Some(s) = weak.upgrade() { s.tick(); }
     });
+    // A saved queue may predate a block made on another device.
+    state.check_upcoming();
     state
 }
 
@@ -116,9 +155,11 @@ impl State {
         });
     }
     fn request(&self, job: Job, method: &'static str, path: String, body: Option<Value>) {
-        self.requests.set(self.requests.get() + 1);
-        if let Some(t) = self.tools.upgrade() { t.set_recommendations_busy(true); }
-        self.status("Загрузка…");
+        if !matches!(&job, Job::Claim) {
+            self.requests.set(self.requests.get() + 1);
+            if let Some(t) = self.tools.upgrade() { t.set_recommendations_busy(true); }
+            if !matches!(&job, Job::Prune { .. }) { self.status("Загрузка…"); }
+        }
         let client = self.ctx.hub.hub.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || { let result = client.send(method, &path, body); let _ = tx.send(Reply { job, result }); });
@@ -128,6 +169,8 @@ impl State {
             1 => format!("/api/recommendations/quality?days={}", [7, 30, 90][t.get_recommendations_days().clamp(0, 2) as usize]),
             2 => "/api/recommendations/pauses".into(),
             3 => format!("/api/releases?period={}&unseen={}", if t.get_recommendations_period() == 0 { "week" } else { "month" }, t.get_recommendations_unseen()),
+            4 => "/api/releases/subscriptions".into(),
+            5 => "/api/releases/notifications".into(),
             _ => String::new(),
         }
     }
@@ -140,7 +183,11 @@ impl State {
             match t.get_recommendations_page() {
                 1 => t.set_recommendations_quality("".into()),
                 2 => t.set_recommendations_pauses(ModelRc::default()),
-                3 => t.set_recommendations_releases(ModelRc::default()),
+                3 | 5 => t.set_recommendations_releases(ModelRc::default()),
+                4 => {
+                    t.set_recommendations_subscriptions(ModelRc::default());
+                    t.set_recommendations_artist_results(ModelRc::default());
+                }
                 _ => {},
             }
             self.request(Job::View { page: t.get_recommendations_page(), key: key.clone(), generation }, "GET", key, None);
@@ -190,30 +237,73 @@ impl State {
     fn target(&self) -> Option<(String, crate::queue::Item, String)> {
         let t = self.tools.upgrade()?;
         let q = self.ctx.queue.borrow();
-        let i = if t.get_recommendations_target() <= 0 { q.index()? }
-            else { let row = *self.selected.borrow().get(t.get_recommendations_target() as usize - 1)?; q.row_index(row)? };
+        let i = if t.get_recommendations_target() <= 0 {
+            if self.displayed_current.get() != q.current_token() { return None; }
+            q.index()?
+        } else { let row = *self.selected.borrow().get(t.get_recommendations_target() as usize - 1)?; q.row_index(row)? };
         let row = q.row_token(i)?;
         Some((format!("{}:{row}", q.instance()), q.items()[i].clone(), crate::listening_events::context(&q, &self.ctx.hub, i)))
     }
-    fn pause(&self, action: &str) {
-        let Some((_, item, _)) = self.target() else { self.status("Выберите песню из очереди"); return };
-        if item.id.is_empty() && item.listen_ref.is_empty() { self.status("Локальный файл не имеет подтверждённой личности в каталоге"); return; }
-        self.request(Job::Pause, "POST", "/api/recommendations/pauses".into(), Some(json!({"action": action,
-            "ref": optional(&item.listen_ref), "nd_song_id": optional(&item.id)})));
+    fn clear_artists(&self, t: &ToolsWindow) {
+        self.artist_target.borrow_mut().clear();
+        t.set_recommendations_artists(ModelRc::default());
     }
-    fn prune_paused(&self, pause: &Value) {
-        if !matches!(text(pause, "action"), "today" | "week") { return; }
-        let mut q = self.ctx.queue.borrow_mut();
-        let recommendation_queue = self.ctx.hub.wave.borrow().on() || q.context().starts_with("mix:");
-        let start = q.index().map_or(0, |i| i + 1);
-        for i in (start..q.items().len()).rev() {
-            if !recommendation_queue && q.recommendation(i).is_none() { continue; }
-            let item = &q.items()[i];
-            if (!text(pause, "ref").is_empty() && item.listen_ref == text(pause, "ref"))
-                || (!text(pause, "nd_song_id").is_empty() && item.id == text(pause, "nd_song_id")) { q.remove(i); }
+    fn pause(&self, action: &str, artist: &str) {
+        let Some((target, item, _)) = self.target() else { self.status("Выберите песню из очереди"); return };
+        if item.id.is_empty() && item.listen_ref.is_empty() { self.status("Локальный файл не имеет подтверждённой личности в каталоге"); return; }
+        let mut body = json!({"action": action, "ref": optional(&item.listen_ref), "nd_song_id": optional(&item.id)});
+        if action == "block_artist" {
+            if artist.is_empty() {
+                let mut query = url::form_urlencoded::Serializer::new(String::new());
+                if !item.id.is_empty() { query.append_pair("nd_song_id", &item.id); }
+                if !item.listen_ref.is_empty() { query.append_pair("ref", &item.listen_ref); }
+                self.request(Job::Artists { target }, "GET",
+                    format!("/api/recommendations/pauses/artists?{}", query.finish()), None);
+                return;
+            }
+            if *self.artist_target.borrow() != target {
+                self.status("Песня изменилась. Выберите исполнителя заново.");
+                return;
+            }
+            body["artist"] = json!(artist);
         }
+        self.request(Job::Pause, "POST", "/api/recommendations/pauses".into(), Some(body));
+    }
+    fn policy_changed(&self, pause: Option<&Value>) {
+        crate::fetch_mix(&self.ctx.hub);
+        let generation = self.policy_generation.get().wrapping_add(1);
+        self.policy_generation.set(generation);
+        let mut q = self.ctx.queue.borrow_mut();
+        if self.ctx.hub.wave.borrow().on() { self.policy_refresh.set(Some(q.instance())); }
+        if let Some(modes) = self.ctx.hub.modes.borrow().upgrade() { modes.policy_changed(); }
+        let Some(pause) = pause else { return };
+        let changed = prune_track(&mut q, pause);
         drop(q);
-        self.ctx.refresh_queue();
+        if changed { self.ctx.refresh_queue(); }
+        if matches!(text(pause, "action"), "block_track" | "block_artist") { self.check_upcoming(); }
+    }
+    // Match verified aliases and collaboration credits on the Hub, never by
+    // splitting artist display strings. Row tokens survive queue reordering.
+    fn check_upcoming(&self) {
+        let q = self.ctx.queue.borrow();
+        let generation = self.policy_generation.get();
+        let mut rows = Vec::new();
+        let mut items = Vec::new();
+        for (i, item) in q.items().iter().enumerate().skip(q.index().map_or(0, |i| i + 1)) {
+            if !recommended(&q, i) { continue; }
+            rows.push(q.row_token(i).unwrap());
+            items.push(json!({"ref": optional(&item.listen_ref), "nd_song_id": optional(&item.id),
+                "artist": optional(&item.artist), "title": optional(&item.title)}));
+            if rows.len() == 1000 {
+                self.check_rows(generation, std::mem::take(&mut rows), std::mem::take(&mut items));
+            }
+        }
+        if !rows.is_empty() { self.check_rows(generation, rows, items); }
+    }
+    fn check_rows(&self, generation: u64, rows: Vec<u64>, items: Vec<Value>) {
+        let mut body = json!({});
+        body["items"] = Value::Array(items);
+        self.request(Job::Prune { generation, rows }, "POST", "/api/recommendations/pauses/blocked".into(), Some(body));
     }
     fn explain(&self) {
         let Some((target, item, context)) = self.target() else { self.status("Выберите песню из очереди"); return };
@@ -224,6 +314,7 @@ impl State {
         self.request(Job::Explain { target }, "GET", format!("/api/recommendations/explain?context={}&ref={}&nd_song_id={}", encode(&context), encode(&item.listen_ref), encode(&item.id)), None);
     }
     fn open_album(&self, reference: &str) {
+        if let Some(ui) = self.ctx.ui.upgrade() { crate::reveal(&ui); }
         crate::show_explore_album(&self.ctx, reference, true, "Загрузка релиза…", "");
         if let Some(t) = self.tools.upgrade() { let _ = t.hide(); }
     }
@@ -237,20 +328,25 @@ impl State {
         let Some(t) = self.tools.upgrade() else { return };
         let active = t.window().is_visible() && t.get_active_panel() == 8;
         if self.active.replace(active) != active && active { self.refresh(); }
+        self.poll_notices();
         if self.starting.get() && !self.ctx.hub.wave_busy.get() {
             self.starting.set(false);
             self.status(&self.ctx.hub.hub_note.borrow());
         }
-        if self.policy_refresh.get() && !self.ctx.hub.wave.borrow().asking && !self.ctx.hub.wave_busy.get() {
-            self.policy_refresh.set(false);
-            if self.ctx.hub.wave.borrow().on() {
+        if let Some(instance) = self.policy_refresh.get() {
+            if instance != self.ctx.queue.borrow().instance() || !self.ctx.hub.wave.borrow().on() {
+                self.policy_refresh.set(None);
+            } else if !self.ctx.hub.wave.borrow().asking && !self.ctx.hub.wave_busy.get() {
+                self.policy_refresh.set(None);
                 let preferences = self.ctx.hub.wave.borrow().preferences.clone();
                 self.apply_preferences(preferences);
             }
         }
         let q = self.ctx.queue.borrow();
         if self.revision.replace(q.revision()) != q.revision() {
-            let mut targets = vec![SharedString::from("Текущая песня")];
+            self.displayed_current.set(q.current_token());
+            let mut targets = vec![q.current().map(|item| SharedString::from(format!("Сейчас: {} — {}", item.artist, item.title)))
+                .unwrap_or_else(|| SharedString::from("Выберите песню"))];
             let previous = if t.get_recommendations_target() > 0 { self.selected.borrow().get(t.get_recommendations_target() as usize - 1).copied() } else { None };
             let mut rows = self.selected.borrow_mut(); rows.clear();
             for (i, item) in q.items().iter().enumerate() {
@@ -260,6 +356,10 @@ impl State {
             t.set_recommendations_targets(ModelRc::new(VecModel::from(targets)));
             t.set_recommendations_target(previous.and_then(|row| rows.iter().position(|r| *r == row)).map_or(0, |i| i as i32 + 1));
             t.set_recommendations_explanation("".into());
+            drop(rows);
+            if !self.artist_target.borrow().is_empty() && self.target().is_none_or(|(target, _, _)| *self.artist_target.borrow() != target) {
+                self.clear_artists(&t);
+            }
         }
         drop(q);
         let wave = self.ctx.hub.wave.borrow();
@@ -269,9 +369,10 @@ impl State {
         }
         drop(wave);
         while let Ok(reply) = self.rx.try_recv() {
-            self.requests.set(self.requests.get().saturating_sub(1));
+            if !matches!(reply.job, Job::Claim) { self.requests.set(self.requests.get() - 1); }
             self.apply(reply, &t);
         }
+        self.poll_preview(&t, active && t.get_recommendations_page() == 0);
         t.set_recommendations_busy(self.requests.get() != 0 || self.ctx.hub.wave_busy.get());
     }
     fn apply(&self, reply: Reply, t: &ToolsWindow) {
@@ -309,35 +410,66 @@ impl State {
                         2 => {
                             let rows: Vec<_> = value["items"].as_array().into_iter().flatten().map(|row| RecommendationRow {
                                 key: identity(&row["id"]).into(), title: text(row, "label").into(),
-                                detail: format!("{} · до {}", match text(row, "action") { "today" => "Не сегодня", "week" => "Пауза на неделю", "less_artist" => "Реже исполнителя (30 дней)", _ => "Ограничение" }, text(row, "expires_at")).into(), flag: false,
+                                detail: restriction_label(row).into(), flag: row["expires_at"].is_null(),
                             }).collect();
-                            self.status(if rows.is_empty() { "Нет временных ограничений" } else { "" });
+                            self.status(if rows.is_empty() { "Нет ограничений" } else { "" });
                             t.set_recommendations_pauses(ModelRc::new(VecModel::from(rows)));
                         }
-                        3 => {
-                            let rows: Vec<_> = value["items"].as_array().into_iter().flatten().map(|row| RecommendationRow {
-                                key: text(row, "ref").into(), title: format!("{} — {}", text(row, "artist"), text(row, "title")).into(),
-                                detail: format!("{} · {} треков · {}", text(row, "release_date"), row["track_count"].as_u64().map(|n| n.to_string()).unwrap_or_else(|| "неизвестно".into()), if row["seen"].as_bool().unwrap_or(false) { "просмотрен" } else { "новый" }).into(), flag: row["seen"].as_bool().unwrap_or(false),
-                            }).collect();
-                            let errors = strings(&value["errors"]).join("\n");
-                            self.status(&format!("{}{}{}", if value["partial"].as_bool().unwrap_or(false) { "Неполные данные каталога. " } else { "" }, if rows.is_empty() { "Релизы не найдены. " } else { "" }, errors));
-                            t.set_recommendations_releases(ModelRc::new(VecModel::from(rows)));
-                        }
+                        3 | 5 => self.show_releases(t, &value, page == 5),
+                        4 => self.show_subscriptions(t, &value),
                         _ => {},
+                    }
+                }
+            }
+            Job::Artists { target } => {
+                if self.target().is_none_or(|(current, _, _)| current != target) {
+                    self.status("Песня изменилась. Выберите исполнителя заново.");
+                    return;
+                }
+                match reply.result {
+                    Err(error) => self.status(&error),
+                    Ok(value) => {
+                        let names: Vec<_> = strings(&value["artists"]).into_iter().filter(|name| !name.trim().is_empty()).map(SharedString::from).collect();
+                        self.status(if names.is_empty() { "Не удалось определить исполнителей" } else { "Выберите участника записи" });
+                        *self.artist_target.borrow_mut() = target;
+                        t.set_recommendations_artists(ModelRc::new(VecModel::from(names)));
+                    }
+                }
+            }
+            Job::Prune { generation, rows } => {
+                if self.policy_generation.get() != generation { return; }
+                match reply.result {
+                    Err(error) => self.status(&format!("Не удалось проверить рекомендации в очереди: {error}")),
+                    Ok(value) => {
+                        if prune_blocked(&mut self.ctx.queue.borrow_mut(), &rows, &value) { self.ctx.refresh_queue(); }
                     }
                 }
             }
             Job::Pause => match reply.result {
                 Err(error) => self.status(&error),
                 Ok(value) => {
-                    self.prune_paused(&value);
-                    self.policy_refresh.set(true);
-                    self.status("Временное ограничение сохранено. Текущая песня не остановлена.");
+                    self.clear_artists(t);
+                    self.policy_changed(Some(&value));
+                    if t.get_recommendations_page() == 2 { self.refresh(); }
+                    else { self.status("Ограничение сохранено. Текущая песня не остановлена."); }
                 }
             },
             Job::Undo => match reply.result {
                 Err(error) => self.status(&error),
-                Ok(_) => { self.policy_refresh.set(true); self.refresh(); }
+                Ok(_) => { self.policy_changed(None); self.refresh(); }
+            },
+            Job::Claim => self.receive_notices(reply.result, t),
+            Job::ArtistSearch { generation } => {
+                if generation != self.view_generation.get() || t.get_recommendations_page() != 4 { return; }
+                match reply.result {
+                    Err(error) => self.status(&error),
+                    Ok(value) => self.show_artist_results(t, &value),
+                }
+            }
+            Job::Subscription => match reply.result {
+                Err(error) => self.status(&error),
+                Ok(_) if t.get_recommendations_page() >= 3 => self.refresh(),
+                Ok(_) => self.status("Подписки обновлены"),
             },
             Job::Seen => match reply.result {
                 Err(error) => self.status(&error),
@@ -398,9 +530,52 @@ impl State {
     }
 }
 
+fn restriction_label(row: &Value) -> String {
+    let label = match text(row, "action") {
+        "block_artist" => return "Никогда не рекомендовать исполнителя".into(),
+        "block_track" => return "Никогда не рекомендовать трек".into(),
+        "today" => "Не сегодня",
+        "week" => "Пауза на неделю",
+        "less_artist" => "Реже исполнителя (30 дней)",
+        _ => "Ограничение",
+    };
+    format!("{label} · до {}", text(row, "expires_at"))
+}
+
+fn recommended(q: &crate::queue::Queue, i: usize) -> bool {
+    q.recommendation(i).is_some() || q.row_source(i).is_none()
+        && (q.context().starts_with("mix:") || q.context().starts_with("wave:"))
+}
+
+fn prune_track(q: &mut crate::queue::Queue, pause: &Value) -> bool {
+    if !matches!(text(pause, "action"), "today" | "week" | "block_track" | "block_artist") { return false; }
+    let start = q.index().map_or(0, |i| i + 1);
+    let mut changed = false;
+    for i in (start..q.items().len()).rev() {
+        let item = &q.items()[i];
+        if recommended(q, i) && ((!item.listen_ref.is_empty() && item.listen_ref == text(pause, "ref"))
+            || (!item.id.is_empty() && item.id == text(pause, "nd_song_id"))) { changed |= q.remove(i); }
+    }
+    changed
+}
+
+fn prune_blocked(q: &mut crate::queue::Queue, rows: &[u64], result: &Value) -> bool {
+    let blocked: std::collections::HashSet<_> = result["blocked"].as_array().into_iter().flatten()
+        .filter_map(|n| rows.get(usize::try_from(n.as_u64()?).ok()?).copied()).collect();
+    if blocked.is_empty() { return false; }
+    let mut changed = false;
+    let start = q.index().map_or(0, |i| i + 1);
+    for i in (start..q.items().len()).rev() {
+        if recommended(q, i) && q.row_token(i).is_some_and(|row| blocked.contains(&row)) { changed |= q.remove(i); }
+    }
+    changed
+}
+
 fn replace_upcoming(q: &mut crate::queue::Queue) {
     let start = q.index().map_or(0, |i| i + 1);
-    for i in (start..q.items().len()).rev() { q.remove(i); }
+    for i in (start..q.items().len()).rev() {
+        if q.row_source(i).is_none() { q.remove(i); }
+    }
 }
 fn optional(value: &str) -> Option<&str> { (!value.is_empty()).then_some(value) }
 fn text<'a>(value: &'a Value, key: &str) -> &'a str { value[key].as_str().unwrap_or("") }
@@ -512,6 +687,28 @@ mod tests {
         assert_eq!(rate(&json!(0.25)), "25.0%");
         assert_eq!(identity(&json!(12)), "12");
         assert_eq!(identity(&json!("12")), "12");
+    }
+    #[test]
+    fn blocked_replies_follow_reorders_and_leave_played_manual_and_replaced_rows_alone() {
+        use crate::queue::{Item, Queue};
+        let mut q = Queue::from_tracks("mix", vec![Item::file("", "Same"); 5]);
+        q.set_context("mix:7");
+        q.select(0);
+        let rows: Vec<_> = (1..5).map(|i| q.row_token(i).unwrap()).collect();
+        q.set_source(3..4, "search");
+        q.select(1);
+        let selected = q.current_token();
+        q.move_item(2, 4);
+        let result = json!({"blocked":[0,1,2,99]});
+        assert!(prune_blocked(&mut q, &rows, &result));
+        assert_eq!(q.current_token(), selected);
+        assert_eq!(q.row_token(2), Some(rows[2]));
+        assert_eq!(q.row_token(3), Some(rows[3]));
+        assert_eq!(q.row_index(rows[1]), None);
+        assert!(!prune_blocked(&mut q, &rows, &result));
+        let mut other = Queue::from_tracks("mix", q.items().to_vec());
+        other.set_context("mix:7");
+        assert!(!prune_blocked(&mut other, &rows, &result));
     }
     #[test]
     fn reranking_preserves_current_occurrence_and_history() {

@@ -4,6 +4,8 @@ import type { NdAlbumOut, NdArtistOut, NdSongOut } from '../api/types';
 import { playAll, TrackRow } from '../components/catalog';
 import { Icon } from '../components/Icon';
 import { LikeButton } from '../components/LikeButton';
+import { SmoothMix } from '../components/SmoothMix';
+import { FindSubscription } from '../components/Subscriptions';
 import { Button, Cover, Empty, ErrorState, IconButton, PageHeader, SectionTitle, SkeletonRows, Spinner, cx } from '../components/ui';
 import { fmtLength, tracksWord } from '../lib/format';
 import { useHubEvent } from '../lib/events';
@@ -81,6 +83,7 @@ export function ListActions({ tracks, context, children }: { tracks: readonly Nd
   const smart = useSmartForPage() && (context?.startsWith('playlist:') || context === 'liked'); // «Перемешать» is the smart shuffle
   if (!tracks.length && !children) return null;
   return (
+    <>
     <div className="flex gap-2 px-4 pb-3 pt-1">
       {tracks.length > 0 && (
         <>
@@ -94,6 +97,9 @@ export function ListActions({ tracks, context, children }: { tracks: readonly Nd
       )}
       {children}
     </div>
+    {(context === 'liked' || context?.startsWith('playlist:')) &&
+      <SmoothMix tracks={tracks} play={list => playAll(list, { shuffle: false, context })} />}
+    </>
   );
 }
 
@@ -302,6 +308,7 @@ export function NdArtistPage({ id }: { id: string }) {
           )
         }
       />
+      <div className="px-4"><FindSubscription name={artist.name} /></div>
       <div className="grid grid-cols-2 gap-4 px-4 pb-4 sm:grid-cols-3">
         {albums.map((a) => (
           <NdAlbumCard key={a.id} album={a} showArtist={false} />

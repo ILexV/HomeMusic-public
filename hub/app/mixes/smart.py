@@ -315,7 +315,7 @@ def rec_value(rt: SmartRuntime, c: build.Cand, vectors: dict[str, list[float]], 
 
 
 async def _fill(rt: SmartRuntime, slots: list[int]) -> list[tuple[int, build.Cand, float]]:
-    """Picks a recommendation for each free slot (the caller holds the lock); they become `out` of the session."""
+    """Pick for empty or newly blocked slots; don't replace played recommendations or accepted own songs."""
     st = rt.state
     if not slots or rt.profile is None:
         return []
@@ -324,6 +324,14 @@ async def _fill(rt: SmartRuntime, slots: list[int]) -> list[tuple[int, build.Can
     from app.recommendations import adapted_weights, explain_candidate
 
     policy = await load_policy(rt.user_id)
+    for slot in slots:
+        ref = rt.filled.get(str(slot))
+        c = st.out.get(ref) if ref else None
+        if c and c.key not in rt.accepted and policy.rejection(c) == "permanent_block":
+            del rt.filled[str(slot)]
+    slots = [k for k in slots if str(k) not in rt.filled]
+    if not slots:
+        return []
     weights = await adapted_weights(rt.user_id, wave.weights())
     offered = await recent_offers.load(rt.user_id, now=utcnow(), exclude_smart=rt.sid)
     if isinstance(p, V2Profile):
@@ -571,9 +579,9 @@ async def next_batch(user: User, sid: str, played: list[Any], at: str | None) ->
         if len(rt.state.pool) < wave.POOL_LOW:
             _refill(rt)
         index = rt.own.index(at) if at in rt.own else 0
-        slots = [k for k in smart_order.slots_ahead(len(rt.own), index, AHEAD) if str(k) not in rt.filled]
+        slots = smart_order.slots_ahead(len(rt.own), index, AHEAD)
         handed = await _hand_out(rt, slots)
-        pending = bool(rt.tasks) or len(handed) < len(slots)
+        pending = bool(rt.tasks) or any(str(k) not in rt.filled for k in slots)
         async with session_scope() as s:
             title = (await s.get(SmartSession, sid)).title  # type: ignore[union-attr]
     return Plan(sid, rt.context, title, [], [(k, _after(rt, k), c) for k, c in handed], pending,

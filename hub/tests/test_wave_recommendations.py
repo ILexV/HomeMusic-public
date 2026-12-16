@@ -219,6 +219,27 @@ async def test_repeated_wave_handout_keeps_first_decision_and_does_not_backfill_
         assert first[refs[0]][0]["novelty"] == "new_artist" and "novelty" not in first[refs[1]][0]
 
 
+async def test_artist_block_removes_queued_collaboration_after_restart_without_negative_feedback(env, monkeypatch):
+    await history(env["admin"])
+    tracks = [tr(5000 + i) for i in range(5)]
+    tracks[1].artists.append("Кино")
+    fake_sources(monkeypatch, tracks)
+    c = env["client"]
+    started = (await c.post("/api/wave/start", json={})).json()
+    queued = [t["ref"] for t in started["tracks"]]
+    assert "dz:5001" in queued
+    sid = started["session_id"]
+    await wave.reset()
+    response = await c.post("/api/recommendations/pauses", json={"action": "block_artist", "ref": "dz:100"})
+    assert response.status_code == 201, response.text
+    updated = (await c.post(f"/api/wave/{sid}/next", json={"played": [], "queued": queued})).json()
+    assert {t["ref"] for t in updated["tracks"]} == set(queued) - {"dz:5001"}
+    assert not wave._rt[sid].state.neg and not wave._rt[sid].state.skips
+    await c.delete(f"/api/recommendations/pauses/{response.json()['id']}")
+    restored = (await c.post(f"/api/wave/{sid}/next", json={"played": [], "queued": []})).json()
+    assert "dz:5001" in {t["ref"] for t in restored["tracks"]}
+
+
 async def test_pending_seed_survives_restart_and_is_never_substituted(env, monkeypatch):
     # Recent listening normally excludes a candidate, not an explicitly requested seed.
     await add_event(env["admin"], "finish", ref="dz:100", at=datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=1))

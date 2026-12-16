@@ -238,6 +238,29 @@ async def test_next_fills_the_places_ahead_as_the_player_moves(env, monkeypatch)
     assert not {r["ref"] for r in later["recs"]} & {r["ref"] for r in plan["recs"]}  # never the same track twice
 
 
+async def test_block_replaces_queued_recommendation_but_keeps_own_playlist_songs(env, monkeypatch):
+    ids = await library(12)
+    tracks = [new(i) for i in range(40)]
+    fake_gens(monkeypatch, tracks)
+    c = env["client"]
+    url = "/api/recommendations/pauses"
+    blocked_own = await c.post(url, json={"action": "block_track", "nd_song_id": ids[0]})
+    assert blocked_own.status_code == 201, blocked_own.text
+    plan = await start(c, ids, current=ids[0])
+    assert set(plan["own"]) == set(ids) and plan["own"][0] == ids[0]
+    before = plan["recs"][1]
+    # Only the persisted recommendation now has this catalog credit.
+    await smart.reset()
+    blocked_rec = await c.post(url, json={"action": "block_artist", "ref": before["ref"]})
+    assert blocked_rec.status_code == 201, blocked_rec.text
+    next_url = f"/api/smart-shuffle/{plan['session_id']}/next"
+    after = (await c.post(next_url, json={"at": ids[0]})).json()
+    assert [r["slot"] for r in after["recs"]] == [before["slot"]]
+    replacement = after["recs"][0]
+    assert replacement["artist"] != before["artist"] and replacement["after"] == before["after"]
+    assert (await c.post(next_url, json={"at": ids[0]})).json()["recs"] == []
+
+
 async def test_next_after_a_restart_of_the_hub_goes_on_from_the_stored_session(env, monkeypatch) -> None:
     ids = await library(30)
     fake_gens(monkeypatch, [new(i) for i in range(40)])

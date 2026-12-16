@@ -123,6 +123,7 @@ pub struct Player {
     skip_failed_media: bool,
     null_audio: bool,
     prepared: Option<Prepared>,
+    audition: Option<Box<Player>>,
     promoted: Option<String>,
     native_ending: bool,
     fade: Option<Fade>,
@@ -228,7 +229,7 @@ impl Player {
                     user_stopped: false,
                     skip_failed_media: false,
                     null_audio: options.null_audio,
-                    prepared: None, promoted: None, native_ending: false, fade: None,
+                    prepared: None, audition: None, promoted: None, native_ending: false, fade: None,
                     fade_factor: 1.0, crossfade_s: 0.0, overlap_album: false,
                     normalization: Normalization::Off, gain_db: 0.0,
                     audio_track: None, album_tracks: Vec::new(), analyzer: None,
@@ -250,13 +251,40 @@ impl Player {
                 user_stopped: false,
                 skip_failed_media: false,
                 null_audio: options.null_audio,
-                prepared: None, promoted: None, native_ending: false, fade: None,
+                prepared: None, audition: None, promoted: None, native_ending: false, fade: None,
                 fade_factor: 1.0, crossfade_s: 0.0, overlap_album: false,
                 normalization: Normalization::Off, gain_db: 0.0,
                 audio_track: None, album_tracks: Vec::new(), analyzer: None,
                 normalization_status: "Нормализация выключена".into(),
             },
         }
+    }
+
+    // A comparison never becomes a queue occurrence. Only the foreground deck
+    // publishes position, listening events, EOF, failures and session state.
+    pub(crate) fn audition(&mut self, target: &str, cookie: &str) -> Result<(), String> {
+        self.set_paused(true);
+        self.finish_fade();
+        if self.snapshot().playing { return Err("Не удалось приостановить воспроизведение".into()); }
+        let mut deck = Box::new(Self::open(PlayerOptions { null_audio: self.null_audio }));
+        deck.set_volume(self.volume);
+        deck.restore_eq(self.eq);
+        deck.load_cookie(target, cookie)?;
+        self.audition = Some(deck);
+        Ok(())
+    }
+
+    pub(crate) fn stop_audition(&mut self) {
+        if let Some(mut deck) = self.audition.take() { deck.stop(); }
+    }
+
+    pub(crate) fn poll_audition(&mut self) -> Result<bool, String> {
+        let Some(deck) = &mut self.audition else { return Ok(false) };
+        deck.take_natural_end();
+        if !deck.is_idle() && deck.snapshot().position_s < 30.0 { return Ok(true); }
+        let error = deck.notice.take();
+        self.stop_audition();
+        error.map_or(Ok(false), Err)
     }
 
     pub fn stream_details(&self) -> StreamDetails {
@@ -482,6 +510,7 @@ impl Player {
         position_s: f32,
         paused: bool,
     ) -> Result<(), String> {
+        self.stop_audition();
         self.skip_failed_media = false;
         self.cancel_preload();
         self.finish_fade();
@@ -555,6 +584,7 @@ impl Player {
 
     /// Also works before FileLoaded, so loading does not swallow pause requests.
     pub fn set_paused(&mut self, paused: bool) {
+        self.stop_audition();
         if self.is_idle() {
             return;
         }
@@ -568,6 +598,7 @@ impl Player {
     }
 
     pub fn stop(&mut self) {
+        self.stop_audition();
         self.skip_failed_media = false;
         self.cancel_preload();
         self.finish_fade();
@@ -702,6 +733,7 @@ impl Player {
 
     /// Timestamp callers must not round-trip through the slider's f32 ratio.
     pub fn seek_seconds(&mut self, seconds: f64) {
+        self.stop_audition();
         if !seconds.is_finite() || !self.snapshot().seekable { return; }
         self.finish_fade();
         let Some(mpv) = self.mpv.as_ref() else { return; };
@@ -738,6 +770,7 @@ impl Player {
 
     pub fn set_volume(&mut self, volume: f32) {
         self.volume = volume.clamp(0.0, 1.0);
+        if let Some(deck) = &mut self.audition { deck.set_volume(self.volume); }
         if let Some(fade) = &mut self.fade { fade.outgoing.volume = self.volume; }
         self.apply_volume();
     }
@@ -1725,6 +1758,32 @@ mod tests {
             state.duration_s > 1.0 && state.position_s > 0.1 && state.playing
         });
         assert!(state.position_s < state.duration_s);
+    }
+
+    #[test]
+    fn audition_eof_never_advances_the_queue_or_resumes_the_paused_deck() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/tone.mp3");
+        let mut player = open_null();
+        player.load(path.to_str().unwrap()).unwrap();
+        wait_until(&mut player, |s| s.position_s > 0.05);
+        let sample = tempfile::Builder::new().suffix(".wav").tempfile().unwrap();
+        std::fs::write(sample.path(), tone_wav(0.3)).unwrap();
+        player.audition(sample.path().to_str().unwrap(), "").unwrap();
+        let paused = player.snapshot();
+        assert_eq!(paused.phase, PlaybackPhase::Paused);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while player.poll_audition().unwrap() {
+            assert!(!player.take_natural_end());
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(player.snapshot().phase, PlaybackPhase::Paused);
+        assert!((player.snapshot().position_s - paused.position_s).abs() < 0.1);
+        assert!(!player.take_failed_media());
+        player.audition(sample.path().to_str().unwrap(), "").unwrap();
+        player.set_paused(false);
+        assert!(!player.poll_audition().unwrap());
+        wait_until(&mut player, |s| s.playing && s.position_s > paused.position_s);
     }
 
     #[test]

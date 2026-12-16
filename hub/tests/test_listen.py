@@ -108,6 +108,93 @@ async def env(hub_env):
                 yield {"client": client, "hm": hm, "fm": fm, "mock": mock, "music": music, "app": app}
 
 
+async def test_version_selection_survives_cache_and_preserves_shared_library(env, monkeypatch):
+    from app import listen
+    from app.catalog.cache import cache_delete
+    from app.config import get_settings
+    from app.db import session_scope
+    from app.library.probe import ProbeInfo
+    from app.models import Track
+
+    client = env["client"]
+    user = (await client.get("/api/auth/me")).json()["id"]
+    path = get_settings().library_dir / "original.mp3"
+    path.write_bytes(b"original")
+    async with session_scope() as s:
+        s.add(Track(uid="original", path=path.name, artist="Кино", title="Группа крови", duration_s=245,
+                    fingerprint="kino|gruppa krovi", nd_song_id="original", deezer_track_id="100"))
+    env["hm"].cands = [cand("personal", "https://cdn.test/good.mp3")]
+    env["fm"].down = True
+    ref, target = "nd:original", "file:hitmoz:personal"
+    body = {"ref": ref, "file_ref": target}
+    assert (await client.put("/api/recordings", json=body)).status_code == 409
+    options = (await client.get("/api/recordings", params={"ref": ref})).json()
+    assert options["partial"] and options["selected"] is None
+    assert options["items"] == [{"file_ref": target, "provider": "hitmoz", "artist": "Кино",
+                                 "title": "Группа крови", "duration_s": 245, "bitrate_kbps": 320}]
+    assert (await client.put("/api/recordings", json={**body, "ref": "dz:100"})).status_code == 409
+    assert (await client.put("/api/recordings", json={**body, "download_url": "https://other.test"})).status_code == 422
+    async with app_client(env["app"], login=("another", "anotherpw")) as other:
+        assert (await other.put("/api/recordings", json=body)).status_code == 409
+        assert (await client.put("/api/recordings", json=body)).json() == {"selected": target}
+        prefs = (await client.get("/api/recordings/preferences")).json()["items"]
+        assert {item["ref"]: item["file_ref"] for item in prefs} == {ref: target, "dz:100": target}
+        assert (await other.get("/api/recordings/preferences")).json() == {"items": []}
+        assert (await other.delete("/api/recordings", params={"ref": ref})).status_code == 200
+        await listen.reset()
+        await cache_delete(f"listen:{target}")
+        metadata = (await client.get("/api/listen", params={"ref": ref})).json()
+        assert metadata["nd_song_id"] == "original" and metadata["kind"] == "full"
+        assert (await client.get(metadata["stream_url"], headers={"Range": "bytes=2-27"})).content == AUDIO[2:28]
+        assert (await client.get("/api/listen/stream", params={"ref": "dz:100"})).content == AUDIO
+        assert (await other.get("/api/listen/stream", params={"ref": ref})).content == b"original"
+        assert (await other.get("/api/listen/stream", params={"ref": "dz:100"})).content == b"original"
+
+    async def measured(audio, *, timeout):
+        assert audio.read_bytes() == AUDIO
+        return ProbeInfo(duration_s=245, codec="mp3")
+
+    monkeypatch.setattr(listen, "probe", measured)
+    assert await listen.prepare_wave(user, {ref: 245}, timeout_s=2) == {ref: "ready"}
+    assert await listen.prepare_wave(user, {ref: 300}, timeout_s=2) == {ref: "unavailable"}
+    assert (await client.get("/api/listen/stream", params={"ref": ref, "full": True})).content == AUDIO
+    heard, duration = listen.open_heard_wave_recording(user, ref)
+    with heard:
+        assert duration == 245 and heard.read() == AUDIO
+    assert (await client.delete("/api/recordings", params={"ref": "dz:100"})).json() == {"selected": None}
+    assert (await client.get("/api/listen/stream", params={"ref": ref})).content == b"original"
+    assert path.read_bytes() == b"original"
+
+
+async def test_audition_is_not_a_listen_and_report_removes_preference(env, monkeypatch):
+    from app.imports import core
+
+    client = env["client"]
+    candidate = cand("alt", "https://cdn.test/good.mp3")
+    env["hm"].cands = [candidate]
+    listened = []
+
+    async def imported(user_id, ref):
+        listened.append(ref)
+
+    monkeypatch.setattr(core, "listened", imported)
+    ref = "dz:100"
+    versions = (await client.get("/api/recordings", params={"ref": ref})).json()
+    file = versions["items"][0]["file_ref"]
+    assert (await client.get("/api/listen/stream", params={"ref": file, "audition": True})).content == AUDIO
+    assert not listened
+    assert (await client.get("/api/recording-feedback/current", params={"ref": file})).status_code == 404
+    assert (await client.get("/api/listen/stream", params={"ref": ref, "audition": True})).status_code == 422
+    assert (await client.put("/api/recordings", json={"ref": ref, "file_ref": file})).status_code == 200
+    assert (await client.get("/api/listen/stream", params={"ref": ref})).content == AUDIO
+    assert listened == [ref]
+    current = (await client.get("/api/recording-feedback/current", params={"ref": ref})).json()
+    assert (await client.post("/api/recording-feedback", json=current)).status_code == 200
+    assert (await client.get("/api/recordings/preferences")).json() == {"items": []}
+    assert (await client.put("/api/recordings", json={"ref": ref, "file_ref": file})).status_code == 409
+    assert (await client.get("/api/recordings", params={"ref": ref})).json()["items"] == []
+
+
 @pytest.fixture
 async def wave_copy(env, monkeypatch):
     from app import listen

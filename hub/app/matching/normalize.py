@@ -314,8 +314,7 @@ def normalize_title(s: str | None) -> Norm:
     return Norm(text, to_latin(text), _dedupe(guests, ""), _version_text(versions), truncated)
 
 
-def normalize_artist(s: str | None) -> Norm:
-    raw, truncated = _strip_truncation(_prep(s or ""))
+def _parse_artist(raw: str) -> tuple[str, list[str]]:
     guests: list[str] = []
     out, pos = [], 0
     for start, end, inner in _top_groups(raw):
@@ -328,8 +327,25 @@ def normalize_artist(s: str | None) -> Norm:
             out.append(f" {payload} ")
     out.append(raw[pos:])
     main, more = _split_artist(" ".join("".join(out).split()))
+    return main, more + guests
+
+
+def normalize_artist(s: str | None) -> Norm:
+    raw, truncated = _strip_truncation(_prep(s or ""))
+    main, guests = _parse_artist(raw)
     text = _clean(main)
-    return Norm(text, to_latin(text), _dedupe(more + guests, text), None, truncated)
+    return Norm(text, to_latin(text), _dedupe(guests, text), None, truncated)
+
+
+def artist_credits(artist: str, title: str, artists: list[str] | None = None) -> list[str]:
+    """Named participants, not album artists or remix/version tags. Prefer individual catalog credits."""
+    if artists and len(artists) > 1:
+        names = artists
+    else:
+        main, guests = _parse_artist(artist)
+        names = [main, *guests]
+    _, featured, _, _ = _parse_title(title)
+    return names + featured if featured else names
 
 
 def split_version(title: str) -> tuple[str, str | None]:

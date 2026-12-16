@@ -39,8 +39,8 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.schemas import WavePreferences, WavePreviewIn
 from app.catalog.models import CatalogTrack, split_ref
-from app.api.schemas import WavePreferences
 from app.config import get_settings
 from app.db import session_scope
 from app.jobs.queue import enqueue, notify
@@ -231,6 +231,8 @@ _rt: dict[str, Runtime] = {}
 
 
 async def _save(sid: str, rt: Runtime) -> None:
+    if sid in _previews:  # a late generator or genre page joined an unaccepted draft
+        return
     async with session_scope() as s:
         row = await s.get(WaveSession, sid)
         if row is not None:
@@ -1015,7 +1017,7 @@ async def record(s: AsyncSession, sid: str, user_id: int, raw: list[Any]):
     return out, rows
 
 
-# --- the API's two calls --------------------------------------------------------------------------------------------
+# --- the API --------------------------------------------------------------------------------------------------------
 
 
 def title_of(seed: dict[str, Any] | None) -> str:
@@ -1148,8 +1150,13 @@ async def similar_tracks(user: User, ref: str) -> list[CatalogTrack]:
     })
     if all(r.error for r in results):
         raise WaveError(503, "Источники похожих песен сейчас недоступны")
+    from app.recommendation_policy import read_policy
+
+    async with session_scope() as s:
+        policy = await read_policy(s, user.id, permanent_only=True)
     seed_fp = fingerprint(seed.artist, seed.title)
-    cands = [c for c in build.merge(results).values() if c.track.ref != seed.ref and fp_of(c) != seed_fp]
+    cands = [c for c in build.merge(results).values()
+             if c.track.ref != seed.ref and fp_of(c) != seed_fp and not policy.blocked(c)]
     # Prefer agreement among sources, then the closest provider rank.
     cands.sort(key=lambda c: (-len(c.gens), min(c.gens.values())))
     return [c.track for c in cands[:limit]]
@@ -1225,21 +1232,89 @@ async def clear_old(s: AsyncSession, now: datetime | None = None) -> int:
     return len(rows)
 
 
+@dataclass
+class _Preview:
+    runtime: Runtime
+    seed: dict[str, Any] | None
+    source_id: str | None
+    source_started: int
+    request: dict[str, Any]
+    expiry: asyncio.TimerHandle
+
+    def batch(self, sid: str) -> Batch:
+        rt = self.runtime
+        st = rt.state
+        pending = bool(rt.tasks) or st.preparation["pending"] > 0 or st.more_to_prepare
+        return Batch(sid, title_of(self.seed), rt.mode, self.seed, list(st.out.values()), pending,
+                     preferences=st.preferences, preferences_status=st.preferences_status, preparation=st.preparation)
+
+
+# Abandoned drafts are neither playback sessions nor offers. Bound their pools even if clients never return.
+_previews: dict[str, _Preview] = {}
+PREVIEW_TTL_S = 300
+PREVIEW_LIMIT = 32
+
+
+def _discard(sid: str) -> None:
+    draft = _previews.pop(sid)
+    draft.expiry.cancel()
+    for task in draft.runtime.tasks:
+        task.cancel()
+
+
+def _preview(user: User, sid: str) -> _Preview:
+    draft = _previews.get(sid)
+    if draft is None or draft.runtime.user_id != user.id:
+        raise WaveError(404, "Вариант устарел. Подберите другой.")
+    return draft
+
+
+async def _source(s: AsyncSession, user: User, sid: str) -> WaveSession:
+    row = await s.get(WaveSession, sid)
+    if row is None or row.user_id != user.id or row.updated_at < utcnow() - IDLE:
+        raise WaveError(404, "Волна закончилась: запустите новую")
+    return row
+
+
+def _excluded(source: WaveSession | None, avoid: list[str]) -> Callable[[build.Cand], bool]:
+    refs = set(avoid)
+    state = source.state_json if source else {}
+    heard = set(state.get("heard") or ())
+    for item in state.get("out") or ():
+        track = item["track"]
+        refs.add(track["ref"])
+        if item.get("nd_song_id"):
+            refs.add(f"nd:{item['nd_song_id']}")
+        heard.add(fingerprint(track["artist"], track["title"]))
+    return lambda c: c.track.ref in refs or c.key in refs or fp_of(c) in heard
+
+
 async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, origin: str | None = None,
                 client: str | None = None, restart_of: str | None = None,
-                request: dict[str, Any] | None = None, preferences: dict[str, str] | None = None) -> Batch:
-    """A new session. `origin`, `client`, `restart_of` and `request` (the start's body as it came) are kept for the
-    analytics only."""
+                request: dict[str, Any] | None = None, preferences: dict[str, str] | None = None,
+                preview: WavePreviewIn | None = None) -> Batch:
+    """Use the same generators and full-recording checks for play and preview, but only play creates a session."""
     from app.mixes.core import settings_of
 
     cfg = get_settings().cfg.mixes
+    source = None
+    model = cfg.taste_model
     async with session_scope() as s:
-        await clear_old(s)
+        if preview is None:
+            await clear_old(s)
+        elif preview.session_id:
+            source = await _source(s, user, preview.session_id)
+            mode, seed = source.mode, source.seed_json
+            preferences = source.state_json.get("preferences")
+            model = source.state_json.get("taste_model", "v1")
+            if seed and seed.get("nd_artist_id"):
+                # A resolved artist may also have a catalog ID. Keep the original library station.
+                seed = {"nd_artist_id": seed["nd_artist_id"]}
         mode = mode or (await settings_of(s, user.id)).mode
     genre = seed.get("genre") if seed else None
     seed_track, seed_artist = await _seed(seed, user) if seed and genre is None else (None, None)
     async with session_scope() as s:
-        profile = await build_profile(s, user, model=cfg.taste_model)
+        profile = await build_profile(s, user, model=model)
     if isinstance(profile, V2Profile):
         from app.mixes.taste_select import prepare
         await prepare(profile)
@@ -1252,7 +1327,7 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
     genre_seed = ({k: seed[k] for k in (GENRE, SECOND_GENRE, "first_percent") if k in seed}
                   if seed and genre is not None else None)
     rt = Runtime(user_id=user.id, mode=mode, genre_seed=genre_seed, profile=profile,
-                 state=State(taste_model=cfg.taste_model,
+                 state=State(taste_model=model,
                              genre_pages={g: 0 for g in (GENRE, SECOND_GENRE) if genre_seed and g in genre_seed},
                              preferences=WavePreferences.model_validate(preferences or {}).model_dump()))
     rt.state.seeds_used = [t.key for t in seeds]
@@ -1266,31 +1341,116 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
                                        ("nd_artist_id", seed_artist.get("nd_artist_id"))) if v}
     else:
         seed_json = None
-    async with session_scope() as s:
-        s.add(WaveSession(id=sid, user_id=user.id, mode=mode, seed_json=seed_json, state_json=rt.state.dump(),
-                          origin=origin, client=client, restart_of=restart_of, taste_model=cfg.taste_model,
-                          request_json=request))
-    _rt[sid] = rt
+    if preview is not None:
+        rt.blocked = _excluded(source, preview.avoid)
+        if source:
+            seed_json = source.seed_json
+    else:
+        async with session_scope() as s:
+            s.add(WaveSession(id=sid, user_id=user.id, mode=mode, seed_json=seed_json, state_json=rt.state.dump(),
+                              origin=origin, client=client, restart_of=restart_of, taste_model=model,
+                              request_json=request))
+        _rt[sid] = rt
     async with rt.lock:
         first = None
-        if seed_track is not None:
+        # A track still seeds the radios, but replaying it would make the alternative start identically.
+        if seed_track is not None and preview is None:
             first = build.Cand(track=seed_track, gens={"seed": 0},
                                nd_song_id=seed_track.id if seed_track.source == "nd" else None)
             await build.link_library({seed_track.ref: first})
             if build.disliked_candidate(first, profile):
                 raise WaveError(409, "Начальный трек исключён из рекомендаций")
             first.score = build.score(first, weights(), profile)
-        if first is not None:
-            rt.state.heard.add(fp_of(first))  # the radios' copies of the seed stay out
+        if seed_track is not None:
+            rt.state.heard.add(fingerprint(seed_track.artist, seed_track.title))  # keep radio copies out
         gens = (_genre_generators(rt, set(rt.state.genre_pages)) if genre_seed else
                 generators(profile, seed_track, seed_artist, seeds))
         await _gather(sid, rt, list(gens.items()),
                       lambda: not rt.genre_pending and len(rt.state.pool) >= 4 * BATCH)
-        tracks = await _hand_out(sid, rt, set(), first)
+        if source and len(rt.state.pool) < PREPARE_POOL:
+            # A slow/offline station may still have plenty of unseen songs in the active session.
+            # Read its saved candidates, never the live objects modified by ranking and feedback.
+            assert rt.blocked is not None
+            known = rt.state.known_fps()
+            for item in source.state_json.get("pool") or ():
+                c = cand_of(item)
+                fp = fp_of(c)
+                if fp not in known and not rt.blocked(c) and build.keep(c, profile, cfg):
+                    rt.state.pool[c.track.ref] = c
+                    known.add(fp)
+                    if len(rt.state.pool) >= PREPARE_POOL:
+                        break
+        tracks = await _hand_out(sid, rt, set(), first, preview=preview is not None)
+        if preview is not None:
+            if len(_previews) >= PREVIEW_LIMIT:
+                _discard(next(iter(_previews)))
+            expiry = asyncio.get_running_loop().call_later(PREVIEW_TTL_S, _discard, sid)
+            draft = _Preview(rt, seed_json, preview.session_id, source.state_json.get("started", 0) if source else 0,
+                             request or {}, expiry)
+            _previews[sid] = draft
+            return draft.batch(sid)
         pending = bool(rt.tasks) or rt.state.preparation["pending"] > 0 or rt.state.more_to_prepare
     return Batch(sid, title_of(seed_json), mode, seed_json, tracks, pending,
                  preferences=rt.state.preferences, preferences_status=rt.state.preferences_status,
                  preparation=rt.state.preparation)
+
+
+async def poll_preview(user: User, sid: str) -> Batch:
+    from app.recommendation_policy import load_policy
+
+    draft = _preview(user, sid)
+    rt = draft.runtime
+    async with rt.lock:
+        _preview(user, sid)  # another request may have accepted it while we waited
+        if not rt.state.out:
+            await _hand_out(sid, rt, set(), preview=True)
+        else:
+            policy = await load_policy(user.id)
+            if any(policy.blocked(c) for c in rt.state.out.values()):
+                raise WaveError(409, "Вариант содержит исключённые треки. Подберите другой.")
+        return _preview(user, sid).batch(sid)
+
+
+async def accept_preview(user: User, sid: str) -> Batch:
+    """Promote once, with no re-ranking: accepting a different song from the one shown is never OK."""
+    from app import listen
+    from app.recommendation_policy import read_policy
+
+    draft = _preview(user, sid)
+    rt = draft.runtime
+    async with rt.lock:
+        batch = _preview(user, sid).batch(sid)
+        if not batch.tracks:
+            raise WaveError(409, "Полные записи ещё не готовы. Обновите вариант.")
+        expected = {f"nd:{c.nd_song_id}" if c.nd_song_id else c.track.ref: c.track.duration_s for c in batch.tracks}
+        statuses = await listen.prepare_wave(user.id, expected, timeout_s=2.0, preview=True)
+        if any(statuses.get(ref) != "ready" for ref in expected):
+            raise WaveError(409, "Запись больше недоступна. Подберите другой вариант.")
+        async with session_scope() as s:
+            if draft.source_id:
+                source = await _source(s, user, draft.source_id)
+                prefs = WavePreferences.model_validate(source.state_json.get("preferences") or {}).model_dump()
+                if (source.state_json.get("started", 0) != draft.source_started or prefs != batch.preferences
+                        or any(map(_excluded(source, []), batch.tracks))):
+                    raise WaveError(409, "Текущая волна изменилась. Подберите другой вариант.")
+            profile = await build_profile(s, user, model=rt.state.taste_model)
+            policy = await read_policy(s, user.id)
+            if any(policy.blocked(c) or build.disliked_candidate(c, profile) for c in batch.tracks):
+                raise WaveError(409, "Вариант содержит исключённые треки. Подберите другой.")
+            _preview(user, sid)
+            request = draft.request
+            s.add(WaveSession(id=sid, user_id=user.id, mode=rt.mode, seed_json=draft.seed, state_json=rt.state.dump(),
+                              origin=request.get("origin"), client=request.get("client"), request_json=request,
+                              taste_model=rt.state.taste_model))
+            await s.flush()
+            await save_items(s, sid, user.id, batch.tracks,
+                             {c.track.ref: c.parts["selection_value"] for c in batch.tracks if c.parts})
+        _previews.pop(sid, None)
+        draft.expiry.cancel()
+        rt.blocked = None
+        _rt[sid] = rt
+        listen.warm_light(list(expected))
+        return batch
 
 
 async def next_batch(user: User, sid: str, played: list[Any], queued: list[str],
@@ -1378,7 +1538,8 @@ async def _preferences(rt: Runtime, candidates: list[build.Cand]) -> None:
         st.preferences_status = "Аудиомодель недоступна: энергия и вокал пока не учитываются."
 
 
-async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand | None = None) -> list[build.Cand]:
+async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand | None = None, *,
+                    preview: bool = False) -> list[build.Cand]:
     """Rank once, check a bounded full-file reserve, then hand out only verified ready recordings."""
     from app import listen, recommendations
     from app.recommendation_policy import load_policy
@@ -1394,7 +1555,7 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
             raise WaveError(409, "Полная запись начального трека недоступна")
     policy = await load_policy(rt.user_id)
     if first is not None and (policy.blocked(first) or build.disliked_candidate(first, rt.profile)):
-        raise WaveError(409, "Начальный трек временно исключён из рекомендаций")
+        raise WaveError(409, "Начальный трек исключён из рекомендаций")
     if isinstance(rt.profile, V2Profile):
         cfg = get_settings().cfg.mixes
         for pool in (st.pool, st.out):
@@ -1430,8 +1591,14 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
                    values=values, eligible=eligible, genre_slots=reserve_slots)
     st.more_to_prepare = len(reserve) == PREPARE_POOL and len(eligible) > len(reserve)
     refs = {c.track.ref: f"nd:{c.nd_song_id}" if c.nd_song_id else c.track.ref for c in reserve}
-    statuses = await listen.prepare_full(rt.user_id, list(dict.fromkeys(refs.values())), timeout_s=2.0)
+    expected = {refs[c.track.ref]: c.track.duration_s for c in reserve}
+    statuses = await listen.prepare_wave(rt.user_id, expected, timeout_s=2.0, preview=preview)
     ready = {ref for ref, playback_ref in refs.items() if statuses.get(playback_ref) == "ready"}
+    if preview and ready:
+        # Full recordings and the text model can take seconds. Never display a newly blocked track.
+        policy = await load_policy(rt.user_id)
+        if any(c.track.ref in ready and policy.blocked(c) for c in reserve):
+            raise WaveError(409, "Ограничения изменились. Обновите вариант.")
     unavailable = {ref for ref, playback_ref in refs.items() if statuses.get(playback_ref) == "unavailable"}
     pending = refs.keys() - ready - unavailable
     st.preparation = {"ready": len(ready), "pending": len(pending), "unavailable": len(unavailable)}
@@ -1473,6 +1640,8 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
     # Use the result of the eligibility and full-recording checks: even a large page may have no playable tracks.
     if rt.genre_seed:
         _refill_genres(sid, rt, eligible - pending, bool(tracks))
+    if preview:
+        return tracks
     await _save(sid, rt)
     try:
         async with session_scope() as s:
@@ -1534,6 +1703,8 @@ async def settle(sid: str) -> None:
 
 async def reset() -> None:
     """Forget the sessions in memory and stop their tasks (shutdown, tests): they load from the database again."""
+    for sid in list(_previews):
+        _discard(sid)
     for rt in _rt.values():
         for t in rt.tasks:
             t.cancel()
@@ -1548,4 +1719,5 @@ def top_generator(c: build.Cand) -> str:
     return c.generator if c.gens else "seed"
 
 
-__all__ = ["BATCH", "Batch", "WaveError", "generator_title", "next_batch", "reset", "settle", "start"]
+__all__ = ["BATCH", "Batch", "WaveError", "accept_preview", "generator_title", "next_batch", "poll_preview",
+           "reset", "settle", "start"]

@@ -1,4 +1,4 @@
-"""Account-scoped, expiring recommendation restrictions; never favorite decisions."""
+"""Account-scoped recommendation restrictions; never favorite decisions."""
 
 from datetime import datetime
 from typing import Any
@@ -23,4 +23,4 @@ class RecommendationPause(Base):
     artist_key: Mapped[str] = mapped_column(String(512))
     aliases: Mapped[list[Any]] = mapped_column(JSON, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
-    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime)  # NULL: until explicitly removed

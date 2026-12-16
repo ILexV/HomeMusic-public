@@ -3,6 +3,7 @@ import { api } from '../api/client';
 import type { AlbumOut } from '../api/types';
 import { ReleaseCard, TrackRow } from '../components/catalog';
 import { LikeButton } from '../components/LikeButton';
+import { ArtistSubscription, FindSubscription } from '../components/Subscriptions';
 import { Button, Cover, ErrorState, IconButton, Loading, SectionTitle } from '../components/ui';
 import { startDownload } from '../lib/actions';
 import { useAsync } from '../lib/hooks';
@@ -83,6 +84,7 @@ export function ArtistPage({ refId }: { refId: string }) {
           <Cover src={artist.picture_url} size={176} round icon="user" alt={artist.name} className="shadow-2xl" />
           <h1 className="mt-4 text-3xl font-extrabold leading-tight">{artist.name}</h1>
           <LikeButton targetType="artist" refId={artist.ref} title={artist.name} size={24} data={{ name: artist.name }} />
+          {artist.ref.startsWith('dz:') ? <ArtistSubscription artist={artist} /> : <FindSubscription name={artist.name} />}
           <p className="mt-1 text-sm text-muted">
             {[artist.nb_fans ? `${artist.nb_fans.toLocaleString('ru-RU')} ${plural(artist.nb_fans, ['поклонник', 'поклонника', 'поклонников'])}` : null, `${albums.length + singles.length + compilations.length} релизов`]
               .filter(Boolean)

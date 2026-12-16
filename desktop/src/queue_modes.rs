@@ -11,7 +11,11 @@ use crate::feature_context::Context;
 use crate::queue::{Item, Queue, Recommendation, Repeat, Shuffle};
 use crate::{ModeRecommendation, ToolsWindow};
 
-enum ReplyKind { Plan { start: bool, revision: u64, events: Vec<Value> }, Action { row: u64, hide: bool } }
+enum ReplyKind {
+    Plan { start: bool, revision: u64, policy: u64, events: Vec<Value> },
+    Action { row: u64, hide: bool },
+    Smooth { revision: u64, recording: u64, processed: usize },
+}
 struct Reply { epoch: u64, instance: u64, kind: ReplyKind, result: Result<Value, String> }
 
 pub(crate) struct State {
@@ -21,9 +25,11 @@ pub(crate) struct State {
     tx: SyncSender<Reply>,
     rx: Receiver<Reply>,
     epoch: Cell<u64>,
+    policy: Cell<u64>,
     instance: Cell<u64>,
     revision: Cell<u64>,
     busy: Cell<bool>,
+    smoothing: Cell<bool>,
     session: RefCell<String>,
     seen: RefCell<HashSet<String>>,
     events: RefCell<Vec<Value>>,
@@ -38,8 +44,9 @@ pub(crate) fn bind(ctx: &Context, tools: &ToolsWindow) -> Rc<State> {
     let (tx, rx) = mpsc::sync_channel(16);
     let state = Rc::new(State {
         ctx: ctx.clone(), tools: tools.as_weak(), timer: Timer::default(), tx, rx,
-        epoch: Cell::new(0), instance: Cell::new(ctx.queue.borrow().instance()), revision: Cell::new(0),
+        epoch: Cell::new(0), policy: Cell::new(0), instance: Cell::new(ctx.queue.borrow().instance()), revision: Cell::new(0),
         busy: Cell::new(false), session: RefCell::new(String::new()), seen: RefCell::new(HashSet::new()),
+        smoothing: Cell::new(false),
         events: RefCell::new(Vec::new()), token: Cell::new(None), pending: Cell::new(false),
         due: Cell::new(Instant::now()), actions: RefCell::new(HashSet::new()), displayed: RefCell::new(Vec::new()),
     });
@@ -58,6 +65,17 @@ pub(crate) fn bind(ctx: &Context, tools: &ToolsWindow) -> Rc<State> {
         s.ctx.queue.borrow_mut().set_shuffle(mode);
         s.refresh();
         s.tick();
+    });
+    let weak = Rc::downgrade(&state);
+    tools.on_modes_smooth(move || {
+        let Some(s) = weak.upgrade() else { return };
+        if s.smoothing.get() {
+            s.reset();
+            s.message("Анализ отменён. Очередь не изменилась.");
+            s.refresh();
+        } else {
+            s.start_smooth();
+        }
     });
     let weak = Rc::downgrade(&state);
     tools.on_modes_enable_smart(move |on| {
@@ -79,6 +97,12 @@ pub(crate) fn bind(ctx: &Context, tools: &ToolsWindow) -> Rc<State> {
 }
 
 impl State {
+    pub(crate) fn policy_changed(&self) {
+        self.policy.set(self.policy.get().wrapping_add(1));
+        self.pending.set(true);
+        self.due.set(Instant::now());
+    }
+
     pub(crate) fn queue_event(&self, event: Value) {
         self.events.borrow_mut().push(event);
         self.pending.set(true);
@@ -104,6 +128,7 @@ impl State {
         self.events.borrow_mut().clear();
         self.actions.borrow_mut().clear();
         self.busy.set(false);
+        self.smoothing.set(false);
         self.pending.set(false);
         self.token.set(None);
     }
@@ -115,6 +140,8 @@ impl State {
         tools.set_modes_shuffle(match q.shuffle() { Shuffle::Off => 0, Shuffle::Ordinary => 1, Shuffle::Smart => 2 });
         tools.set_modes_smart_enabled(q.smart_enabled());
         tools.set_modes_can_smart(self.can_smart());
+        tools.set_modes_can_smooth(can_smooth(&q));
+        tools.set_modes_smoothing(self.smoothing.get());
         let mut rows = Vec::new();
         let mut ids = self.displayed.borrow_mut();
         ids.clear();
@@ -148,7 +175,20 @@ impl State {
         while let Ok(reply) = self.rx.try_recv() {
             if reply.epoch != self.epoch.get() || reply.instance != instance { continue; }
             match reply.kind {
-                ReplyKind::Plan { start, revision, events } => {
+                ReplyKind::Smooth { revision, recording, processed } => {
+                    if recording != self.ctx.hub.recording_revision.get() {
+                        self.message("Запись изменилась. Запустите плавный микс заново.");
+                    } else {
+                        match self.smooth_response(revision, processed, reply.result) {
+                            Err(error) => self.message(&error),
+                            Ok(false) => continue,
+                            Ok(true) => {}
+                        }
+                    }
+                    self.smoothing.set(false);
+                    self.refresh();
+                }
+                ReplyKind::Plan { start, revision, policy, events } => {
                     self.busy.set(false);
                     if self.ctx.queue.borrow().shuffle() != Shuffle::Smart { continue; }
                     match reply.result {
@@ -167,7 +207,7 @@ impl State {
                                     self.ctx.queue.borrow_mut().apply_smart_order(&own);
                                 }
                             }
-                            self.insert_recs(&value);
+                            if policy == self.policy.get() { self.insert_recs(&value); }
                             self.pending.set(self.pending.get() || value["pending"].as_bool().unwrap_or(false) || !self.events.borrow().is_empty());
                             self.due.set(Instant::now() + Duration::from_secs(4));
                             self.message("Умное перемешивание: рекомендации добавляются между песнями");
@@ -239,6 +279,60 @@ impl State {
         if self.pending.get() && Instant::now() >= self.due.get() && !self.busy.get() { self.request(false); }
     }
 
+    fn start_smooth(&self) {
+        let q = self.ctx.queue.borrow();
+        if !can_smooth(&q) { return; }
+        // A downloaded daily-mix item retains the catalog ref as a fallback after library cleanup.
+        // Analyse its known library file unless the listener explicitly picked another version.
+        let prefs = self.ctx.hub.recordings.borrow();
+        let refs: Vec<_> = q.items()[q.index().unwrap_or(0)..].iter().map(|item| {
+            if !item.id.is_empty() && !item.listen_ref.starts_with("nd:") && prefs.selected(item).is_none() {
+                Some(std::borrow::Cow::Owned(format!("nd:{}", item.id)))
+            } else {
+                crate::recordings::reference(item)
+            }
+        }).collect();
+        let body = json!({"refs": refs, "daily": q.context().starts_with("mix:"), "keep_first": q.index().is_some()});
+        self.smoothing.set(true);
+        if let Some(t) = self.tools.upgrade() { t.set_modes_smoothing(true); }
+        self.message("Анализируем темп, тональность и энергию…");
+        self.smooth_request(q.revision(), 0, "/api/mixes/smooth".into(), Some(body));
+    }
+
+    fn smooth_request(&self, revision: u64, processed: usize, path: String, body: Option<Value>) {
+        let (epoch, instance) = (self.epoch.get(), self.ctx.queue.borrow().instance());
+        let tx = self.tx.clone();
+        let hub = self.ctx.hub.hub.clone();
+        let recording = self.ctx.hub.recording_revision.get();
+        std::thread::spawn(move || {
+            let result = hub.send("POST", &path, body);
+            let _ = tx.send(Reply { epoch, instance, kind: ReplyKind::Smooth { revision, recording, processed }, result });
+        });
+    }
+
+    fn smooth_response(&self, revision: u64, processed: usize, result: Result<Value, String>) -> Result<bool, String> {
+        let mut value = result?;
+        let q = self.ctx.queue.borrow();
+        if revision != q.revision() { return Err("Очередь изменилась. Запустите плавный микс заново.".into()); }
+        let total = q.items().len() - q.index().unwrap_or(0);
+        drop(q);
+        let invalid = "Хаб вернул некорректный порядок. Очередь не изменена.";
+        if let Some(ticket) = value["ticket"].as_str() {
+            let done = value["processed"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or(invalid)?;
+            if done <= processed || done >= total || ticket.is_empty() { return Err(invalid.into()); }
+            self.message(&format!("Анализ записей: {done} из {total}"));
+            self.smooth_request(revision, done, format!("/api/mixes/smooth/{}", encode(ticket)), None);
+            return Ok(false);
+        }
+        let order: Vec<usize> = serde_json::from_value(value["order"].take()).map_err(|_| invalid)?;
+        let features = value["features"].as_array().filter(|f| f.len() == total).ok_or(invalid)?;
+        let known = features.iter().filter(|f| !f.is_null()).count();
+        if known < 2 { return Err("Недостаточно записей с известным ритмом. Очередь не изменена.".into()); }
+        if !self.ctx.queue.borrow_mut().apply_smooth_order(revision, &order) { return Err(invalid.into()); }
+        self.message(&format!("Плавный микс: проанализировано {known} из {total}. Исходный список не изменён."));
+        Ok(true)
+    }
+
     fn request(&self, start: bool) {
         if self.busy.replace(true) { return; }
         let q = self.ctx.queue.borrow();
@@ -251,12 +345,13 @@ impl State {
         let body = if start { json!({"context": q.context(), "songs": q.own_keys(), "current": q.current().map(Queue::song_key), "title": q.name(), "origin": if q.context() == "liked" { "liked_page" } else { "playlist_page" }, "client": "desktop"}) }
             else { json!({"played": events, "at": q.own_at()}) };
         let (epoch, instance, revision) = (self.epoch.get(), q.instance(), q.revision());
+        let policy = self.policy.get();
         let hub = self.ctx.hub.hub.clone();
         let tx = self.tx.clone();
         self.pending.set(false);
         std::thread::spawn(move || {
             let result = hub.send("POST", &path, Some(body));
-            let _ = tx.send(Reply { epoch, instance, kind: ReplyKind::Plan { start, revision, events }, result });
+            let _ = tx.send(Reply { epoch, instance, kind: ReplyKind::Plan { start, revision, policy, events }, result });
         });
     }
 
@@ -304,6 +399,11 @@ impl State {
     }
 }
 
+
+fn can_smooth(q: &Queue) -> bool {
+    q.shuffle() == Shuffle::Off && !q.context().starts_with("wave:")
+        && (3..=5000).contains(&(q.items().len() - q.index().unwrap_or(0)))
+}
 
 fn encode(value: &str) -> String {
     value.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()

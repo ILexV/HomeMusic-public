@@ -501,6 +501,25 @@ impl Queue {
             .map(|i| Self::song_key(&self.items[i]))
     }
 
+    /// The Hub addresses occurrences in the suffix starting at the current song (a fixed anchor).
+    pub(crate) fn apply_smooth_order(&mut self, revision: u64, indices: &[usize]) -> bool {
+        let start = self.index.unwrap_or(0);
+        if self.revision != revision || self.shuffle != Shuffle::Off || self.context.starts_with("wave:")
+            || indices.len() != self.rows.len() - start || (self.index.is_some() && indices.first() != Some(&0))
+        { return false; }
+        let mut used = vec![false; indices.len()];
+        let mut order = self.rows[..start].to_vec();
+        for &i in indices {
+            if i >= used.len() || std::mem::replace(&mut used[i], true) { return false; }
+            order.push(self.rows[start + i]);
+        }
+        if order != self.rows {
+            self.forget_removal();
+            self.reorder(&order);
+        }
+        true
+    }
+
     /// Apply a Hub order only ahead of playback. Buckets retain duplicate occurrences.
     pub fn apply_smart_order(&mut self, own: &[String]) {
         let start = self.index.map_or(0, |i| i + 1);
@@ -639,6 +658,25 @@ fn total_clock(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn smooth_order_preserves_current_and_duplicate_occurrences_and_rejects_stale_or_invalid_orders() {
+        let mut q = sample();
+        q.extend([q.items()[1].clone()]);
+        q.select(1);
+        let current = q.current_token();
+        let original = q.rows.clone();
+        let rev = q.revision();
+        for invalid in [&[0,2,2][..], &[0,1], &[1,0,2], &[0,1,3]] {
+            assert!(!q.apply_smooth_order(rev, invalid));
+            assert_eq!(q.rows, original);
+        }
+        assert!(q.apply_smooth_order(rev, &[0,2,1]));
+        assert_eq!(q.current_token(), current);
+        assert_eq!(q.rows, [original[0], original[1], original[3], original[2]]);
+        q.next();
+        assert!(!q.apply_smooth_order(rev, &[0,1]));
+    }
+
     #[test]
     fn repeat_boundaries_and_peek_distinguish_manual_next() {
         let mut q = sample();

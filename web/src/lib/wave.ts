@@ -1,10 +1,11 @@
 import { useSyncExternalStore } from 'react';
-import { ApiError, api, errorMessage } from '../api/client';
+import { ApiError, api, errorMessage, request } from '../api/client';
 import type { PlayEventIn, WaveOrigin, WaveOut, WavePreferences, WaveSeedIn, WaveTrackOut } from '../api/types';
 import { readWaveGenreSeed, waveGenreIds, waveGenreTitle, type WaveGenreSeed } from '../api/waveGenres';
 import { EMBEDDED } from './embedded';
-import { getListenState, listenAll, replaceUpcoming, type ListenTrack } from './listen';
-import { canPlayAll, canPlayWave, playWave } from './player';
+import { hubEvents } from './events';
+import { getListenState, listenAll, replaceUpcoming, type ListenState, type ListenTrack } from './listen';
+import { canPlayAll, canPlayWave, NATIVE_PLAYING_EVENT, NATIVE_QUEUE_EVENT, playWave } from './player';
 import { onPlayEvent } from './plays';
 import { toastError } from './ui';
 
@@ -48,12 +49,29 @@ interface Session {
   again: boolean;
 }
 
+interface Preview {
+  before: ListenState;
+  native: boolean;
+  seen: string[];
+  seed: WaveSeedIn | null;
+  origin: WaveOrigin;
+  wave: WaveOut | null;
+  accepting: boolean;
+  error: string | null;
+  controller: AbortController;
+  poll?: number;
+}
+
+// Never persist a draft or attach its tracks to the play-event journal.
+let preview: Preview | null = null;
+let nativeWaveId: string | null = null;
 let session: Session | null = null;
 let sessionAccount: number | null = null;
 const SESSION_KEY = 'hm-wave-session:';
 export const DEFAULT_WAVE_PREFERENCES: WavePreferences = { energy: 'any', vocals: 'any', discovery: 'balanced' };
 let startPreferences = { ...DEFAULT_WAVE_PREFERENCES };
 let generation = 0;
+let policyRevision = 0;
 let startStatus: string | null = null;
 let startPreparation: WaveOut['preparation'] | null = null;
 let pendingStart: { id: string; seed: string; track: ListenTrack | null; context: string } | null = null;
@@ -62,7 +80,7 @@ const subscribers = new Set<() => void>();
 let snapshot = waveSnapshot();
 
 function waveSnapshot() {
-  return { id: session?.id ?? null, title: session?.title ?? null, genreSeed: session?.genreSeed ?? null, starting,
+  return { id: session?.id ?? null, title: session?.title ?? null, genreSeed: session?.genreSeed ?? null, starting, preview,
     preferences: session?.preferences ?? startPreferences,
     startPreferences,
     preferencesStatus: session?.preferencesStatus ?? startStatus,
@@ -71,6 +89,7 @@ function waveSnapshot() {
 }
 
 export function setStartPreferences(preferences: WavePreferences) {
+  discardWavePreview();
   startPreferences = preferences;
   emit();
 }
@@ -79,6 +98,7 @@ export function setStartPreferences(preferences: WavePreferences) {
 export function updateWavePreferences(preferences: WavePreferences) {
   const s = session;
   if (!s || getListenState().context !== s.context) return;
+  discardWavePreview();
   s.requestedPreferences = preferences;
   s.error = null;
   emit();
@@ -86,11 +106,16 @@ export function updateWavePreferences(preferences: WavePreferences) {
 }
 
 export function refreshWaveRecommendations() {
+  discardWavePreview();
+  policyRevision++;
   if (session && getListenState().context === session.context) void ask();
 }
 
-function emit() {
-  persistWave();
+hubEvents.on('recommendation_blocks', refreshWaveRecommendations);
+hubEvents.on('reconnect', refreshWaveRecommendations);
+
+function emit(persist = true) {
+  if (persist) persistWave();
   snapshot = waveSnapshot();
   for (const fn of subscribers) fn();
 }
@@ -110,6 +135,8 @@ function persistWave() {
 /** Continue the same server session, including events that were still awaiting acknowledgement. */
 export function restoreWave(account: number | null) {
   if (sessionAccount === account) return;
+  discardWavePreview();
+  nativeWaveId = null;
   generation++;
   starting = null;
   startPreferences = { ...DEFAULT_WAVE_PREFERENCES };
@@ -203,10 +230,124 @@ function remember(s: Session, w: WaveOut) {
   }
 }
 
+/** The only transition from an offer to a playing queue, shared by ordinary starts and accepted drafts. */
+function launch(w: WaveOut, seed?: WaveSeedIn | null) {
+  pendingStart = null;
+  startStatus = w.preferences_status;
+  startPreparation = w.preparation;
+  if (canPlayWave()) {
+    session = null;
+    playWave(w);
+    nativeWaveId = w.session_id;
+    return;
+  }
+  const s: Session = { id: w.session_id, title: w.title, genreSeed: readWaveGenreSeed(w.seed ?? seed),
+    context: `wave:${w.session_id}`, refs: new Set(), songs: new Set(), pending: [], inFlight: [], busy: false, again: false,
+    preferences: w.preferences, preferencesStatus: w.preferences_status, preparation: w.preparation, error: null };
+  remember(s, w);
+  listenAll(w.tracks.map(listenTrack), { shuffle: false, context: s.context });
+  session = s;
+  startPreferences = { ...DEFAULT_WAVE_PREFERENCES };
+}
+
+export function discardWavePreview() {
+  if (!preview) return;
+  preview.controller.abort();
+  clearTimeout(preview.poll);
+  preview = null;
+  emit(false);
+}
+
+window.addEventListener(NATIVE_QUEUE_EVENT, () => { nativeWaveId = null; });
+window.addEventListener(NATIVE_PLAYING_EVENT, discardWavePreview);
+window.addEventListener('pagehide', discardWavePreview);
+
+/** Guard async responses as well as the open sheet: an intervening queue edit wins over an old choice. */
+export function checkWavePreview() {
+  if (!preview) return;
+  const { before, native } = preview;
+  const now = getListenState();
+  if (native !== canPlayWave() || !canWave() || now.track !== before.track || now.context !== before.context ||
+      now.index !== before.index || (now.queue !== before.queue && (now.queue.length !== before.queue.length ||
+        now.queue.some((t, i) => t.ref !== before.queue[i].ref || t.addedByHand !== before.queue[i].addedByHand)))) {
+    discardWavePreview();
+  }
+}
+
+async function loadPreview(p: Preview, path: string, json: unknown) {
+  try {
+    const w = await request<WaveOut>('POST', path, { json, signal: p.controller.signal });
+    if (preview !== p) return;
+    checkWavePreview();
+    if (!preview) return;
+    preview = { ...p, wave: w };
+    if (!w.tracks.length && w.pending) {
+      const current = preview;
+      current.poll = window.setTimeout(() => {
+        checkWavePreview();
+        if (preview === current) void loadPreview(current, `/api/wave/${encodeURIComponent(w.session_id)}/preview`, {});
+      }, RETRY_MS);
+    }
+  } catch (e) {
+    if (preview !== p) return;
+    preview = { ...p, error: errorMessage(e) };
+  }
+  emit(false);
+}
+
+export async function previewWave(seed: WaveSeedIn | null = null, origin: WaveOrigin = 'player') {
+  if (!canWave() || sessionAccount === null || starting !== null || session?.requestedPreferences || preview?.accepting) return;
+  const previous = preview?.wave?.tracks ?? [];
+  const seen = [...previous.map(t => t.ref), ...(preview?.seen ?? [])].slice(0, 40);
+  discardWavePreview();
+  const before = getListenState();
+  const native = canPlayWave();
+  const id = native ? nativeWaveId : before.track && before.context.startsWith('wave:') ? before.context.slice(5) : null;
+  const p: Preview = { before, native, seen, seed, origin, controller: new AbortController(), wave: null, accepting: false, error: null };
+  preview = p;
+  emit(false);
+  const avoid = new Set(seen);
+  for (let i = Math.max(0, before.index); i < before.queue.length && avoid.size < 50; i++) {
+    const track = before.queue[i];
+    avoid.add(track.ref);
+    if (track.nd_song_id && avoid.size < 50) avoid.add(`nd:${track.nd_song_id}`);
+  }
+  await loadPreview(p, '/api/wave/preview', {
+    ...(id ? { session_id: id } : { seed, preferences: startPreferences }),
+    avoid: [...avoid], origin, client: EMBEDDED ? 'pwa-app' : 'pwa',
+  });
+}
+
+export async function acceptWavePreview() {
+  checkWavePreview();
+  const w = preview?.wave;
+  if (!preview || !w?.tracks.length || preview.accepting || preview.error) return;
+  const p = preview = { ...preview, accepting: true };
+  emit(false);
+  try {
+    const accepted = await request<WaveOut>('POST', `/api/wave/${encodeURIComponent(w.session_id)}/accept`,
+      { json: {}, signal: p.controller.signal });
+    checkWavePreview();
+    if (preview !== p) return;
+    if (accepted.session_id !== w.session_id || accepted.tracks.length !== w.tracks.length ||
+        accepted.tracks.some((t, i) => t.ref !== w.tracks[i].ref)) {
+      throw new Error('Подборка изменилась. Подберите другой вариант.');
+    }
+    launch(accepted);
+    preview = null;
+    emit();
+  } catch (e) {
+    if (preview !== p) return;
+    preview = { ...p, accepting: false, error: errorMessage(e) };
+    emit(false);
+  }
+}
+
 /** Starts the user's own wave, or one from a genre, track or artist. `origin` — where it was started
  * (INSIGHTS.md 6.3: analytics only, the Hub keeps it with the session). */
 export async function startWave(seed: WaveSeedIn | null | undefined, origin: WaveOrigin): Promise<boolean> {
-  if (starting !== null) return false;
+  if (starting !== null || preview?.accepting) return false;
+  discardWavePreview();
   const epoch = ++generation;
   const account = sessionAccount;
   const before = getListenState();
@@ -216,9 +357,14 @@ export async function startWave(seed: WaveSeedIn | null | undefined, origin: Wav
   emit();
   try {
     const pending = pendingStart;
-    const w = pending && pending.seed === seedKey(seed) && pending.track === before.track && pending.context === before.context
+    let revision = policyRevision;
+    let w = pending && pending.seed === seedKey(seed) && pending.track === before.track && pending.context === before.context
       ? await api.waveNext(pending.id, { played: [], queued: [], preferences: startPreferences })
       : await api.waveStart({ seed: seed ?? null, origin, client: EMBEDDED ? 'pwa-app' : 'pwa', preferences: startPreferences });
+    while (revision !== policyRevision && generation === epoch) {
+      revision = policyRevision;
+      w = await api.waveNext(w.session_id, { played: [], queued: [], preferences: startPreferences });
+    }
     if (generation !== epoch || sessionAccount !== account || getListenState().track !== before.track || getListenState().context !== before.context) return false;
     startPreparation = w.preparation;
     startStatus = w.preferences_status;
@@ -228,21 +374,7 @@ export async function startWave(seed: WaveSeedIn | null | undefined, origin: Wav
       toastError(startStatus);
       return false;
     }
-    pendingStart = null;
-    if (canPlayWave()) {
-      end(); // a wave the page's own player had is over: the app's player plays now
-      playWave(w);
-      return true;
-    }
-    const s: Session = { id: w.session_id, title: w.title, genreSeed: readWaveGenreSeed(w.seed ?? seed),
-      context: `wave:${w.session_id}`, refs: new Set(), songs: new Set(), pending: [], inFlight: [], busy: false, again: false,
-      preferences: w.preferences, preferencesStatus: w.preferences_status, preparation: w.preparation, error: null };
-    remember(s, w);
-    const tracks = w.tracks.map(listenTrack);
-    // A wave is a new list even when its seed is already playing; listen() would only toggle pause.
-    listenAll(tracks, { shuffle: false, context: s.context });
-    session = s;
-    startPreferences = { ...DEFAULT_WAVE_PREFERENCES };
+    launch(w, seed);
     return true;
   } catch (e) {
     if (generation === epoch && sessionAccount === account) {
@@ -273,10 +405,12 @@ async function ask() {
   const preferences = s.requestedPreferences;
   persistWave();
   const st = getListenState();
-  const queued = st.queue.slice(st.index + 1).map((t) => t.ref);
+  const queued = st.queue.slice(st.index + 1).filter((t) => !t.addedByHand).map((t) => t.ref);
   try {
+    const revision = policyRevision;
     const w = await api.waveNext(s.id, { played, queued, preferences });
-    if (session !== s || getListenState().context !== s.context) return;
+    // A block arrived while audio was being prepared. The queued follow-up ask will use the new policy.
+    if (session !== s || getListenState().context !== s.context || revision !== policyRevision) return;
     remember(s, w);
     if (s.requestedPreferences === preferences) s.requestedPreferences = undefined;
     // Empty means there is no verified reserve, not permission to keep stale choices.
@@ -304,6 +438,7 @@ async function ask() {
 }
 
 function end() {
+  discardWavePreview();
   session = null;
   emit();
 }

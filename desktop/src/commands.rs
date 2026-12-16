@@ -5,23 +5,39 @@ use std::time::Duration;
 pub const VOLUME_STEP: f32 = 0.05;
 const TRAY_DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
-/// Handle native browser Back before it can reach a seek/volume TouchArea.
-pub fn bind_back_button(window: &slint::Window, mut back: impl FnMut() + 'static) {
+/// Catch F5 even in a focused editor. Only the player owns native browser Back.
+pub fn bind_navigation(
+    window: &slint::Window,
+    mut preview: impl FnMut() + 'static,
+    mut back: Option<impl FnMut() + 'static>,
+) {
     use slint::winit_030::{winit, EventResult, WinitWindowAccessor};
+    use winit::event::{ElementState, MouseButton, WindowEvent};
+    use winit::keyboard::{Key, NamedKey};
 
+    let mut modified = false;
     window.on_winit_window_event(move |_, event| {
-        let pressed = match event {
-            winit::event::WindowEvent::MouseInput {
-                button: winit::event::MouseButton::Back, state, ..
-            } => *state == winit::event::ElementState::Pressed,
-            winit::event::WindowEvent::KeyboardInput { event, .. }
-                if event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::BrowserBack) =>
-                event.state == winit::event::ElementState::Pressed && !event.repeat,
-            _ => return EventResult::Propagate,
-        };
-        if pressed { back(); }
-        // Consume both edges, even when there is nowhere to go back.
-        EventResult::PreventDefault
+        match event {
+            WindowEvent::ModifiersChanged(keys) => modified = !keys.state().is_empty(),
+            WindowEvent::Focused(false) => modified = false,
+            WindowEvent::KeyboardInput { event, .. }
+                if !modified && event.logical_key == Key::Named(NamedKey::F5) => {
+                if event.state == ElementState::Pressed && !event.repeat { preview(); }
+                return EventResult::PreventDefault;
+            }
+            WindowEvent::MouseInput { button: MouseButton::Back, state, .. } => {
+                let Some(back) = &mut back else { return EventResult::Propagate };
+                if *state == ElementState::Pressed { back(); }
+                return EventResult::PreventDefault;
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.logical_key == Key::Named(NamedKey::BrowserBack) => {
+                let Some(back) = &mut back else { return EventResult::Propagate };
+                if event.state == ElementState::Pressed && !event.repeat { back(); }
+                return EventResult::PreventDefault;
+            }
+            _ => {}
+        }
+        EventResult::Propagate
     });
 }
 

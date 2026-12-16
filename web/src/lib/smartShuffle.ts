@@ -1,7 +1,9 @@
 import { useEffect, useSyncExternalStore } from 'react';
 import { ApiError, api, errorMessage } from '../api/client';
+import { recommendationsApi } from '../api/recommendations';
 import type { PlayEventIn, SmartOut, SmartRecOut } from '../api/types';
 import { STANDALONE } from './embedded';
+import { hubEvents } from './events';
 import {
   endSmart,
   getListenState,
@@ -114,6 +116,15 @@ let listPage: Page | null = null;
 /** Counts the starts, so that a late answer of an old one is ignored. */
 let generation = 0;
 const RETRY_MS = 4000;
+let policyRevision = 0;
+
+export function refreshSmartRecommendations() {
+  policyRevision++;
+  if (session) void ask();
+}
+
+hubEvents.on('recommendation_blocks', refreshSmartRecommendations);
+hubEvents.on('reconnect', refreshSmartRecommendations);
 
 export const labelOf = (context: string, title: string | null) =>
   context === 'liked' ? 'Рекомендация на основе любимых песен' : title ? `Рекомендация на основе «${title}»` : 'Рекомендация на основе плейлиста';
@@ -137,6 +148,17 @@ const asTrack = (r: SmartRecOut, s: Session): ListenTrack => ({
   duration_s: r.duration_s,
 });
 
+// Unlike wave batches, smart responses are incremental. Discarding a stale response wholesale
+// would also lose the still-eligible slots: the server doesn't send those twice.
+async function filterStale(recs: SmartRecOut[], revision: number) {
+  while (revision !== policyRevision && recs.length) {
+    revision = policyRevision;
+    const { blocked } = await recommendationsApi.blocked(recs);
+    if (blocked.length) recs = recs.filter((_, i) => !blocked.includes(i));
+  }
+  return recs;
+}
+
 /** The own song the player is at or passed last (the Hub fills the places ahead of it). */
 function ownAt(): string | null {
   const st = getListenState();
@@ -154,10 +176,13 @@ async function begin(list: readonly ListenTrack[], current: ListenTrack) {
   const mine = ++generation;
   session = null;
   try {
+    const revision = policyRevision;
     const r = await api.smartStart({
       context: ctx.context, songs: list.map(idOf), current: idOf(current), title: ctx.title,
       origin: ctx.context === 'liked' ? 'liked_page' : 'playlist_page', client: 'pwa',
     });
+    if (mine !== generation) return;
+    const recs = revision === policyRevision ? r.recs : await filterStale(r.recs, revision);
     const st = getListenState();
     if (mine !== generation || !st.smart || !st.track) return;
     const s: Session = { id: r.session_id, context: ctx.context, title: ctx.title, label: labelOf(ctx.context, ctx.title),
@@ -166,7 +191,7 @@ async function begin(list: readonly ListenTrack[], current: ListenTrack) {
     // what has played or is playing stays; the Hub's order replaces what is after it
     const done = new Set(st.queue.slice(0, st.index + 1).map((t) => idOf(t)));
     const recsAfter = new Map<string, ListenTrack[]>();
-    for (const rec of r.recs) {
+    for (const rec of recs) {
       s.recs.add(rec.ref);
       recsAfter.set(rec.after, [...(recsAfter.get(rec.after) ?? []), asTrack(rec, s)]);
     }
@@ -179,6 +204,7 @@ async function begin(list: readonly ListenTrack[], current: ListenTrack) {
     }
     session = s;
     replaceUpcoming(upcoming);
+    if (revision !== policyRevision) void ask();
   } catch (e) {
     if (mine !== generation) return;
     endSmart();
@@ -197,13 +223,17 @@ async function ask() {
   s.busy = true;
   const played = s.pending.splice(0);
   try {
+    const revision = policyRevision;
     const r: SmartOut = await api.smartNext(s.id, { played, at: ownAt() });
     if (session !== s) return;
-    const fresh = r.recs.filter((x) => !s.recs.has(x.ref));
+    const recs = revision === policyRevision ? r.recs : await filterStale(r.recs, revision);
+    if (session !== s) return;
+    const fresh = recs.filter((x) => !s.recs.has(x.ref));
     for (const x of fresh) s.recs.add(x.ref);
     insertAfterOwn(fresh.map((x) => ({ after: x.after, track: asTrack(x, s) })));
-    if (r.pending && !fresh.length) setTimeout(() => void ask(), RETRY_MS);
+    if (r.pending && !fresh.length && !s.again) setTimeout(() => { if (session === s) void ask(); }, RETRY_MS);
   } catch (e) {
+    if (session !== s) return;
     if (e instanceof ApiError && e.status === 404) {
       session = null; // the session is over (a day without it): the queue plays out
     } else s.pending.unshift(...played); // offline: with the next call

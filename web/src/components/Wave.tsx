@@ -4,6 +4,7 @@ import { Icon } from './Icon';
 import { Spinner } from './ui';
 import { useWaveGenre, WaveGenreSelect } from './WaveGenre';
 import { WavePreferenceControls } from './WavePreferences';
+import { WavePreviewButton } from './WavePreview';
 
 /** «Моя волна» in the catalog, next to «Микс дня»: a tap starts the user's own endless stream. */
 export function WaveCard() {
@@ -33,6 +34,7 @@ export function WaveCard() {
       </span>
       {!busy && <Icon name={on ? 'refresh' : 'play'} size={22} className="shrink-0 text-accent" />}
     </button>
+    <WavePreviewButton seed={choice.seed} origin={path.startsWith('/home') ? 'home_card' : 'catalog_card'} />
     <WavePreferenceControls />
     </>
   );

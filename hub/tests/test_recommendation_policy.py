@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import select
 
 from app.db import session_scope
-from app.models import FavoriteSubject, User, utcnow
+from app.models import Dislike, FavoriteSubject, PlayEvent, Track, User, utcnow
 from app.recommendation_models import RecommendationPause
 from app.recommendation_policy import Policy, PolicyError, expires_at, load_policy, resolve_target
 from tests.test_mixes import add_track, add_user
@@ -100,6 +100,66 @@ async def test_cannot_delete_another_accounts_pause(env):
     assert response.status_code == 404
     async with session_scope() as s:
         assert await s.get(RecommendationPause, id_) is not None
+
+
+async def test_permanent_track_uses_verified_aliases_and_undo_leaves_temporary_pause(env):
+    await add_track(12)
+    me, other = env["admin"], await add_user("listener")
+    c, url = env["client"], "/api/recommendations/pauses"
+    week = (await c.post(url, json={"action": "week", "ref": "dz:12"})).json()
+    response = await c.post(url, json={"action": "block_track", "ref": "nd:nd12"})
+    assert response.status_code == 201, response.text
+    block = response.json()
+    assert block["expires_at"] is None and block["id"] != week["id"]
+    assert (await c.post(url, json={"action": "block_track", "ref": "dz:12"})).json() == block
+    assert block in (await c.get(url)).json()["items"]
+    assert not (await load_policy(other)).blocked(cand(12))
+    queue = {"items": [{"ref": "dz:12"}, {"nd_song_id": "nd12"}, {"ref": "dz:13", "artist": "Свой 12"}]}
+    assert (await c.post(f"{url}/blocked", json=queue)).json() == {"blocked": [0, 1]}
+    assert (await c.delete(f"{url}/{block['id']}")).status_code == 204
+    assert (await c.post(f"{url}/blocked", json=queue)).json() == {"blocked": []}
+    assert (await c.get(url)).json()["items"] == [week]
+    assert (await load_policy(me)).blocked(cand(12))
+
+
+async def test_artist_choice_is_verified_individual_and_covers_other_collaborations(env):
+    from app.services import svc
+
+    c, url = env["client"], "/api/recommendations/pauses"
+    track = svc.deezer.track
+    track.artists = ["Кино", "Гость"]
+    track.title = "Песня (feat. Третий)"
+    artists = await c.get(f"{url}/artists", params={"ref": track.ref})
+    assert artists.json() == {"artists": ["Кино", "Гость", "Третий"]}
+    body = {"action": "block_artist", "ref": track.ref}
+    assert (await c.post(url, json=body)).status_code == 422
+    assert (await c.post(url, json={**body, "artist": "Посторонний"})).status_code == 422
+    assert (await c.get(url)).json()["items"] == []
+    block = (await c.post(url, json={**body, "artist": "Гость"})).json()
+    assert block["artist"] == block["label"] == "Гость" and block["expires_at"] is None
+    policy = await load_policy(env["admin"])
+    assert policy.blocked(cand(7, "ГОСТЬ"))
+    assert not policy.blocked(cand(8, "Кино")) and not policy.blocked(cand(9, "Третий"))
+    assert policy.multiplier(cand(7, "Гость")) == 1.0
+    other = await add_user("other")
+    assert not (await load_policy(other)).blocked(cand(7, "Гость"))
+    queue = {"items": [
+        {"ref": "dz:100", "artist": "Кино"},
+        {"artist": "Первый", "artists": ["Первый", "Гость"]},
+        {"artist": "Другой", "title": "Ещё песня (feat. Гость)"},
+        {"artist": "Первый, Гость"}, {"artist": "Гостья"}, {"artist": "Кино"},
+    ]}
+    assert (await c.post(f"{url}/blocked", json=queue)).json() == {"blocked": [0, 1, 2, 3]}
+    await add_track(13, deezer=False)
+    async with session_scope() as s:
+        song = await s.scalar(select(Track).where(Track.nd_song_id == "nd13"))
+        song.artist = "Солист feat. Гость"
+        assert await s.scalar(select(Dislike)) is None and await s.scalar(select(PlayEvent)) is None
+    assert (await c.get(f"{url}/artists", params={"nd_song_id": "nd13"})).json() == {"artists": ["Солист", "Гость"]}
+    duplicate = await c.post(url, json={"action": "block_artist", "nd_song_id": "nd13", "artist": "Гость"})
+    assert duplicate.json()["id"] == block["id"]
+    assert (await c.delete(f"{url}/{block['id']}")).status_code == 204
+    assert (await c.post(f"{url}/blocked", json=queue)).json() == {"blocked": []}
 
 
 async def test_unknown_track_is_not_accepted_as_resolved_identity(env):

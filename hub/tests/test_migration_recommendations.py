@@ -7,6 +7,30 @@ from alembic import command
 from alembic.config import Config
 
 
+def test_permanent_block_upgrade_and_downgrade_keep_timed_pauses(db_file):
+    import app.db
+
+    root = Path(app.db.__file__).resolve().parent.parent
+    cfg = Config(str(root / "alembic.ini"))
+    cfg.set_main_option("script_location", str(root / "migrations"))
+    cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_file.as_posix()}")
+    cfg.attributes["configure_logger"] = False
+    command.downgrade(cfg, "a81eb6e2fa04")
+    insert = ("INSERT INTO recommendation_pauses "
+              "(user_id,action,label,ref,artist,artist_key,aliases,created_at,expires_at) "
+              "VALUES (1,?,'Track','dz:1','Artist','artist','[]','2026-11-01',?)")
+    with sqlite3.connect(db_file) as c:
+        c.execute("INSERT INTO users (id,nd_username,nd_password_enc,is_admin,created_at) "
+                  "VALUES (1,'qa','unused',0,'2026-11-01')")
+        c.execute(insert, ("week", "2026-11-08"))
+    command.upgrade(cfg, "head")
+    with sqlite3.connect(db_file) as c:
+        c.execute(insert, ("block_artist", None))
+    command.downgrade(cfg, "a81eb6e2fa04")
+    with sqlite3.connect(db_file) as c:
+        assert c.execute("SELECT action,expires_at FROM recommendation_pauses").fetchall() == [("week", "2026-11-08")]
+
+
 def test_recommendation_upgrade_preserves_old_sessions_and_history(tmp_path):
     import app.db
 

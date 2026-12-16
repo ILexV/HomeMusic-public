@@ -9,6 +9,8 @@ component InfoField inherits VerticalLayout {
     Text { text: root.value; color: Theme.text; font-size: 15px; wrap: word-wrap; }
 }
 
+export struct RecordingRow { key: string, title: string, detail: string }
+
 export component StreamInfoPanel inherits Rectangle {
     in property <string> title;
     in property <string> source;
@@ -17,12 +19,38 @@ export component StreamInfoPanel inherits Rectangle {
     in property <string> download;
     in property <string> message;
     callback refresh();
+    in property <[RecordingRow]> recordings;
+    in property <string> selected;
+    in property <string> audition;
+    in property <string> status;
+    in property <bool> busy;
+    in property <bool> available;
+    callback load-recordings();
+    callback compare(string);
+    callback choose(string);
     background: Theme.bg;
     ScrollPort {
         VerticalLayout {
             padding: 24px;
-            spacing: 24px;
+            spacing: 12px;
             Text { text: root.title == "" ? "Сейчас ничего не выбрано" : root.title; color: Theme.text; font-size: 21px; wrap: word-wrap; }
+            HorizontalLayout {
+                spacing: 8px;
+                Button { text: "Выбрать другую запись"; enabled: root.available && !root.busy; clicked => { root.load-recordings(); } }
+                if root.selected != "" : Button { text: "Вернуть автоподбор"; enabled: !root.busy; clicked => { root.choose(""); } }
+            }
+            Text { text: "Выбор сохраняется для вашей учётной записи. Сравнение ставит плеер на паузу и не влияет на рекомендации. Продолжите кнопкой воспроизведения."; color: Theme.muted; wrap: word-wrap; }
+            if root.status != "" : Text { text: root.status; color: Theme.orange; wrap: word-wrap; }
+            for row in root.recordings : VerticalLayout {
+                spacing: 5px;
+                Text { text: row.title; color: Theme.text; font-size: 15px; wrap: word-wrap; }
+                Text { text: row.detail; color: row.key == root.selected ? Theme.orange : Theme.muted; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Button { text: row.key == root.audition ? "Остановить" : "Послушать"; enabled: !root.busy; clicked => { root.compare(row.key); } }
+                    Button { text: row.key == root.selected ? "Выбрано" : "Выбрать"; checked: row.key == root.selected; enabled: !root.busy && row.key != root.selected; clicked => { root.choose(row.key); } }
+                }
+            }
             InfoField { label: "Источник записи"; value: root.source; }
             InfoField { label: "Что воспроизводится"; value: root.kind; }
             InfoField { label: "Фактические данные декодера"; value: root.format; }

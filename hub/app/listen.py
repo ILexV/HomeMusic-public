@@ -140,6 +140,7 @@ class Choice:
     checking: asyncio.Task | None = None  # the check after the first listen
     transient: bool = False  # picked while a source failed: not remembered, soon looked at again
     at: float = field(default_factory=time.monotonic)
+    backing_ref: str | None = None  # explicit version: keep stream caches under the provider file, not the song
 
     def fresh(self) -> bool:
         return time.monotonic() - self.at < (TRANSIENT_TTL_S if self.transient else MEM_TTL_S)
@@ -260,8 +261,13 @@ async def choose(ref: str, *, background: bool = False, stale: Choice | None = N
                  user_id: int | None = None) -> Choice:
     if user_id is None:
         return await _choose_shared(ref, background=background, stale=stale, full_only=full_only)
-    from app.recording_feedback import library_candidate, rejected_candidates
-    rejected = await rejected_candidates(user_id, ref)
+    from app.recording_feedback import library_candidate, recording_rules
+    rejected, selected, song_id = await recording_rules(user_id, ref)
+    if selected:
+        if stale and stale.backing_ref == file_ref(selected.provider, selected.provider_id):
+            raise ListenError(502, "Выбранная запись недоступна. Выберите другую версию или верните автоподбор.")
+        source = _selected_file(selected)
+        return replace(source, ref=ref, backing_ref=source.ref, nd_song_id=song_id)
     private = _user_choices.get((user_id, ref))
     if not rejected and private is not None:
         del _user_choices[user_id, ref]
@@ -336,20 +342,22 @@ MOBILE = "mobile"  # the quality of a stream for a metered network (`light`)
 
 
 async def open_media(ref: str, range_header: str | None, *, ahead: bool = False, quality: str | None = None,
-                     full_only: bool = False, user_id: int | None = None) -> Media:
+                     full_only: bool = False, user_id: int | None = None, audition: bool = False) -> Media:
     """The audio for the client's Range: the library file, a local copy, the server copy of the picked file (a
     preview: the upstream). `ahead`: the app loads a track of its queue ahead; its server copy waits for those of
     played tracks. `quality` "mobile": the light variant when the file is heavy (`app.light`). A pick none of whose
     files opens is replaced by a new one (once)."""
     c = await choose(ref, background=ahead, full_only=full_only, user_id=user_id)
     lite = quality == MOBILE
+
     for retry in (False, True):
         if c.kind == "library":
             assert c.path is not None
             return await _lighten(c, Media(c, path=c.path), c.path, _library_ident(c.path), ahead) if lite                 else Media(c, path=c.path)
         if _downloads_only(c):
-            await _predownload(c)
-            _heard(c)
+            source = _choices.get(c.backing_ref, c) if c.backing_ref else c
+            c.local = await _predownload(source)
+            _heard(c, audition)
             assert c.local is not None
             media = Media(c, path=c.local, media_type=local_media_type(c.local))
             return await _lighten(c, media, c.local, _file_ident(c), ahead) if lite else media
@@ -357,7 +365,7 @@ async def open_media(ref: str, range_header: str | None, *, ahead: bool = False,
             break
         known = await light.cached(_file_ident(c)) if lite else None
         if known is not None and known[0] is not None:  # the light copy is on disk: no need for the file at all
-            _heard(c)
+            _heard(c, audition)
             return _variant(c, known)
         cp = _server_copy(c, background=ahead)
         await cp.until(lambda cp=cp: cp.size is not None or cp.settled())
@@ -371,7 +379,7 @@ async def open_media(ref: str, range_header: str | None, *, ahead: bool = False,
         if cp.failed is None or cp.have:
             if not _same_file(c.candidate, cp.cand):
                 c = replace(c, candidate=cp.cand, source=None)
-            _heard(c)
+            _heard(c, audition)
             variant = known[1] if known else light.PENDING
             if lite and known is None:
                 media, variant = await _lighten_copy(c, cp, ahead)
@@ -384,7 +392,7 @@ async def open_media(ref: str, range_header: str | None, *, ahead: bool = False,
             raise cp.failed
         c = await choose(ref, background=ahead, stale=c, full_only=full_only, user_id=user_id)
     resp, src = await open_stream(c, range_header)
-    _heard(c)
+    _heard(c, audition)
     media = _upstream_media(c, resp, src)
     if lite:
         media.variant = light.ORIGINAL if c.kind == "preview" else light.PENDING
@@ -399,7 +407,7 @@ def _library_ident(path: Path) -> str:
 def _file_ident(c: Choice) -> str:
     """What identifies the bytes of the picked file (the light copy is made from its server copy)."""
     cand = c.candidate
-    return f"{c.ref}|{cand.provider}:{cand.provider_id}" if cand else f"{c.ref}|{c.kind}"
+    return f"{c.backing_ref or c.ref}|{cand.provider}:{cand.provider_id}" if cand else f"{c.ref}|{c.kind}"
 
 
 def _variant(c: Choice, hit: tuple[Path | None, str], original: Media | None = None) -> Media:
@@ -480,8 +488,8 @@ async def _warm_light(refs: list[str]) -> None:
             log.info("listen %s: no light copy: %r", ref, e)
 
 
-def _heard(c: Choice) -> None:
-    if c.kind == "full" and not c.heard:
+def _heard(c: Choice, audition: bool) -> None:
+    if c.kind == "full" and not c.heard and not c.backing_ref and not audition:
         c.heard = True
         c.checking = _spawn(_after_heard(c), background=True)
 
@@ -540,6 +548,42 @@ async def remember_files(cands: list[Candidate]) -> None:
     if fresh:
         _prune()
         await cache_set_many({_key(c.ref): _payload(c) for c in fresh}, KEEP_S)
+
+
+def _selected_file(candidate: Candidate) -> Choice:
+    ref = file_ref(candidate.provider, candidate.provider_id)
+    choice = _choices.get(ref)
+    if choice is None or not choice.fresh():
+        # A preference outlives the search cache. Rehydrate only a provider-supplied candidate.
+        _prune()
+        choice = Choice(ref, "full", candidate.artist, candidate.title, candidate.duration_s,
+                        candidate=candidate, verified=True)
+        _choices[ref] = choice
+    return choice
+
+
+async def prepare_wave(user_id: int, expected: dict[str, int | None], *, timeout_s: float,
+                       preview: bool = False) -> dict[str, str]:
+    """Verify the actual source that will play, not the library file it overrides."""
+    from app.recording_feedback import preferences
+
+    refs = list(expected)
+    saved = await preferences(user_id, refs) if refs else {}
+    # prepare_full replaces its queue. A preview must not evict the active wave's pending recordings.
+    queue_key = -user_id if preview else user_id
+    if not saved:
+        return await prepare_full(queue_key, refs, timeout_s=timeout_s)
+    actual = {ref: _selected_file(saved[ref]).ref if ref in saved else ref for ref in refs}
+    statuses = await prepare_full(queue_key, list(dict.fromkeys(actual.values())), timeout_s=timeout_s)
+    result = {ref: statuses.get(source, "pending") for ref, source in actual.items()}
+    for ref, source in actual.items():
+        # A provider can report the duration of its 30 s sample. Check against the song as well.
+        seconds = expected[ref]
+        if ref != source and seconds and result[ref] == "ready":
+            verified = _full_results.get(source)
+            if not verified or abs(verified.duration_s - seconds) > get_settings().cfg.matching.duration_tolerance_s:
+                result[ref] = "unavailable"
+    return result
 
 
 async def file_candidate(ref: str) -> Candidate | None:
@@ -724,9 +768,27 @@ def _full_status(ref: str) -> str | None:
     return result.status
 
 
+def analysis_source(user_id: int, ref: str, selected: Candidate | None) -> Path | None:
+    """Only local, finished bytes for this version. Planning must not start a provider download."""
+    key = file_ref(selected.provider, selected.provider_id) if selected else ref
+    choice = _user_choices.get((user_id, key)) or _choices.get(key)
+    if not choice or not choice.fresh() or choice.kind == "preview":
+        return None
+    if selected and not _same_file(choice.candidate, selected):
+        return None
+    if choice.kind == "library":
+        return choice.path
+    if choice.local:
+        return choice.local
+    cp = _copies.get(key)
+    if cp and cp.done and cp.failed is None and _same_file(cp.cand, choice.candidate):
+        return cp.path
+    return None
+
+
 def _verified_media(m: Media, st: os.stat_result | None) -> _ServedRecording | None:
     """Verify the source and bind it to the opened rendition, including an atomically published local transcode."""
-    ref = m.choice.ref
+    ref = m.choice.backing_ref or m.choice.ref
     r = _full_results.get(ref)
     if (st is None or not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or m.path is None
             or r is None or r.path is None or r.signature is None or r.status != "ready"
@@ -786,9 +848,9 @@ def _reject_wave_recording(user_id: int, provider: str, provider_id: str) -> Non
     global _rejection_epoch
     _rejection_epoch += 1
     # Invalidate equivalent nd:/dz: aliases too, but not another candidate or account.
-    for (owner, ref), entry in _wave_deliveries.items():
-        if (owner == user_id and entry.recording and entry.recording.source.signature
-                and entry.recording.source.signature[0] == f"{ref}|{provider}:{provider_id}"):
+    for (owner, _), entry in _wave_deliveries.items():
+        if (owner == user_id and entry.recording and entry.recording.source.choice
+                and _candidate_key(entry.recording.source.choice) == (provider, provider_id)):
             entry.recording = None
             entry.heard = False
 
@@ -800,6 +862,7 @@ def open_heard_wave_recording(user_id: int, ref: str) -> tuple[BinaryIO, float] 
         return None
     recording = entry.recording
     r = recording.source
+    ref = r.choice.ref if r.choice else ref
     c = _user_choices.get((user_id, ref)) or _choices.get(ref)
     if (r.signature is None or r.path is None or r is not _full_results.get(ref)
             or r.until <= time.monotonic() or _choices.get(ref) is not r.choice
@@ -1388,7 +1451,8 @@ def _same_file(a: Candidate | None, b: Candidate | None) -> bool:
 def _server_copy(c: Choice, *, background: bool) -> _Copy:
     """The server copy of the picked file: being downloaded or on disk, else started now. A played track's request
     lifts a copy loaded ahead."""
-    cp = _copies.get(c.ref)
+    key = c.backing_ref or c.ref
+    cp = _copies.get(key)
     if cp is not None and _same_file(cp.cand, c.candidate) and cp.failed is None and (
             not cp.done or cp.path.is_file()):
         if not background:
@@ -1400,10 +1464,10 @@ def _server_copy(c: Choice, *, background: bool) -> _Copy:
     for ref in [r for r, old in _copies.items() if old.failed or (old.done and not old.path.is_file())]:
         del _copies[ref]
     assert c.candidate is not None
-    cp = _Copy(c.candidate, get_settings().staging_dir / LOCAL_DIR / _local_name(c.ref) / f"{COPY_NAME}-{time.monotonic_ns()}",
+    cp = _Copy(c.candidate, get_settings().staging_dir / LOCAL_DIR / _local_name(key) / f"{COPY_NAME}-{time.monotonic_ns()}",
                Priority(background))
     cp.task = _spawn(_download_copy(c, cp), prio=cp.prio)
-    _copies[c.ref] = cp
+    _copies[key] = cp
     _stir()
     return cp
 

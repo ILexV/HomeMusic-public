@@ -100,6 +100,70 @@ async def env(hub_env, tmp_path: Path):
                 yield {"app": app, "client": client, "nd": nd, "music": hub_env, "admin": await user_id("admin")}
 
 
+async def test_smooth_plan_rechecks_files_and_keeps_duplicates_and_playlist(env, monkeypatch):
+    from app.mixes import rhythm, smooth
+
+    for n in (1, 2, 3):
+        await add_track(n, music=env["music"])
+    tracks = ["nd1", "nd2", "missing", "nd1", "nd3"]
+    nd = env["nd"]
+    nd.playlists["morning"] = {"owner": "admin", "name": "Morning", "songs": tracks.copy()}
+    writes = nd.writes
+
+    async def measure(path):
+        bpm = 96 if path.stem.endswith("2") else 120
+        return rhythm.Rhythm(bpm, "8B", (0.1, 0.6), 0.7)
+
+    monkeypatch.setattr(rhythm, "analyze", measure)
+    monkeypatch.setattr(smooth, "SLICE_S", 0)
+    client = env["client"]
+    resp = await client.get("/api/mixes/rhythm", params={"ref": "nd:nd1"})
+    assert resp.json() == {"bpm": 120, "camelot": "8B", "beats": [0.1, 0.6], "energy": 0.7}
+    assert (await client.get("/api/mixes/rhythm", params={"ref": "nd:missing"})).status_code == 404
+    url = "/api/mixes/smooth"
+    body = {"refs": [f"nd:{song}" for song in tracks], "keep_first": True}
+    result = (await client.post(url, json=body)).json()
+    assert result["processed"] == 1
+    poll = f"{url}/{result['ticket']}"
+    async with app_client(env["app"], login=("other", "otherpw")) as other:
+        assert (await other.post(poll)).status_code == 404
+    for _ in tracks[1:]:
+        result = (await client.post(poll)).json()
+    assert result["order"] == [0, 3, 2, 4, 1]
+    assert result["features"][2] is None
+    assert (await client.post(poll)).status_code == 404
+    # Both occurrences lose their measurements if the recording changes before the last slice.
+    result = (await client.post(url, json=body)).json()
+    (env["music"] / "library" / "Свой 1" / "Песня 1.mp3").write_bytes(b"replacement")
+    result = await client.post(f"{url}/{result['ticket']}")
+    monkeypatch.setattr(smooth, "SLICE_S", 30)
+    changed = (await client.post(f"{url}/{result.json()['ticket']}")).json()
+    assert changed["features"][0] is changed["features"][3] is None
+    assert changed["order"] == list(range(len(tracks)))
+    assert nd.playlists["morning"]["songs"] == tracks
+    assert nd.writes == writes
+
+
+async def test_smooth_mix_transitions_and_daily_energy_curve():
+    from app.mixes.smooth import Features, distance, order
+
+    base = Features(80, "12A", 0.5)
+    for compatible in [Features(160, "12A", 0.5), Features(80, "1A", 0.5), Features(80, "12B", 0.5)]:
+        assert distance(base, compatible) < distance(base, Features(80, "6A", 0.5))
+    assert distance(base, Features(83, "12A", 0.5)) < distance(base, Features(110, "12A", 0.5))
+    songs = {i: Features(120, "7B", e) for i, e in enumerate([0.9, 0.2, 0.5, 0.3, 0.4, 0.8, 0.1])}
+    assert order(7, songs, daily=False, keep_first=False) == [0, 5, 2, 4, 3, 1, 6]
+    for size in (6, 7):
+        plan = order(size, songs, daily=True, keep_first=False)
+        assert sorted(plan) == list(range(size))
+        levels = [songs[i].energy for i in plan]
+        peak = levels.index(max(levels))
+        assert peak in {size // 2, (size - 1) // 2}
+        assert levels[:peak] == sorted(levels[:peak])
+        assert levels[peak:] == sorted(levels[peak:], reverse=True)
+    assert order(7, songs, daily=True, keep_first=True)[0] == 0
+
+
 async def user_id(name: str) -> int:
     from app.db import session_scope
     from app.models import User
@@ -366,6 +430,33 @@ async def mix_rows(mix_id: int) -> list:
     async with session_scope() as s:
         return list((await s.execute(select(MixItem).where(MixItem.mix_id == mix_id).order_by(MixItem.position)))
                     .scalars())
+
+
+async def test_permanent_block_filters_published_mix_and_undo_restores_it(env, monkeypatch):
+    from app.mixes import core
+
+    await history(env["admin"])
+    fake_generators(monkeypatch, [new_track(5000 + i) for i in range(10)])
+    mix = await core.build_for(env["admin"])
+    c = env["client"]
+    before = (await c.get(f"/api/mixes/{mix.id}")).json()
+    track = next(t for t in before["tracks"] if t["nd_song_id"])
+    playlist = env["nd"].playlists[before["nd_playlist_id"]]
+    assert track["nd_song_id"] in playlist["songs"]
+
+    response = await c.post("/api/recommendations/pauses", json={"action": "block_artist", "ref": track["ref"]})
+    assert response.status_code == 201, response.text
+    filtered = (await c.get("/api/mixes/today")).json()["mix"]
+    assert filtered["total"] == before["total"] - 1 and filtered["ready"] == before["ready"] - 1
+    assert track["ref"] not in {t["ref"] for t in filtered["tracks"]}
+    await core.sync(mix.id, schedule=False)
+    assert track["nd_song_id"] not in playlist["songs"]
+
+    await c.delete(f"/api/recommendations/pauses/{response.json()['id']}")
+    await core.sync(mix.id, schedule=False)
+    assert track["nd_song_id"] in playlist["songs"]
+    restored = (await c.get(f"/api/mixes/{mix.id}")).json()
+    assert [t["ref"] for t in restored["tracks"]] == [t["ref"] for t in before["tracks"]]
 
 
 @pytest.mark.parametrize("shadow", ["off", "on", "error", "snapshot_error"])

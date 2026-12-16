@@ -8,8 +8,11 @@ use slint::ComponentHandle;
 use crate::feature_context::Context;
 use crate::player::{AudioTrack, Normalization};
 
-struct AlbumJob { token: u64, item: crate::queue::Item, track: AudioTrack }
-struct AlbumResult { token: u64, track: AudioTrack, tracks: Vec<AudioTrack> }
+struct AlbumJob {
+    token: u64, revision: u64, prefs: Arc<crate::recordings::Preferences>,
+    item: crate::queue::Item, track: AudioTrack,
+}
+struct AlbumResult { token: u64, revision: u64, track: AudioTrack, tracks: Vec<AudioTrack> }
 
 pub(crate) struct State {
     ctx: Context,
@@ -19,6 +22,7 @@ pub(crate) struct State {
     tick: Cell<u32>,
     meter: RefCell<crate::visualizer::Meter>,
     token: Cell<Option<u64>>,
+    revision: Cell<u64>,
     album_requested: Cell<bool>,
     jobs: mpsc::SyncSender<AlbumJob>,
     results: RefCell<mpsc::Receiver<AlbumResult>>,
@@ -46,20 +50,25 @@ pub(crate) fn bind(ctx: &Context, tools: &crate::ToolsWindow) -> Rc<State> {
     let hub = ctx.hub.hub.clone();
     std::thread::spawn(move || {
         let mut cache = VecDeque::<(String, Vec<AudioTrack>)>::new();
+        let mut revision = 0;
         while let Ok(mut job) = input.recv() {
+            if revision != job.revision {
+                revision = job.revision;
+                cache.clear();
+            }
             let cached = cache.iter().find(|(_, tracks)| tracks.iter().any(|t| t.key == job.track.key));
             let tracks = if let Some((album, tracks)) = cached {
                 job.track.album = album.clone();
                 // Session headers/stream URLs are deliberately kept only in memory.
                 tracks.clone()
             } else {
-                resolve_album(&config, &hub, &job.item, &mut job.track).unwrap_or_default()
+                resolve_album(&config, &hub, &job.item, &mut job.track, &job.prefs, revision).unwrap_or_default()
             };
             if !tracks.is_empty() && !cache.iter().any(|(key, _)| key == &job.track.album) {
                 if cache.len() == 16 { cache.pop_front(); }
                 cache.push_back((job.track.album.clone(), tracks.clone()));
             }
-            if output.send(AlbumResult { token: job.token, track: job.track, tracks }).is_err() { break; }
+            if output.send(AlbumResult { token: job.token, revision, track: job.track, tracks }).is_err() { break; }
         }
     });
     let settings = std::fs::read(crate::paths::dir().join("audio-settings.json")).ok()
@@ -74,7 +83,7 @@ pub(crate) fn bind(ctx: &Context, tools: &crate::ToolsWindow) -> Rc<State> {
     ctx.player.borrow_mut().set_normalization(mode);
     let state = Rc::new(State {
         ctx: ctx.clone(), tools: tools.as_weak(), timer: slint::Timer::default(),
-        tick: Cell::new(0), token: Cell::new(None), album_requested: Cell::new(false),
+        tick: Cell::new(0), token: Cell::new(None), revision: Cell::new(0), album_requested: Cell::new(false),
         meter: RefCell::default(), frame_timer: slint::Timer::default(),
         jobs, results: RefCell::new(results), crossfade: Cell::new(crossfade), overlap: Cell::new(overlap),
         settings: settings_pending, save_signal,
@@ -142,25 +151,27 @@ impl State {
         }
         if tick % 10 != 0 { return; }
         let token = self.ctx.queue.borrow().current_token();
-        if self.token.get() != token || self.ctx.player.borrow().needs_audio_context() {
+        let revision = self.ctx.hub.recording_revision.get();
+        let prefs = self.ctx.hub.recordings.borrow();
+        if self.revision.replace(revision) != revision || self.token.get() != token || self.ctx.player.borrow().needs_audio_context() {
             self.token.set(token);
             self.album_requested.set(false);
             if let (Some(item), Some((target, cookie))) = (self.ctx.queue.borrow().current().cloned(), self.ctx.current_target()) {
                 self.ctx.player.borrow_mut().set_audio_context(AudioTrack {
-                    key: media_key(&item), target, cookie, album: String::new(),
+                    key: media_key(&item, &prefs), target, cookie, album: String::new(),
                 }, Vec::new());
             }
         }
         while let Ok(result) = self.results.borrow_mut().try_recv() {
-            if Some(result.token) == token {
+            if Some(result.token) == token && result.revision == revision {
                 self.ctx.player.borrow_mut().set_audio_context(result.track, result.tracks);
             }
         }
         if self.ctx.player.borrow().normalization() == Normalization::Album && !self.album_requested.get() {
             if let (Some(token), Some(item), Some((target, cookie))) =
                 (token, self.ctx.queue.borrow().current().cloned(), self.ctx.current_target()) {
-                let track = AudioTrack { key: media_key(&item), target, cookie, album: String::new() };
-                if self.jobs.try_send(AlbumJob { token, item, track }).is_ok() { self.album_requested.set(true); }
+                let track = AudioTrack { key: media_key(&item, &prefs), target, cookie, album: String::new() };
+                if self.jobs.try_send(AlbumJob { token, revision, prefs: prefs.clone(), item, track }).is_ok() { self.album_requested.set(true); }
             }
         }
         let mut player = self.ctx.player.borrow_mut();
@@ -177,19 +188,27 @@ fn mode_from_index(index: i32) -> Normalization {
 fn mode_index(mode: Normalization) -> i32 {
     match mode { Normalization::Off => 0, Normalization::Track => 1, Normalization::Album => 2 }
 }
-fn media_key(item: &crate::queue::Item) -> String {
+fn media_key(item: &crate::queue::Item, prefs: &crate::recordings::Preferences) -> String {
+    if let Some(file) = prefs.selected(item) { return file.into(); }
     if !item.id.is_empty() { format!("nd:{}", item.id) }
     else if !item.listen_ref.is_empty() { item.listen_ref.clone() }
     else { format!("file:{}", item.path) }
 }
 
-fn resolve_album(config: &crate::navidrome::ServerConfig, hub: &Arc<crate::hub::Hub>, item: &crate::queue::Item, track: &mut AudioTrack) -> Option<Vec<AudioTrack>> {
+fn resolve_album(config: &crate::navidrome::ServerConfig, hub: &Arc<crate::hub::Hub>, item: &crate::queue::Item,
+                 track: &mut AudioTrack, prefs: &crate::recordings::Preferences, revision: u64) -> Option<Vec<AudioTrack>> {
     if !item.id.is_empty() {
         let (id, album) = crate::navidrome::song_album(config, &item.id).ok()?;
-        track.album = format!("nd:{id}");
-        return Some(album.tracks.into_iter().map(|song| AudioTrack {
-            key: format!("nd:{}", song.id), target: crate::navidrome::stream_url(config, &song.id),
-            cookie: String::new(), album: track.album.clone(),
+        track.album = format!("nd:{id}:{revision}");
+        return Some(album.tracks.into_iter().map(|song| {
+            let reference = format!("nd:{}", song.id);
+            if let Some(file) = prefs.library_file(&song.id) {
+                AudioTrack { key: file.into(), target: hub.listen_url(&reference, true),
+                    cookie: hub.session_token(), album: track.album.clone() }
+            } else {
+                AudioTrack { key: reference, target: crate::navidrome::stream_url(config, &song.id),
+                    cookie: String::new(), album: track.album.clone() }
+            }
         }).collect());
     }
     if item.listen_ref.is_empty() { return None; } // Embedded album gain is read by Player.
@@ -207,11 +226,11 @@ fn resolve_album(config: &crate::navidrome::ServerConfig, hub: &Arc<crate::hub::
     let rows = album["tracks"].as_array()?;
     let count = album["nb_tracks"].as_u64()? as usize;
     if count == 0 || rows.len() != count { return None; }
-    track.album = album_ref.to_owned();
+    track.album = format!("{album_ref}:{revision}");
     let cookie = hub.session_token();
     let tracks: Option<Vec<_>> = rows.iter().map(|row| {
         let reference = row["ref"].as_str()?;
-        Some(AudioTrack { key: reference.into(), target: hub.listen_url(reference, true), cookie: cookie.clone(), album: track.album.clone() })
+        Some(AudioTrack { key: prefs.catalog_file(reference).unwrap_or(reference).into(), target: hub.listen_url(reference, true), cookie: cookie.clone(), album: track.album.clone() })
     }).collect();
     tracks.filter(|tracks| tracks.iter().any(|member| member.key == track.key))
 }
