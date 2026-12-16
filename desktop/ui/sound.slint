@@ -1,0 +1,151 @@
+import { Button, CheckBox, ComboBox, LineEdit } from "std-widgets.slint";
+import { Theme, EqSlider, ScrollPort } from "theme.slint";
+
+export global SoundProfiles {
+    in property <int> profile;
+    in property <bool> automatic;
+    in property <string> output;
+    in property <bool> assigned;
+    in property <bool> eq-on;
+    in property <[float]> gains;
+    in property <string> model;
+    in property <string> status;
+    in property <string> save-error;
+    in property <bool> busy;
+    in property <[string]> matches;
+    in-out property <int> selected;
+    in-out property <string> query;
+    in property <int> round;
+    in property <bool> ready;
+    in property <bool> both;
+    in property <int> playing;
+    callback choose(int);
+    callback switch-auto(bool);
+    callback forget();
+    callback enable(bool);
+    callback adjust(int, float);
+    callback reset();
+    callback search(string);
+    callback correct(int);
+    callback calibrate();
+    callback sample(int);
+    callback answer(int);
+    callback finish(bool);
+}
+
+component Comparison inherits Rectangle {
+    VerticalLayout {
+        alignment: start; spacing: 14px;
+        Text { text: "Калибровка на слух"; color: Theme.text; font-size: 20px; }
+        if SoundProfiles.round <= 3 : VerticalLayout {
+            spacing: 14px;
+            Text { text: "Пара " + SoundProfiles.round + " из 3"; color: Theme.orange; font-size: 17px; }
+            Text { text: "Послушайте обе версии одного фрагмента. Громкость выровнена, порядок случаен. Можно слушать повторно. Начните с небольшой громкости."; wrap: word-wrap; color: Theme.muted; }
+            HorizontalLayout {
+                spacing: 10px;
+                for label[i] in ["А", "Б"] : Button {
+                    height: 52px;
+                    text: (SoundProfiles.playing == i + 1 ? "Остановить " : "Слушать ") + label;
+                    enabled: SoundProfiles.ready;
+                    clicked => { SoundProfiles.sample(i); }
+                }
+            }
+            Text { text: "Какой вариант звучит приятнее?"; color: Theme.text; }
+            HorizontalLayout {
+                spacing: 10px;
+                for label[i] in ["Лучше А", "Лучше Б", "Не слышу разницы"] : Button {
+                    text: label; enabled: SoundProfiles.both;
+                    clicked => { SoundProfiles.answer(i); }
+                }
+            }
+        }
+        if SoundProfiles.round == 4 : Text {
+            text: "Сравнение завершено. Изменения относятся только к выбранному профилю.";
+            color: Theme.text; wrap: word-wrap;
+        }
+        Text { text: SoundProfiles.status; wrap: word-wrap; color: Theme.orange; }
+        Text { text: "Проба ставит музыку на паузу. Чтобы продолжить, нажмите воспроизведение в плеере."; wrap: word-wrap; color: Theme.muted; }
+        HorizontalLayout {
+            spacing: 10px;
+            if SoundProfiles.round == 4 : Button { text: "Применить результат"; clicked => { SoundProfiles.finish(true); } }
+            Button { text: "Отмена"; clicked => { SoundProfiles.finish(false); } }
+        }
+    }
+}
+
+export component SoundPanel inherits Rectangle {
+    background: Theme.panel;
+    ScrollPort {
+        VerticalLayout {
+            alignment: start; padding: 18px; spacing: 9px;
+            Text { text: "Профили EQ"; color: Theme.text; font-size: 22px; font-weight: 600; }
+            Text { text: SoundProfiles.output; wrap: word-wrap; color: Theme.muted; }
+            if SoundProfiles.save-error != "" : Text { text: SoundProfiles.save-error; wrap: word-wrap; color: Theme.orange; }
+            HorizontalLayout {
+                spacing: 8px;
+                for label[i] in ["Наушники", "Колонки", "Автомобиль"] : Button {
+                    text: label; checked: SoundProfiles.profile == i;
+                    enabled: SoundProfiles.round == 0;
+                    clicked => { SoundProfiles.choose(i); }
+                }
+            }
+            if SoundProfiles.round > 0 : Comparison {}
+            if SoundProfiles.round == 0 : VerticalLayout {
+                alignment: start; spacing: 9px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    CheckBox {
+                        text: "Автовыбор по аудиовыходу"; checked: SoundProfiles.automatic;
+                        toggled => { SoundProfiles.switch-auto(self.checked); }
+                    }
+                    if SoundProfiles.assigned : Button { text: "Убрать привязку"; clicked => { SoundProfiles.forget(); } }
+                }
+                if SoundProfiles.automatic : Text {
+                    text: "Выбор профиля запоминается для распознанного выхода. Если выход неизвестен, профиль не меняется.";
+                    color: Theme.muted; font-size: 12px; wrap: word-wrap;
+                }
+                Rectangle { height: 1px; background: Theme.line; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    CheckBox { text: "Эквалайзер"; checked: SoundProfiles.eq-on; toggled => { SoundProfiles.enable(self.checked); } }
+                    Text { text: "±12 дБ · защита пиков при усилении"; font-size: 12px; color: Theme.muted; vertical-alignment: center; }
+                    Button { text: "Сбросить профиль"; clicked => { SoundProfiles.reset(); } }
+                }
+                HorizontalLayout {
+                    height: 110px; spacing: 3px;
+                    for value[i] in SoundProfiles.gains : VerticalLayout {
+                        Text { text: round(value * 10) / 10; horizontal-alignment: center; color: Theme.muted; font-size: 11px; }
+                        EqSlider {
+                            gain: value;
+                            label: ["Пр", "31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"][i];
+                            tip: i == 0 ? "Предусиление" : self.label + " Гц";
+                            set-gain(db) => { SoundProfiles.adjust(i, db); }
+                        }
+                    }
+                }
+                if SoundProfiles.model != "" : Text { text: "Основа: " + SoundProfiles.model; color: Theme.muted; wrap: word-wrap; }
+                Text { text: "Коррекция наушников · AutoEq"; color: Theme.text; font-size: 16px; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    LineEdit {
+                        horizontal-stretch: 1; text <=> SoundProfiles.query;
+                        placeholder-text: "Модель, например Sennheiser HD 600"; accessible-label: "Модель наушников";
+                        accepted(q) => { SoundProfiles.search(q); }
+                    }
+                    Button { text: "Найти"; enabled: !SoundProfiles.busy && SoundProfiles.query != ""; clicked => { SoundProfiles.search(SoundProfiles.query); } }
+                }
+                if SoundProfiles.matches.length > 0 : HorizontalLayout {
+                    spacing: 8px;
+                    ComboBox {
+                        min-width: 0; horizontal-stretch: 1; model: SoundProfiles.matches;
+                        current-index <=> SoundProfiles.selected; accessible-label: "Измерение AutoEq";
+                    }
+                    Button { text: "Применить"; enabled: !SoundProfiles.busy; clicked => { SoundProfiles.correct(SoundProfiles.selected); } }
+                }
+                Text { text: "Поиск локальный. Список и выбранная коррекция загружаются с GitHub. Полосы можно настроить вручную."; wrap: word-wrap; color: Theme.muted; font-size: 12px; }
+                if SoundProfiles.status != "" : Text { text: SoundProfiles.status; color: Theme.orange; wrap: word-wrap; }
+                Button { text: "Калибровка на слух · А/Б"; enabled: !SoundProfiles.busy; clicked => { SoundProfiles.calibrate(); } }
+            }
+        }
+    }
+}

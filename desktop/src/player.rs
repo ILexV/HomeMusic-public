@@ -5,6 +5,7 @@ use std::ffi::c_char;
 use libmpv2::Mpv;
 
 use crate::eq::{self, Settings};
+use crate::playback_flow::beat;
 
 #[path = "audio_analysis.rs"]
 pub(crate) mod analysis;
@@ -62,6 +63,7 @@ pub struct StreamDetails {
 struct Prepared {
     key: String,
     deck: Option<Box<Player>>,
+    beat: Option<beat::Plan>,
     same_album: bool,
     hub_source: bool,
 }
@@ -130,6 +132,7 @@ pub struct Player {
     fade_factor: f64,
     crossfade_s: f64,
     overlap_album: bool,
+    beat_mix: bool,
     normalization: Normalization,
     gain_db: f64,
     audio_track: Option<AudioTrack>,
@@ -230,7 +233,7 @@ impl Player {
                     skip_failed_media: false,
                     null_audio: options.null_audio,
                     prepared: None, audition: None, promoted: None, native_ending: false, fade: None,
-                    fade_factor: 1.0, crossfade_s: 0.0, overlap_album: false,
+                    fade_factor: 1.0, crossfade_s: 0.0, overlap_album: false, beat_mix: false,
                     normalization: Normalization::Off, gain_db: 0.0,
                     audio_track: None, album_tracks: Vec::new(), analyzer: None,
                     normalization_status: "Нормализация выключена".into(),
@@ -252,7 +255,7 @@ impl Player {
                 skip_failed_media: false,
                 null_audio: options.null_audio,
                 prepared: None, audition: None, promoted: None, native_ending: false, fade: None,
-                fade_factor: 1.0, crossfade_s: 0.0, overlap_album: false,
+                fade_factor: 1.0, crossfade_s: 0.0, overlap_album: false, beat_mix: false,
                 normalization: Normalization::Off, gain_db: 0.0,
                 audio_track: None, album_tracks: Vec::new(), analyzer: None,
                 normalization_status: "Нормализация выключена".into(),
@@ -263,12 +266,25 @@ impl Player {
     // A comparison never becomes a queue occurrence. Only the foreground deck
     // publishes position, listening events, EOF, failures and session state.
     pub(crate) fn audition(&mut self, target: &str, cookie: &str) -> Result<(), String> {
+        self.start_sample(target, cookie, self.eq)
+    }
+
+    // The two calibration clips already contain the test curves and matched levels.
+    pub(crate) fn audition_calibration(&mut self, path: &str) -> Result<(), String> {
+        self.start_sample(path, "", Settings::default())
+    }
+
+    pub(crate) fn sample_position(&self) -> Option<f32> {
+        self.audition.as_ref().map(|deck| deck.snapshot().position_s)
+    }
+
+    fn start_sample(&mut self, target: &str, cookie: &str, settings: Settings) -> Result<(), String> {
         self.set_paused(true);
         self.finish_fade();
         if self.snapshot().playing { return Err("Не удалось приостановить воспроизведение".into()); }
         let mut deck = Box::new(Self::open(PlayerOptions { null_audio: self.null_audio }));
         deck.set_volume(self.volume);
-        deck.restore_eq(self.eq);
+        deck.restore_eq(settings);
         deck.load_cookie(target, cookie)?;
         self.audition = Some(deck);
         Ok(())
@@ -307,6 +323,32 @@ impl Player {
         }
     }
 
+    pub(crate) fn beat_mix(&self) -> bool { self.beat_mix }
+
+    pub(crate) fn set_beat_mix(&mut self, enabled: bool) {
+        self.beat_mix = enabled;
+        if !enabled {
+            if let Some(prepared) = &mut self.prepared { prepared.beat = None; }
+        }
+    }
+
+    pub(crate) fn beat_plan(&self) -> Option<&beat::Plan> {
+        self.prepared.as_ref()?.beat.as_ref()
+    }
+
+    pub(crate) fn prepare_beat_mix(&mut self, state: &PlaybackState,
+        request: impl FnOnce(beat::Window) -> Option<beat::Plan>) {
+        if !self.beat_mix || self.crossfade_s == 0.0
+            || f64::from(state.duration_s - state.position_s) <= self.crossfade_s { return; }
+        let Some(prepared) = &mut self.prepared else { return; };
+        if prepared.same_album || prepared.beat.is_some() { return; }
+        let Some(deck) = prepared.deck.as_ref().filter(|d| d.phase == PlaybackPhase::Playing) else { return; };
+        let Some(incoming) = deck.mpv.as_ref().and_then(|m| prop_f64(m, "duration")).filter(|v| *v > 0.0) else { return; };
+        prepared.beat = request(beat::Window {
+            outgoing: f64::from(state.duration_s), incoming, overlap: self.crossfade_s,
+        });
+    }
+
     /// Key identifies the predicted queue occurrence. Invalidate on queue changes.
     pub fn prepare_next(&mut self, target: &str, cookie: &str, key: &str, same_album: bool) -> Result<(), String> {
         if self.prepared.as_ref().is_some_and(|p| p.key == key) { return Ok(()); }
@@ -319,8 +361,7 @@ impl Player {
             next.set_meter_mode(self.meter_mode);
             next.load_cookie_at(target, cookie, 0.0, true)?;
             if same_album && self.normalization == Normalization::Album {
-                next.gain_db = self.gain_db;
-                next.apply_volume();
+                next.set_gain(self.gain_db);
             }
             Some(next)
         } else {
@@ -328,7 +369,7 @@ impl Player {
             append_file(mpv, target, cookie).map_err(|_| "Не удалось подготовить следующий трек")?;
             None
         };
-        self.prepared = Some(Prepared { key: key.to_owned(), deck, same_album, hub_source: !cookie.is_empty() });
+        self.prepared = Some(Prepared { key: key.to_owned(), deck, beat: None, same_album, hub_source: !cookie.is_empty() });
         Ok(())
     }
 
@@ -355,8 +396,7 @@ impl Player {
         if self.normalization != mode {
             if let Some(analyzer) = &mut self.analyzer { analyzer.cancel(); }
             self.normalization = mode;
-            self.gain_db = 0.0;
-            self.apply_volume();
+            self.set_gain(0.0);
             self.update_normalization();
         }
     }
@@ -365,6 +405,14 @@ impl Player {
     pub fn normalization_status(&self) -> &str { &self.normalization_status }
     pub fn needs_audio_context(&self) -> bool {
         self.audio_track.is_none() && self.promoted.is_none() && !self.is_idle()
+    }
+
+    fn set_gain(&mut self, gain: f64) {
+        if (self.gain_db - gain).abs() <= 0.001 { return; }
+        let ceiling_changed = self.gain_db.max(0.) != gain.max(0.);
+        self.gain_db = gain;
+        if ceiling_changed && self.eq.enabled { self.apply_eq(); }
+        self.apply_volume();
     }
 
     fn update_normalization(&mut self) {
@@ -386,8 +434,7 @@ impl Player {
                     .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
                     .filter(|v| v.is_finite());
                 if let Some(gain) = tagged {
-                    self.gain_db = gain.clamp(-24.0, 12.0);
-                    self.apply_volume();
+                    self.set_gain(gain.clamp(-24.0, 12.0));
                     self.normalization_status = format!("Альбом · теги · {:+.1} дБ", self.gain_db);
                 } else {
                     self.normalization_status = "Альбом: ожидается полный состав / нет данных альбома".into();
@@ -400,10 +447,7 @@ impl Player {
             None => self.normalization_status = "Анализ громкости полного аудио…".into(),
             Some(None) => self.normalization_status = "Анализ недоступен · усиление не изменено".into(),
             Some(Some(gain)) => {
-                if (self.gain_db - gain).abs() > 0.001 {
-                    self.gain_db = gain;
-                    self.apply_volume();
-                }
+                self.set_gain(gain);
                 let mode = if self.normalization == Normalization::Album { "Альбом · общий коэффициент" } else { "Трек" };
                 self.normalization_status = format!("{mode} · {gain:+.1} дБ · −18 LUFS");
             }
@@ -430,6 +474,9 @@ impl Player {
             // without an incoming deck; don't stall animation frames polling it.
             let state = self.snapshot();
             let remaining = f64::from(state.duration_s - state.position_s);
+            if let Some(plan) = self.prepared.as_mut().and_then(|p| p.beat.as_mut()) {
+                if plan.waiting(f64::from(state.duration_s), f64::from(state.position_s)) { return; }
+            }
             if state.phase == PlaybackPhase::Playing && state.duration_s > 0.0
                 && remaining > 0.0 && remaining <= self.crossfade_s {
                 self.promote_deck(true);
@@ -633,6 +680,7 @@ impl Player {
             return false;
         };
         let mut eof = false;
+        let mut reset_ceiling = false;
         while let Some(event) = playback_event(mpv) {
             // Stop is authoritative even when StartFile/FileLoaded were queued.
             if self.user_stopped {
@@ -648,6 +696,7 @@ impl Player {
                             self.promoted = Some(prepared.key);
                             self.audio_track = None;
                             if !prepared.same_album || self.normalization != Normalization::Album {
+                                reset_ceiling |= self.gain_db > 0.0;
                                 self.gain_db = 0.0;
                             }
                             self.apply_volume();
@@ -713,6 +762,7 @@ impl Player {
                 _ => {}
             }
         }
+        if reset_ceiling && self.eq.enabled { self.apply_eq(); }
         if matches!(
             self.phase,
             PlaybackPhase::Ended | PlaybackPhase::Stopped | PlaybackPhase::Error
@@ -736,6 +786,7 @@ impl Player {
         self.stop_audition();
         if !seconds.is_finite() || !self.snapshot().seekable { return; }
         self.finish_fade();
+        if let Some(prepared) = &mut self.prepared { prepared.beat = None; }
         let Some(mpv) = self.mpv.as_ref() else { return; };
         let Some(duration) = prop_f64(mpv, "duration").filter(|v| *v > 0.0) else { return; };
         let mut target = seconds.clamp(0.0, duration);
@@ -1013,7 +1064,7 @@ impl Player {
         let Some(mpv) = self.mpv.as_ref() else {
             return;
         };
-        match eq::chain(self.eq) {
+        match eq::chain(self.eq, self.gain_db) {
             Some(filter) => {
                 // mpv replaces a matching label in place; a new EQ goes before
                 // the optional meter so both see the same post-EQ signal.
@@ -1032,6 +1083,9 @@ impl Player {
             if let Some(deck) = &mut prepared.deck { deck.restore_eq(self.eq); }
         }
         if let Some(fade) = &mut self.fade { fade.outgoing.restore_eq(self.eq); }
+        if let Some(sample) = self.audition.as_mut().filter(|deck| deck.hub_source) {
+            sample.restore_eq(self.eq);
+        }
     }
 
     #[cfg(test)]
@@ -1246,6 +1300,50 @@ mod tests {
         player.stop();
         assert!(player.prepared.is_none());
         assert!(!player.take_natural_end());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn beat_mix_times_native_promotion_from_zero_and_opt_out_keeps_ordinary_fade() {
+        let path = std::env::temp_dir().join(format!("hm-beat-fade-{}.wav", std::process::id()));
+        std::fs::write(&path, tone_wav(2.0)).unwrap();
+        for enabled in [false, true] {
+            let mut player = open_null();
+            player.set_crossfade(1.5, false);
+            player.set_beat_mix(true);
+            player.load_cookie_at(&path.to_string_lossy(), "", 0.0, true).unwrap();
+            wait_until(&mut player, |s| s.phase == PlaybackPhase::Paused);
+            player.prepare_next(&path.to_string_lossy(), "", "next", false).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while player.beat_plan().is_none() {
+                assert!(!player.take_natural_end());
+                player.prepare_beat_mix(&player.snapshot(), |window| {
+                    let (plan, reply) = beat::Plan::new(1, 2, 3, window);
+                    reply.upgrade().unwrap().set(0.9).unwrap();
+                    Some(plan)
+                });
+                assert!(Instant::now() < deadline, "the second deck did not load");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            player.audio_tick();
+            player.set_beat_mix(enabled);
+            player.set_paused(false);
+            loop {
+                assert!(!player.take_natural_end());
+                if let Some(key) = player.take_promoted() {
+                    assert_eq!(key, "next");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "the prepared deck did not start");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let fade = player.fade.as_ref().unwrap();
+            let start = 2.0 - fade.seconds;
+            let expected = if enabled { 0.9 } else { 0.5 };
+            assert!((start - expected).abs() < 0.15, "started at {start}, expected {expected}");
+            assert!(player.snapshot().position_s < 0.15, "the intro was skipped");
+            player.stop();
+        }
         let _ = std::fs::remove_file(path);
     }
 
@@ -1629,6 +1727,43 @@ mod tests {
         player.stop();
         let stopped = wait_until(player, |state| !state.playing && state.position_s < 0.05);
         let _ = stopped;
+    }
+
+    #[test]
+    fn boosted_eq_limits_combined_peaks_including_later_normalization() {
+        use libmpv2::{events::Event, mpv_end_file_reason};
+        ensure_c_numeric();
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("loud.wav");
+        let output = temp.path().join("samples.raw");
+        std::fs::write(&source, frequency_wav(0.35, 48_000, 1000., &[30_000.])).unwrap();
+        let mpv = Mpv::with_initializer(|init| {
+            init.set_option("vid", "no")?;
+            init.set_option("audio-display", "no")?;
+            init.set_option("ao", "pcm")?;
+            init.set_option("ao-pcm-file", output.to_str().unwrap())?;
+            init.set_option("ao-pcm-waveheader", "no")?;
+            init.set_option("audio-format", "s16")?;
+            init.set_option("volume-max", "1000")?;
+            Ok(())
+        }).unwrap();
+        let graph = eq::chain(Settings { enabled: true, preamp: 12., bands: [12.; 10] }, 6.).unwrap();
+        mpv.set_property("volume", volume_setting(1., 6., 1.)).unwrap();
+        mpv.command("af", &["pre", &format!("@eq:{graph}")]).unwrap();
+        mpv.command("loadfile", &[source.to_str().unwrap(), "replace"]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match mpv.wait_event(0.02) {
+                Some(Ok(Event::EndFile(mpv_end_file_reason::Eof))) => break,
+                Some(Err(error)) => panic!("PCM capture failed: {error}"),
+                _ => {}
+            }
+            assert!(Instant::now() < deadline, "PCM capture did not finish");
+        }
+        drop(mpv);
+        let bytes = std::fs::read(output).unwrap();
+        let peak = bytes.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs()).max().unwrap();
+        assert!((30_500..=31_500).contains(&peak), "expected a peak near 95%, got {peak}");
     }
 
     #[test]

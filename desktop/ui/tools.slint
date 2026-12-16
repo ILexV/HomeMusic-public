@@ -2,6 +2,7 @@ import { Button, Palette } from "std-widgets.slint";
 import { Theme, ScrollPort } from "theme.slint";
 import { AudioPanel } from "audio.slint";
 import { ModesPanel, ModeRecommendation } from "modes.slint";
+import { SoundPanel } from "sound.slint";
 import { StreamInfoPanel, RecordingRow } from "stream-info.slint";
 export { RecordingRow }
 import { OfflinePanel, OfflineRow } from "offline.slint";
@@ -26,10 +27,12 @@ export component ToolsWindow inherits Window {
     init => { Palette.color-scheme = ColorScheme.dark; }
     in-out property <float> audio-crossfade: 0;
     in-out property <bool> audio-overlap-album: false;
+    in-out property <bool> audio-beat-mix: false;
     in-out property <int> audio-normalization: 0;
     in-out property <string> audio-status;
     callback audio-set-crossfade(float);
     callback audio-set-overlap-album(bool);
+    callback audio-set-beat-mix(bool);
     callback audio-set-normalization(int);
     in-out property <int> modes-repeat;
     in-out property <int> modes-shuffle;
@@ -195,6 +198,7 @@ export component ToolsWindow inherits Window {
                     Text { text: "Настройки"; color: Theme.text; font-size: 22px; font-weight: 600; }
                     for entry in [
                         { panel: 0, group: "Воспроизведение", name: "Звук и переходы" },
+                        { panel: 9, group: "", name: "Профили EQ" },
                         { panel: 1, group: "", name: "Режим очереди" },
                         { panel: 8, group: "", name: "Рекомендации" },
                         { panel: 7, group: "Подключение и файлы", name: "Учётная запись" },
@@ -221,12 +225,15 @@ export component ToolsWindow inherits Window {
             if root.active-panel == 0 : AudioPanel {
                 audio-crossfade: root.audio-crossfade;
                 audio-overlap-album: root.audio-overlap-album;
+                audio-beat-mix: root.audio-beat-mix;
                 audio-normalization: root.audio-normalization;
                 audio-status: root.audio-status;
                 audio-set-crossfade(value) => { root.audio-set-crossfade(value); }
                 audio-set-overlap-album(value) => { root.audio-set-overlap-album(value); }
+                audio-set-beat-mix(value) => { root.audio-set-beat-mix(value); }
                 audio-set-normalization(value) => { root.audio-set-normalization(value); }
             }
+            if root.active-panel == 9 : SoundPanel {}
             if root.active-panel == 1 : ModesPanel {
                 repeat-mode: root.modes-repeat; shuffle-mode: root.modes-shuffle;
                 smart-enabled: root.modes-smart-enabled; can-smart: root.modes-can-smart;

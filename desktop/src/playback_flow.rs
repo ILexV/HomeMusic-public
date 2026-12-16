@@ -1,8 +1,21 @@
 //! Bridges the queue's occurrence identity and mpv's prepared media without replaying promotions.
-use crate::{feature_context::Context, player::{PlaybackPhase, PlaybackState}};
+use crate::{feature_context::Context, player::{PlaybackPhase, PlaybackState, Player}};
 use crate::queue::{Queue, Repeat, Start};
 use slint::ComponentHandle;
 use std::collections::HashSet;
+
+pub(crate) mod beat;
+
+/// The envelope runs ten times more often than queue preparation. An edit or
+/// changed recording must revoke an old deck before either tick can start it.
+pub(crate) fn guard_transition(ctx: &Context, player: &mut Player) {
+    if let Some(plan) = player.beat_plan() {
+        if !plan.matches(&ctx.queue.borrow(), ctx.hub.listening.borrow().attempt_token(),
+            ctx.hub.recording_revision.get(), ctx.hub.wave.borrow().on()) {
+            player.cancel_preload();
+        }
+    }
+}
 
 /// A failed run follows row IDs (not track IDs or positions) across edits.
 /// An explicit selection or a natural boundary starts a new run.
@@ -48,11 +61,13 @@ struct Prepared {
     cookie: String,
     key: String,
     same_album: bool,
+    can_mix: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct State {
     prepared: Option<Prepared>,
+    beats: beat::Worker,
     failures: FailedRun,
     observation: Option<(Option<u64>, PlaybackState)>,
     loaded_occurrence: Option<u64>,
@@ -63,14 +78,24 @@ impl State {
         // Drain native boundary events before changing the native playlist.
         let (ended, promoted) = {
             let mut player = ctx.player.borrow_mut();
+            guard_transition(ctx, &mut player);
             (player.take_natural_end(), player.take_promoted())
         };
         if ended || promoted.is_some() {
+            // A promotion can already be pending when a different occurrence
+            // replaces the queue. Never advance or report a finish for that row.
+            let current = ctx.queue.borrow().current_token();
+            if current != ctx.hub.listening.borrow().attempt_token()
+                || (promoted.is_some() && self.prepared.as_ref().is_none_or(|p| p.current != current)) {
+                self.prepared = None;
+                ctx.player.borrow_mut().stop();
+                return;
+            }
             self.failures.clear();
             let adopted = self.prepared.as_ref().is_some_and(|prepared| {
                 let queue = ctx.queue.borrow();
                 promoted.as_deref() == Some(prepared.key.as_str())
-                    && queue.current_token() == prepared.current
+                    && prepared.recording_revision == ctx.hub.recording_revision.get()
                     && queue.peek_next_token() == Some(prepared.next)
             });
             {
@@ -184,16 +209,27 @@ impl State {
             || prepared.current != current || prepared.next != next);
         if changed {
             let Some(item) = queue.peek_next() else { return; };
-            let full_only = ctx.hub.wave.borrow().on() || queue.context().starts_with("mix:") || queue.row_index(next).and_then(|index| queue.recommendation(index)).is_some();
-            let Some((target, cookie)) = crate::item_target(item, &ctx.config, &ctx.hub, full_only) else { return; };
+            let next_index = queue.row_index(next).unwrap();
+            let wave = ctx.hub.wave.borrow().on();
+            let full_only = wave || queue.context().starts_with("mix:") || queue.recommendation(next_index).is_some();
+            let Some((target, cookie)) = crate::item_target(item, &ctx.config, &ctx.hub, full_only) else {
+                self.prepared = None;
+                ctx.player.borrow_mut().cancel_preload();
+                return;
+            };
             let same_album = queue.current().is_some_and(|current| !current.album.is_empty()
                 && current.album == item.album && !current.artist.is_empty() && current.artist == item.artist);
+            let can_mix = beat::eligible(&queue, wave, next_index);
             self.prepared = Some(Prepared { revision: queue.revision(), recording_revision, current, next,
-                key: format!("{}:{next}", current.unwrap_or(0)), target, cookie, same_album });
+                key: format!("{}:{next}:{recording_revision}", current.unwrap_or(0)), target, cookie, same_album, can_mix });
         }
         if let Some(prepared) = self.prepared.as_ref() {
             // Idempotent in Player; still re-prepares after crossfade settings invalidated its deck.
-            let _ = ctx.player.borrow_mut().prepare_next(&prepared.target, &prepared.cookie, &prepared.key, prepared.same_album);
+            let mut player = ctx.player.borrow_mut();
+            if player.prepare_next(&prepared.target, &prepared.cookie, &prepared.key, prepared.same_album).is_ok()
+                && prepared.can_mix {
+                player.prepare_beat_mix(&snapshot, |window| self.beats.request(&ctx.hub, &queue, window));
+            }
         }
     }
 }

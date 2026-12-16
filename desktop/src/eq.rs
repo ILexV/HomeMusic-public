@@ -4,10 +4,10 @@
 pub const MIN_DB: f32 = -12.0;
 pub const MAX_DB: f32 = 12.0;
 
-const BAND_HZ: [f32; 10] = [
+pub(crate) const BAND_HZ: [f32; 10] = [
     31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
 ];
-const Q: f32 = 1.4;
+pub(crate) const Q: f32 = 1.4;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
@@ -35,7 +35,7 @@ pub fn clamp_db(value: f32) -> f32 {
 }
 
 /// `None` means the audio filter list should be cleared.
-pub fn chain(settings: Settings) -> Option<String> {
+pub fn chain(settings: Settings, normalization_db: f64) -> Option<String> {
     if !settings.enabled {
         return None;
     }
@@ -45,12 +45,21 @@ pub fn chain(settings: Settings) -> Option<String> {
     if flat {
         return None;
     }
-    let mut parts = Vec::with_capacity(11);
+    let boost = preamp > 0.0 || bands.iter().any(|gain| *gain > 0.0);
+    let mut parts = Vec::with_capacity(13);
+    // Keep intermediate peaks in float. A limiter after *all* bands catches
+    // their combined boost without changing the relative shape or auto-raising quiet passages.
+    if boost { parts.push("aformat=sample_fmts=fltp".into()); }
     if preamp.abs() >= 0.05 {
         parts.push(format!("volume={preamp:.1}dB"));
     }
     for (hz, gain) in BAND_HZ.into_iter().zip(bands) {
         parts.push(format!("equalizer=f={hz:.0}:t=q:w={Q}:g={gain:.1}"));
+    }
+    if boost {
+        // mpv applies normalization after `af`. Leave room for positive gain on this deck.
+        let ceiling = 0.95 * 10f64.powf(-normalization_db.clamp(0., 12.) / 20.);
+        parts.push(format!("alimiter=limit={ceiling:.6}:level=0:latency=1"));
     }
     Some(format!("lavfi=[{}]", parts.join(",")))
 }
@@ -61,15 +70,15 @@ mod tests {
 
     #[test]
     fn a_disabled_or_flat_curve_adds_no_filter() {
-        assert_eq!(chain(Settings::default()), None);
+        assert_eq!(chain(Settings::default(), 0.), None);
         let mut on = Settings {
             enabled: true,
             ..Settings::default()
         };
-        assert_eq!(chain(on), None);
+        assert_eq!(chain(on, 0.), None);
         on.bands[5] = 6.0;
         on.enabled = false;
-        assert_eq!(chain(on), None);
+        assert_eq!(chain(on, 0.), None);
     }
 
     #[test]
@@ -81,8 +90,8 @@ mod tests {
         };
         settings.bands[5] = 6.0;
         settings.bands[0] = 40.0;
-        let graph = chain(settings).unwrap();
-        assert!(graph.starts_with("lavfi=[volume=-3.0dB,"));
+        let graph = chain(settings, 0.).unwrap();
+        assert!(graph.contains("volume=-3.0dB,"));
         assert!(graph.contains("equalizer=f=31:t=q:w=1.4:g=12.0"));
         assert!(graph.contains("equalizer=f=1000:t=q:w=1.4:g=6.0"));
         assert!(graph.contains("equalizer=f=16000:t=q:w=1.4:g=0.0"));

@@ -4,15 +4,17 @@ import { Theme } from "theme.slint";
 export component AudioPanel inherits Rectangle {
     in property <float> audio-crossfade;
     in property <bool> audio-overlap-album;
+    in property <bool> audio-beat-mix;
     in property <int> audio-normalization;
     in property <string> audio-status;
     callback audio-set-crossfade(float);
     callback audio-set-overlap-album(bool);
+    callback audio-set-beat-mix(bool);
     callback audio-set-normalization(int);
     background: Theme.panel;
     VerticalLayout {
         padding: 24px;
-        spacing: 12px;
+        spacing: 10px;
         Text { text: "Звук и переходы"; color: Theme.text; font-size: 22px; font-weight: 600; }
         Text { text: "Изменения применяются сразу."; color: Theme.muted; }
         Text { text: "Плавный переход между треками"; color: Theme.text; font-size: 17px; }
@@ -26,6 +28,16 @@ export component AudioPanel inherits Rectangle {
             enabled: root.audio-crossfade > 0;
             checked: root.audio-overlap-album;
             toggled => { root.audio-set-overlap-album(self.checked); }
+        }
+        CheckBox {
+            text: "Сводить по битам на радио, в «Волне» и при перемешивании";
+            enabled: root.audio-crossfade > 0;
+            checked: root.audio-beat-mix;
+            toggled => { root.audio-set-beat-mix(self.checked); }
+        }
+        Text {
+            text: "Порядок треков не меняется. Для альбомов, при разном темпе или без анализа ритма останется обычный переход.";
+            color: Theme.muted; wrap: word-wrap;
         }
         Rectangle { height: 1px; background: Theme.line; }
         Text { text: "Нормализация громкости"; color: Theme.text; font-size: 17px; }

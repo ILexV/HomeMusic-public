@@ -66,5 +66,7 @@ desktop/dist/
 desktop/windows/
 desktop/config.toml
 desktop/window-place.toml
+desktop/eq-profiles.json
+desktop/audio-settings.json
 desktop/playback-state.json
 desktop/playback-state.json.tmp

@@ -75,11 +75,14 @@ pub(crate) fn bind(ctx: &Context, tools: &crate::ToolsWindow) -> Rc<State> {
         .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok()).unwrap_or_default();
     let crossfade = settings["crossfade"].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0).clamp(0.0, 12.0);
     let overlap = settings["overlap_album"].as_bool().unwrap_or(false);
+    let beat_mix = settings["beat_mix"].as_bool().unwrap_or(false);
     let mode = mode_from_index(settings["normalization"].as_i64().unwrap_or(0) as i32);
     tools.set_audio_crossfade(crossfade as f32);
     tools.set_audio_overlap_album(overlap);
+    tools.set_audio_beat_mix(beat_mix);
     tools.set_audio_normalization(mode_index(mode));
     ctx.player.borrow_mut().set_crossfade(crossfade, overlap);
+    ctx.player.borrow_mut().set_beat_mix(beat_mix);
     ctx.player.borrow_mut().set_normalization(mode);
     let state = Rc::new(State {
         ctx: ctx.clone(), tools: tools.as_weak(), timer: slint::Timer::default(),
@@ -103,6 +106,13 @@ pub(crate) fn bind(ctx: &Context, tools: &crate::ToolsWindow) -> Rc<State> {
         state.overlap.set(enabled);
         state.ctx.player.borrow_mut().set_crossfade(state.crossfade.get(), enabled);
         if let Some(tools) = state.tools.upgrade() { tools.set_audio_overlap_album(enabled); }
+        state.save();
+    });
+    let weak = Rc::downgrade(&state);
+    tools.on_audio_set_beat_mix(move |enabled| {
+        let Some(state) = weak.upgrade() else { return; };
+        state.ctx.player.borrow_mut().set_beat_mix(enabled);
+        if let Some(tools) = state.tools.upgrade() { tools.set_audio_beat_mix(enabled); }
         state.save();
     });
     let weak = Rc::downgrade(&state);
@@ -132,6 +142,7 @@ impl State {
     fn save(&self) {
         let value = serde_json::json!({
             "crossfade": self.crossfade.get(), "overlap_album": self.overlap.get(),
+            "beat_mix": self.ctx.player.borrow().beat_mix(),
             "normalization": mode_index(self.ctx.player.borrow().normalization()),
         });
         // Coalesce slider changes; no file I/O on the UI thread.
@@ -140,7 +151,11 @@ impl State {
     }
 
     fn poll(&self) {
-        self.ctx.player.borrow_mut().audio_tick();
+        {
+            let mut player = self.ctx.player.borrow_mut();
+            crate::playback_flow::guard_transition(&self.ctx, &mut player);
+            player.audio_tick();
+        }
         let tick = self.tick.get().wrapping_add(1);
         self.tick.set(tick);
         if let Some(ui) = self.ctx.ui.upgrade() {

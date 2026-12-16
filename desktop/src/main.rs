@@ -7,6 +7,9 @@ mod discography;
 mod similar_tracks;
 mod eq;
 mod eq_presets;
+mod audio_output;
+mod autoeq;
+mod sound;
 mod home;
 mod hub;
 mod media_keys;
@@ -404,6 +407,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let _lyrics = lyrics::bind(&feature_context, &tools);
     let _smart_playlists = smart_playlists::bind(&feature_context, &tools);
     let remote_playback = remote_playback::bind(&feature_context, &tools);
+    let _sound = sound::bind(&feature_context, &tools, remote_playback.clone());
     let _recordings = recordings::bind(&feature_context, &tools, remote_playback, startup);
     let _connection_settings = connection_settings::bind(&feature_context, &tools);
     let _recommendations = recommendations::bind(&feature_context, &tools);
