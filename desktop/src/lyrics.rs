@@ -64,9 +64,12 @@ pub(crate) fn bind(ctx: &Context, tools: &ToolsWindow) -> Rc<State> {
         inflight: Cell::new(false), lines: RefCell::new(Vec::new()), sender, receiver,
     });
     let weak = Rc::downgrade(&state);
-    tools.on_lyrics_seek(move |index| {
+    let seek = move |index| {
         let Some(state) = weak.upgrade() else { return };
         if state.token.get() != state.ctx.queue.borrow().current_token() || index < 0 {
+            return;
+        }
+        if !state.ctx.player.borrow().playback_position().is_some_and(|(_, seekable)| seekable) {
             return;
         }
         let position = state.lines.borrow().get(index as usize).and_then(|line| line.time_s);
@@ -74,7 +77,20 @@ pub(crate) fn bind(ctx: &Context, tools: &ToolsWindow) -> Rc<State> {
             state.ctx.seek(seconds);
             state.tick();
         }
-    });
+    };
+    if let Some(ui) = ctx.ui.upgrade() {
+        ui.on_lyrics_seek(seek.clone());
+        // Don't show the previous song's lines until the next playhead tick.
+        let weak = Rc::downgrade(&state);
+        ui.on_refresh_lyrics(move || {
+            if let Some(state) = weak.upgrade() {
+                if state.ctx.queue.borrow().current_token() != state.token.get() {
+                    state.tick();
+                }
+            }
+        });
+    }
+    tools.on_lyrics_seek(seek);
     let weak = Rc::downgrade(&state);
     tools.on_lyrics_search(move || {
         let Some(state) = weak.upgrade() else { return };
@@ -96,13 +112,27 @@ pub(crate) fn bind(ctx: &Context, tools: &ToolsWindow) -> Rc<State> {
 }
 
 impl State {
+    fn set_note(&self, tools: &ToolsWindow, note: &str) {
+        tools.set_lyrics_note(note.into());
+        if let Some(ui) = self.ctx.ui.upgrade() { ui.set_lyrics_note(tools.get_lyrics_note()); }
+    }
+
+    fn set_lines(&self, tools: &ToolsWindow, rows: Vec<LyricLine>) {
+        let model = ModelRc::new(VecModel::from(rows));
+        if let Some(ui) = self.ctx.ui.upgrade() {
+            ui.set_lyrics_lines(model.clone());
+            ui.set_lyrics_active(-1);
+        }
+        tools.set_lyrics_lines(model);
+        tools.set_lyrics_active(-1);
+    }
+
     fn invalidate(&self, tools: &ToolsWindow) {
         self.generation.set(self.generation.get().wrapping_add(1));
         self.attempted.set(false);
         self.lines.borrow_mut().clear();
-        tools.set_lyrics_lines(ModelRc::new(VecModel::<LyricLine>::default()));
-        tools.set_lyrics_active(-1);
-        tools.set_lyrics_note("Ищем текст в LRCLIB…".into());
+        self.set_lines(tools, Vec::new());
+        self.set_note(tools, "Ищем текст в LRCLIB…");
     }
 
     fn tick(&self) {
@@ -124,10 +154,12 @@ impl State {
             if generation != self.generation.get() { continue; }
             match reply {
                 Ok(reply) => self.apply(&tools, reply),
-                Err(_) => tools.set_lyrics_note("Текст недоступен: проверьте подключение к Hub".into()),
+                Err(_) => self.set_note(&tools, "Текст недоступен: проверьте подключение к Хабу"),
             }
         }
-        if !tools.window().is_visible() || tools.get_active_panel() != 4 { return; }
+        let Some(ui) = self.ctx.ui.upgrade() else { return };
+        let music_visible = ui.get_music_mode() && ui.window().is_visible() && !ui.window().is_minimized();
+        if !music_visible && !(tools.window().is_visible() && tools.get_active_panel() == 4) { return; }
         if !self.attempted.get() && !self.inflight.get() {
             self.fetch(&tools);
         }
@@ -135,14 +167,17 @@ impl State {
         tools.set_lyrics_seekable(playback.is_some_and(|(_, seekable)| seekable));
         let active = playback.and_then(|(position, _)| current_line(&self.lines.borrow(), position))
             .map(|index| index as i32).unwrap_or(-1);
-        if tools.get_lyrics_active() != active { tools.set_lyrics_active(active); }
+        if tools.get_lyrics_active() != active {
+            tools.set_lyrics_active(active);
+            ui.set_lyrics_active(active);
+        }
     }
 
     fn fetch(&self, tools: &ToolsWindow) {
         self.attempted.set(true);
         let queue = self.ctx.queue.borrow();
         let Some(item) = queue.current() else {
-            tools.set_lyrics_note("Выберите трек".into());
+            self.set_note(tools, "Выберите трек");
             return;
         };
         let body = if !item.listen_ref.is_empty() {
@@ -153,7 +188,7 @@ impl State {
             let title = tools.get_lyrics_query_title().to_string();
             let artist = tools.get_lyrics_query_artist().to_string();
             if title.trim().is_empty() || artist.trim().is_empty() {
-                tools.set_lyrics_note("Для локального файла укажите исполнителя и название".into());
+                self.set_note(tools, "Для локального файла укажите исполнителя и название в «Настройки → Текст песни»");
                 return;
             }
             let duration = if item.duration_s > 0 { f64::from(item.duration_s) }
@@ -181,7 +216,7 @@ impl State {
             && reply.lines.windows(2).all(|pair| pair[0].time_s < pair[1].time_s)
         ));
         if !valid {
-            tools.set_lyrics_note("Текст недоступен: неверные временные метки".into());
+            self.set_note(tools, "Текст недоступен: неверные временные метки");
             return;
         }
         if !synced { for line in &mut reply.lines { line.time_s = None; } }
@@ -195,8 +230,8 @@ impl State {
             text: line.text.as_str().into(), timed: line.time_s.is_some(),
         }).collect::<Vec<_>>();
         *self.lines.borrow_mut() = reply.lines;
-        tools.set_lyrics_lines(ModelRc::new(VecModel::from(rows)));
-        tools.set_lyrics_note(note.into());
+        self.set_lines(tools, rows);
+        self.set_note(tools, note);
     }
 }
 

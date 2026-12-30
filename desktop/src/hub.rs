@@ -862,6 +862,7 @@ pub struct WaveLive {
     pub origin: String,
     pub pending: Vec<Value>,
     pub asking: bool,
+    pub retuning: bool, // A newer mood is waiting for the current request or the sliders to settle.
     pub preferences: Value,
     pub notice: String,
     pub retry_at: Option<std::time::Instant>,
@@ -967,12 +968,15 @@ pub fn parse_wave(value: &Value) -> WaveBatch {
 }
 
 pub fn neutral_preferences() -> Value {
-    serde_json::json!({"energy": "any", "vocals": "any", "discovery": "balanced"})
+    serde_json::json!({"energy": "any", "vocals": "any", "discovery": "balanced", "diversity": "balanced"})
 }
 
 fn wave_notice(value: &Value, title: &str, availability: &str) -> String {
     let p = &value["preparation"];
-    format!("{title}{availability}. Полные записи: готово {}, ожидают {}, недоступны {}. {}",
+    let compatibility = if value["preferences"]["diversity"].is_null() {
+        " Обновите Хаб, чтобы управлять разнообразием."
+    } else { "" };
+    format!("{title}{availability}. Полные записи: готово {}, ожидают {}, недоступны {}. {}{compatibility}",
         p["ready"].as_u64().unwrap_or(0), p["pending"].as_u64().unwrap_or(0),
         p["unavailable"].as_u64().unwrap_or(0), value["preferences_status"].as_str().unwrap_or(""))
 }
@@ -1337,6 +1341,7 @@ mod tests {
         assert!(batch.pending);
         assert!(batch.notice.contains("готово 2"));
         assert!(batch.notice.contains("Audio model unavailable"));
+        assert!(batch.notice.contains("Обновите Хаб"));
         assert_eq!(parse_wave(&serde_json::json!({})).preferences, neutral_preferences());
     }
 

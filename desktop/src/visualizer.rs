@@ -203,7 +203,7 @@ pub(crate) struct Meter {
 impl Meter {
     /// Called by the transport tick so a hidden window needs no animation timer.
     pub(crate) fn sync_mode(&mut self, ui: &AppWindow, player: &mut Player) -> bool {
-        let mode = if ui.window().is_visible() && !ui.window().is_minimized() {
+        let mode = if !ui.get_music_mode() && ui.window().is_visible() && !ui.window().is_minimized() {
             ui.get_visualizer_mode()
         } else {
             VisualizationMode::Cover

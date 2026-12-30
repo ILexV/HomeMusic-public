@@ -1,6 +1,8 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod album_view;
+mod artwork;
+mod history;
 mod commands;
 mod context_actions;
 mod discography;
@@ -162,6 +164,7 @@ struct HubState {
     mix_control: mix_actions::State,
     mini_position: Cell<Option<(f32, f32)>>,
     normal_position: Cell<Option<(f32, f32)>>,
+    windowed_geometry: Cell<Option<(slint::LogicalPosition, slint::LogicalSize)>>,
     user_name: String,
     pane: Cell<home::Pane>,
     feed: RefCell<hub::HomeFeed>,
@@ -238,6 +241,7 @@ impl HubState {
             mix_control: mix_actions::State::default(),
             mini_position: Cell::new(None),
             normal_position: Cell::new(None),
+            windowed_geometry: Cell::new(None),
             user_name: config.user.clone(),
             pane: Cell::new(home::Pane::Home),
             feed: RefCell::new(hub::HomeFeed::default()),
@@ -400,6 +404,18 @@ fn main() -> Result<(), slint::PlatformError> {
         waves: waves.clone(),
     };
     let explore = ExploreWindow::new()?;
+    artwork::bind(&ui, &tools, &explore, session.is_none_or(|place| place.adaptive_theme));
+    let music_window = ui.as_weak();
+    let music_hub = hub_state.clone();
+    ui.on_toggle_music(move || {
+        let Some(ui) = music_window.upgrade() else { return };
+        let enter = !ui.get_music_mode();
+        // Volume and theme can still change while the window covers the monitor.
+        music_hub.windowed_geometry.set(enter.then(|| window_geometry(&ui)).flatten());
+        ui.set_music_mode(enter);
+        ui.window().set_fullscreen(enter);
+        ui.invoke_refresh_art();
+    });
     context_actions::bind(&ui, &feature_context, &explore);
     let _audio_features = audio_features::bind(&feature_context, &tools);
     let _queue_modes = queue_modes::bind(&feature_context, &tools);
@@ -410,6 +426,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let _smart_playlists = smart_playlists::bind(&feature_context, &tools);
     let remote_playback = remote_playback::bind(&feature_context, &tools);
     let _sound = sound::bind(&feature_context, &tools, remote_playback.clone());
+    let _history = history::bind(&feature_context, &tools, remote_playback.clone());
     let _recordings = recordings::bind(&feature_context, &tools, remote_playback, startup);
     let _connection_settings = connection_settings::bind(&feature_context, &tools);
     let _recommendations = recommendations::bind(&feature_context, &tools);
@@ -1246,6 +1263,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let media_tx_win = media_tx.clone();
     let media = Rc::new(RefCell::new(media_keys::attach(media_tx, None)));
     let ui_tick = ui.as_weak();
+    let settings_tick = tools.as_weak();
     let player_tick = player.clone();
     let queue_tick = queue.clone();
     let config_tick = config.clone();
@@ -1276,7 +1294,7 @@ fn main() -> Result<(), slint::PlatformError> {
             #[cfg(windows)]
             if let Some(ui) = ui_tick.upgrade() {
                 let hwnd = if ui.window().is_visible() { window_hwnd(&ui) } else { None };
-                mini_pin.sync(hwnd, ui.get_mode() == Mode::Mini, mini_pin::explorer::set_pinned);
+                mini_pin.sync(hwnd, ui.get_mode() == Mode::Mini && !ui.get_music_mode(), mini_pin::explorer::set_pinned);
                 if let Some(hwnd) = hwnd.filter(|_| !windows_media_tried) {
                     windows_media_tried = true;
                     *media_tick.borrow_mut() = media_keys::attach(media_tx_win.clone(), Some(hwnd));
@@ -1298,6 +1316,12 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             playback_flow.tick(&playback_context);
             if let Some(ui) = ui_tick.upgrade() {
+                if ui.get_mode() == Mode::Mini {
+                    use slint::winit_030::WinitWindowAccessor;
+                    ui.set_settings_focused(settings_tick.upgrade().is_some_and(|dialog| {
+                        dialog.window().is_visible() && dialog.window().with_winit_window(|w| w.has_focus()).unwrap_or(false)
+                    }));
+                }
                 apply_hub_events(
                     &ui,
                     &hub_tick,
@@ -1460,16 +1484,16 @@ fn save_place(ui: &AppWindow, hub: &HubState) {
     }
 }
 
-fn current_place(ui: &AppWindow, hub: &HubState) -> Option<window_place::Place> {
+fn window_geometry(ui: &AppWindow) -> Option<(slint::LogicalPosition, slint::LogicalSize)> {
     let scale = ui.window().scale_factor();
-    if scale <= 0.0 {
-        return None;
-    }
+    if scale <= 0.0 || ui.window().is_fullscreen() { return None; }
     let pos = ui.window().position().to_logical(scale);
     let size = ui.window().size().to_logical(scale);
-    if size.width < 1.0 || size.height < 1.0 {
-        return None;
-    }
+    (size.width >= 1.0 && size.height >= 1.0).then_some((pos, size))
+}
+
+fn current_place(ui: &AppWindow, hub: &HubState) -> Option<window_place::Place> {
+    let (pos, size) = if ui.get_music_mode() { hub.windowed_geometry.get() } else { window_geometry(ui) }?;
     if ui.get_mode() == Mode::Mini {
         hub.mini_position.set(Some((pos.x, pos.y)));
     } else {
@@ -1486,6 +1510,7 @@ fn current_place(ui: &AppWindow, hub: &HubState) -> Option<window_place::Place> 
         eq_on: Some(ui.get_eq_on()),
         eq_open: Some(ui.get_eq_open()),
         visualizer_mode: ui.get_visualizer_mode(),
+        adaptive_theme: ui.global::<Theme>().get_adaptive(),
         preamp: Some(ui.get_preamp()),
         bands: Some(bands_from_ui(ui)),
         mini_position: hub.mini_position.get(),
@@ -2263,6 +2288,8 @@ fn apply_hub_events(
                 hub.wave.borrow_mut().notice = batch.notice;
                 hub.wave.borrow_mut().retry_at = Some(Instant::now() + Duration::from_secs(3));
                 hub.wave.borrow_mut().exhausted = batch.tracks.is_empty() && !batch.pending;
+                // A live control change superseded this refill while it was in flight.
+                if hub.wave.borrow().retuning { continue; }
                 let at_end = {
                     let queue = queue.borrow();
                     queue.index().map(|index| index + 1 >= queue.items().len()).unwrap_or(false)
@@ -2359,19 +2386,19 @@ fn maybe_extend_wave(hub: &HubState, queue: &queue::Queue) {
     if left > 1 {
         return;
     }
-    let queued: Vec<String> = queue.items()[index + 1..]
-        .iter()
-        .filter(|item| !item.listen_ref.is_empty())
-        .map(|item| item.listen_ref.clone())
-        .collect();
     let (id, played) = {
         let mut wave = hub.wave.borrow_mut();
-        if !wave.on() || wave.asking || wave.exhausted || wave.retry_at.is_some_and(|at| Instant::now() < at) {
+        if !wave.on() || wave.asking || wave.retuning || wave.exhausted || wave.retry_at.is_some_and(|at| Instant::now() < at) {
             return;
         }
         wave.asking = true;
         (wave.id.clone(), std::mem::take(&mut wave.pending))
     };
+    let queued: Vec<String> = queue.items()[index + 1..]
+        .iter()
+        .filter(|item| !item.listen_ref.is_empty())
+        .map(|item| item.listen_ref.clone())
+        .collect();
     let client = Arc::clone(&hub.hub);
     let events = Arc::clone(&hub.events);
     std::thread::spawn(move || match client.wave_next(&id, &played, &queued, None) {
@@ -3167,6 +3194,7 @@ fn clear_track(ui: &AppWindow) {
     ui.set_track_meta(String::new().into());
     ui.set_track_duration(0.0);
     ui.set_has_cover(false);
+    ui.set_cover(slint::Image::default());
     ui.set_queue(slint::ModelRc::from(Rc::new(slint::VecModel::from(Vec::<
         QueueItem,
     >::new(

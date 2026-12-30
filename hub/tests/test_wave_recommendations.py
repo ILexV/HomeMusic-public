@@ -71,6 +71,63 @@ async def test_fake_or_missing_model_never_claims_mood(monkeypatch):
     assert "недоступна" in rt.state.preferences_status
 
 
+def test_diversity_compares_sounds_inside_the_same_familiarity_and_genre_slot():
+    seed, near, middle, far = cand(10), cand(11), cand(12, score=1.1), cand(13)
+    other_genre = cand(14, score=2)
+    unfamiliar = cand(15, score=2)
+    for c in (seed, near, middle, far, other_genre):
+        c.familiar = True
+    for c in (near, middle, far, unfamiliar):
+        c.wave_genres = frozenset({wave.GENRE})
+    other_genre.wave_genres = frozenset({wave.SECOND_GENRE})
+    st = state(near, middle, far, other_genre, unfamiliar)
+    st.preferences["discovery"] = "familiar"
+    vectors = {"dz:10": [1., 0.], "dz:11": [1., 0.], "dz:12": [.6, .8], "dz:13": [0., 1.]}
+
+    def pick():
+        return wave.pick(st, profile(), "normal", vectors, n=2, first=seed, genre_slots=(wave.GENRE,) * 2)
+
+    assert pick() == [seed, middle]
+    st.preferences["diversity"] = "varied"
+    assert pick() == [seed, far]
+    st.preferences["diversity"] = "focused"
+    assert pick() == [seed, near]
+    st.preferences["diversity"] = "balanced"
+    assert pick() == [seed, middle]
+
+
+def test_variety_without_vectors_broadens_sources_but_never_unblocks_an_artist():
+    seed, same, other, blocked = cand(1), cand(2, score=1.1), cand(3), cand(4, score=2)
+    other.gens = blocked.gens = {"charts": 0}
+    p = profile()
+    p.disliked_artists.add(blocked.artist)
+    st = state(same, other, blocked)
+    st.preferences["diversity"] = "varied"
+    assert wave.pick(st, p, "normal", {}, n=2, first=seed) == [seed, other]
+    st.preferences["diversity"] = "focused"
+    assert wave.pick(st, p, "normal", {}, n=2, first=seed) == [seed, same]
+
+
+async def test_diversity_survives_next_preview_and_restart_without_changing_other_sessions(env, monkeypatch):
+    await history(env["admin"])
+    fake_sources(monkeypatch, [tr(5000 + i) for i in range(30)])
+    c = env["client"]
+    prefs = {"energy": "calm", "vocals": "vocal", "discovery": "new", "diversity": "focused"}
+    body = (await c.post("/api/wave/start", json={"preferences": prefs})).json()
+    assert body["preferences"] == prefs
+    sid = body["session_id"]
+    path = f"/api/wave/{sid}/next"
+    prefs["diversity"] = "varied"
+    assert (await c.post(path, json={"preferences": prefs})).json()["preferences"] == prefs
+    assert (await c.post(path, json={"preferences": {"diversity": "vocal"}})).status_code == 422
+    await wave.reset()
+    assert (await c.post(path, json={})).json()["preferences"] == prefs
+    draft = (await c.post("/api/wave/preview", json={"session_id": sid})).json()
+    assert draft["preferences"] == prefs
+    legacy = (await c.post("/api/wave/start", json={"preferences": {"energy": "calm"}})).json()
+    assert legacy["preferences"]["diversity"] == "balanced"
+
+
 def test_discovery_and_provenance_survive_without_permanent_mutation():
     st = state(*(cand(i, familiar=True) for i in range(10)), *(cand(i + 100) for i in range(10)))
     p = profile()

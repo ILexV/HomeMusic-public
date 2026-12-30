@@ -16,6 +16,7 @@ pub struct Place {
     pub eq_on: Option<bool>,
     pub eq_open: Option<bool>,
     pub visualizer_mode: VisualizationMode,
+    pub adaptive_theme: bool,
     pub preamp: Option<f32>,
     pub bands: Option<[f32; 10]>,
     pub mini_position: Option<(f32, f32)>,
@@ -50,6 +51,7 @@ pub fn same(left: Place, right: Place) -> bool {
         && left.eq_on == right.eq_on
         && left.eq_open == right.eq_open
         && left.visualizer_mode == right.visualizer_mode
+        && left.adaptive_theme == right.adaptive_theme
         && near(left.preamp, right.preamp, 0.05)
         && match (left.bands, right.bands) {
             (Some(left), Some(right)) => left.iter().zip(right).all(|(a, b)| (a - b).abs() < 0.05),
@@ -110,6 +112,9 @@ fn save_at(path: &Path, place: Place) -> std::io::Result<bool> {
             if eq_open { "true" } else { "false" }
         ));
     }
+    if !place.adaptive_theme {
+        body.push_str("adaptive-theme = false\n");
+    }
     match place.visualizer_mode {
         VisualizationMode::Cover => {}
         VisualizationMode::Stereo => body.push_str("visualizer = \"stereo\"\n"),
@@ -145,6 +150,7 @@ pub fn parse(text: &str) -> Option<Place> {
     let mut eq_on = None;
     let mut eq_open = None;
     let mut visualizer_mode = VisualizationMode::Cover;
+    let mut adaptive_theme = true;
     let mut preamp = None;
     let mut bands = None;
     let mut mini_x = None;
@@ -186,6 +192,7 @@ pub fn parse(text: &str) -> Option<Place> {
             }
             "eq" => eq_on = parse_bool(value),
             "eq-open" => eq_open = parse_bool(value),
+            "adaptive-theme" => adaptive_theme = parse_bool(value).unwrap_or(true),
             "visualizer" => visualizer_mode = match value {
                 "spectrum" => VisualizationMode::Spectrum,
                 "scope" => VisualizationMode::Scope,
@@ -213,6 +220,7 @@ pub fn parse(text: &str) -> Option<Place> {
         eq_on,
         eq_open,
         visualizer_mode,
+        adaptive_theme,
         preamp,
         bands,
         mini_position: mini_x.zip(mini_y),
@@ -282,6 +290,7 @@ mod tests {
             eq_on: None,
             eq_open: None,
             visualizer_mode: VisualizationMode::Cover,
+            adaptive_theme: true,
             preamp: None,
             bands: None,
             mini_position: None,
@@ -417,7 +426,7 @@ mod tests {
         let mut place = bare(80.0, 60.0);
         assert!(save_at(&path, place).unwrap());
         assert!(!save_at(&path, place).unwrap());
-        for change in 0..19 {
+        for change in 0..20 {
             match change {
                 0 => place.x = 100.0,
                 1 => place.mode = Some(0),
@@ -437,6 +446,7 @@ mod tests {
                 15 => place.visualizer_mode = VisualizationMode::Waterfall,
                 16 => place.visualizer_mode = VisualizationMode::Vectorscope,
                 17 => place.visualizer_mode = VisualizationMode::Chroma,
+                18 => place.adaptive_theme = false,
                 _ => place.visualizer_mode = VisualizationMode::Cover,
             }
             assert!(save_at(&path, place).unwrap(), "change {change}");

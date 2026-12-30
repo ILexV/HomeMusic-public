@@ -443,10 +443,16 @@ Empty without `pending` means exhausted. A pending explicit seed is retained acr
 with another song; an unavailable full seed returns `409`.
 
 Both start and next accept optional `preferences: {energy: any|calm|energetic, vocals: any|vocal|instrumental,
-discovery: balanced|familiar|new}`. Defaults: `any/any/balanced`. Omitted next preferences preserve the session's
-values. Applying them replaces upcoming tracks only; clients retain the current occurrence and position.
+discovery: balanced|familiar|new, diversity: balanced|focused|varied}`. Defaults: `any/any/balanced/balanced`.
+Omitted next preferences preserve the session's values. Applying them replaces upcoming tracks only;
+clients retain the current occurrence and position.
 Energy/vocals contrast actual audio vectors with text prompts; missing model/vectors are neutral and reported
 in nullable `preferences_status`. Discovery changes the familiar share; permanent taste settings are untouched.
+`diversity` changes the spread within those slots: `focused` favors similar sounds, recent artists and
+recurring recommendation sources; `varied` favors contrast. Without audio vectors the artist and source
+signals still work. Both keep the chosen seed, genre slots, familiarity target and artist spacing.
+`balanced` leaves the previous ordering unchanged. As with the other controls, a preview of an active
+wave inherits the saved value; an older session without the field is balanced.
 The lazy text model has a bounded 20-second preparation window. On CPU, background audio inference releases
 the model between songs, so interactive text controls do not queue behind a multi-minute audio batch;
 GPU audio batching is unchanged.

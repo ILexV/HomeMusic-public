@@ -26,6 +26,7 @@ pub struct SavedPlayback {
 pub struct Store {
     path: PathBuf,
     account: String,
+    pub(super) history: Option<crate::history::Recorder>,
     saved_revision: Option<u64>,
     current_token: Option<u64>,
     position_s: f32,
@@ -46,6 +47,7 @@ impl Store {
         Self {
             path,
             account: account_key(config),
+            history: None,
             saved_revision: None,
             current_token: None,
             position_s: 0.0,
@@ -92,7 +94,22 @@ impl Store {
         wave: Option<&WaveLive>,
         force: bool,
     ) -> Result<bool, String> {
-        self.record_at(queue, state, album_id, wave, force, Instant::now())
+        let written = self.record_at(queue, state, album_id, wave, force, Instant::now())?;
+        if self.failed_at.is_some() { return Ok(written); }
+        if let Some(history) = &mut self.history {
+            // The first Play after a paused startup can precede the first dirty checkpoint.
+            history.observe(queue, state.phase, self.position_s, written, || {
+                encode(&self.account, queue, self.position_s, album_id, wave)
+            })?;
+        }
+        Ok(written)
+    }
+
+    // A history restore is a new occurrence. If the app closes while its file
+    // is still loading, retain the requested cursor instead of a loading zero.
+    pub(super) fn resume_at(&mut self, queue: &Queue, position: f32) {
+        self.current_token = queue.current_token();
+        self.position_s = usable_position(position, queue.current());
     }
 
     fn record_at(
@@ -144,11 +161,14 @@ impl Store {
         self.saved_phase = state.phase;
         self.last_write = Some(now);
         self.failed_at = None;
+        if let Some(history) = &mut self.history {
+            history.checkpoint(queue.revision(), body);
+        }
         Ok(true)
     }
 }
 
-fn account_key(config: &ServerConfig) -> String {
+pub(super) fn account_key(config: &ServerConfig) -> String {
     use md5::{Digest, Md5};
     let mut hash = Md5::new();
     // Length prefixes make the tuple unambiguous. Never include password or tokens.
@@ -179,7 +199,7 @@ fn same_wave(left: Option<&WaveLive>, right: Option<&WaveLive>) -> bool {
     }
 }
 
-fn usable_position(position: f32, item: Option<&Item>) -> f32 {
+pub(super) fn usable_position(position: f32, item: Option<&Item>) -> f32 {
     let Some(item) = item else { return 0.0 };
     if !position.is_finite() || position < 0.0 {
         return 0.0;
@@ -194,31 +214,54 @@ fn usable_position(position: f32, item: Option<&Item>) -> f32 {
 fn safe_local_path(path: &str) -> bool {
     // Direct network URLs may carry Navidrome tokens or Hub credentials. Library
     // and catalog tracks already have id/listen_ref and do not need these URLs.
-    !path.starts_with("//") && (!path.contains("://") || path.starts_with("file://"))
+    let path = path.trim_start();
+    !path.starts_with("//") && (!path.contains("://") ||
+        (path.starts_with("file:///") && !path.contains(['?', '#']) && !path[8..].contains("://")))
 }
 
-fn encode(
+fn safe_identifiers(item: &Item) -> bool {
+    [&item.id, &item.listen_ref].iter().all(|id| !id.contains("://") && !id.trim_start().starts_with("//"))
+}
+
+pub(super) fn encode_item(item: &Item) -> Result<Value, String> {
+    let path = if safe_local_path(&item.path) {
+        item.path.as_str()
+    } else if !item.id.is_empty() || !item.listen_ref.is_empty() {
+        ""
+    } else {
+        return Err("Прямой сетевой адрес нельзя сохранить в очереди".into());
+    };
+    if !safe_identifiers(item) {
+        return Err("Сетевой адрес нельзя сохранить вместо идентификатора трека".into());
+    }
+    Ok(json!({
+        "id": item.id, "path": path, "listen_ref": item.listen_ref,
+        "title": item.title, "artist": item.artist, "album": item.album,
+        "meta": item.meta, "duration_s": item.duration_s,
+    }))
+}
+
+pub(super) fn decode_item(row: &Value) -> Option<Item> {
+    let text = |key: &str| row.get(key)?.as_str().map(str::to_owned);
+    let item = Item {
+        id: text("id")?, path: text("path")?, listen_ref: text("listen_ref")?,
+        title: text("title")?, artist: text("artist")?, album: text("album")?,
+        meta: text("meta")?, duration_s: u32::try_from(row.get("duration_s")?.as_u64()?).ok()?,
+    };
+    if !safe_local_path(&item.path) || !safe_identifiers(&item) {
+        return None;
+    }
+    Some(item)
+}
+
+pub(super) fn encode(
     account: &str,
     queue: &Queue,
     position_s: f32,
     album_id: &str,
     wave: Option<&WaveLive>,
 ) -> Result<Vec<u8>, String> {
-    let mut items = Vec::with_capacity(queue.items().len());
-    for item in queue.items() {
-        let path = if safe_local_path(&item.path) {
-            item.path.as_str()
-        } else if !item.id.is_empty() || !item.listen_ref.is_empty() {
-            ""
-        } else {
-            return Err("Прямой сетевой адрес нельзя сохранить в очереди".into());
-        };
-        items.push(json!({
-            "id": item.id, "path": path, "listen_ref": item.listen_ref,
-            "title": item.title, "artist": item.artist, "album": item.album,
-            "meta": item.meta, "duration_s": item.duration_s,
-        }));
-    }
+    let items = queue.items().iter().map(encode_item).collect::<Result<Vec<_>, _>>()?;
     serde_json::to_vec(&json!({
         "schema": SCHEMA, "account": account, "name": queue.name(),
         "items": items, "index": queue.index(),
@@ -228,25 +271,13 @@ fn encode(
     })).map_err(|_| "Не удалось подготовить очередь к сохранению".into())
 }
 
-fn decode(bytes: &[u8], account: &str) -> Option<SavedPlayback> {
+pub(super) fn decode(bytes: &[u8], account: &str) -> Option<SavedPlayback> {
     let value: Value = serde_json::from_slice(bytes).ok()?;
     if value.get("schema")?.as_u64()? != SCHEMA || value.get("account")?.as_str()? != account {
         return None;
     }
     let rows = value.get("items")?.as_array()?;
-    let mut items = Vec::with_capacity(rows.len());
-    for row in rows {
-        let text = |key: &str| row.get(key)?.as_str().map(str::to_owned);
-        let item = Item {
-            id: text("id")?, path: text("path")?, listen_ref: text("listen_ref")?,
-            title: text("title")?, artist: text("artist")?, album: text("album")?,
-            meta: text("meta")?, duration_s: u32::try_from(row.get("duration_s")?.as_u64()?).ok()?,
-        };
-        if !safe_local_path(&item.path) {
-            return None;
-        }
-        items.push(item);
-    }
+    let items = rows.iter().map(decode_item).collect::<Option<Vec<_>>>()?;
     let mut queue = Queue::from_tracks(value.get("name")?.as_str()?, items);
     let index = value.get("index")?;
     if !index.is_null() {
@@ -285,6 +316,10 @@ fn decode(bytes: &[u8], account: &str) -> Option<SavedPlayback> {
 }
 
 pub(crate) fn atomic_write(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    atomic_write_parts(path, &[body])
+}
+
+pub(super) fn atomic_write_parts(path: &Path, parts: &[&[u8]]) -> std::io::Result<()> {
     static SERIAL: AtomicU64 = AtomicU64::new(1);
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
@@ -300,7 +335,7 @@ pub(crate) fn atomic_write(path: &Path, body: &[u8]) -> std::io::Result<()> {
     }
     let mut file = options.open(&temporary)?;
     let result = (|| {
-        file.write_all(body)?;
+        for part in parts { file.write_all(part)?; }
         file.sync_all()?;
         drop(file);
         fs::rename(&temporary, path)?;
@@ -525,6 +560,22 @@ mod tests {
         assert_eq!(restored.position_s, 23.5);
         assert_eq!(restored.album_id, "album-2");
         assert!(same_wave(restored.wave.as_ref(), Some(&wave)));
+    }
+
+    #[test]
+    fn history_restore_keeps_position_during_loading_and_rejects_url_references() {
+        let fixture = Fixture::new();
+        let config = config();
+        let mut store = fixture.store(&config);
+        let queue = queue();
+        store.resume_at(&queue, 21.25);
+        store.record(&queue, &state(PlaybackPhase::Loading, 0.0), "", None, true).unwrap();
+        assert_eq!(fixture.store(&config).load().unwrap().unwrap().position_s, 21.25);
+        let mut item = Item::file("", "External");
+        item.listen_ref = "https://user:password@example.org/listen".into();
+        assert!(encode_item(&item).is_err());
+        assert!(encode_item(&Item::file("file://user:password@example.org/music", "URL")).is_err());
+        assert!(encode_item(&Item::file("file:///music/my%20song.flac", "Local")).is_ok());
     }
 
     #[test]

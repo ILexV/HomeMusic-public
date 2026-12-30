@@ -1,4 +1,5 @@
 //! Account-scoped recommendation tools. All HTTP runs on workers; only replies touch Slint.
+mod mood;
 mod preview;
 mod releases;
 
@@ -17,7 +18,7 @@ enum Job {
     Pause, Undo,
     Prune { generation: u64, rows: Vec<u64> },
     Explain { target: String },
-    Wave { session: String, instance: u64, played: Vec<Value> },
+    Wave { session: String, instance: u64, current: Option<u64>, played: Vec<Value> },
     Download { ticket: u64 },
     Seen,
     ArtistSearch { generation: u64 },
@@ -38,6 +39,7 @@ pub(crate) struct State {
     policy_generation: Cell<u64>,
     artist_target: RefCell<String>,
     starting: Cell<bool>,
+    mood: RefCell<mood::Editor>,
     preview: RefCell<Option<preview::Draft>>,
     notices: RefCell<releases::Notices>,
     recording: RefCell<Option<(u64, String)>>,
@@ -49,7 +51,7 @@ pub(crate) fn bind(ctx: &Context, tools: &ToolsWindow) -> Rc<State> {
         tx, rx, requests: Cell::new(0), revision: Cell::new(0), selected: RefCell::new(Vec::new()), active: Cell::new(false),
         view_generation: Cell::new(0), policy_refresh: Cell::new(None), policy_generation: Cell::new(0),
         artist_target: RefCell::default(), displayed_current: Cell::new(None), starting: Cell::new(false),
-        preview: RefCell::default(), notices: RefCell::default(), recording: RefCell::new(None) });
+        mood: RefCell::default(), preview: RefCell::default(), notices: RefCell::default(), recording: RefCell::new(None) });
     let weak = Rc::downgrade(&state);
     tools.on_recommendations_preview_wave(move || { if let Some(s) = weak.upgrade() { s.preview_wave(); } });
     let weak = Rc::downgrade(&state);
@@ -158,7 +160,11 @@ impl State {
         if !matches!(&job, Job::Claim) {
             self.requests.set(self.requests.get() + 1);
             if let Some(t) = self.tools.upgrade() { t.set_recommendations_busy(true); }
-            if !matches!(&job, Job::Prune { .. }) { self.status("Загрузка…"); }
+            match &job {
+                Job::Prune { .. } => {},
+                Job::Wave { .. } => self.status("Обновляем следующие песни…"),
+                _ => self.status("Загрузка…"),
+            }
         }
         let client = self.ctx.hub.hub.clone();
         let tx = self.tx.clone();
@@ -194,45 +200,13 @@ impl State {
         }
         else { self.status(""); }
     }
-    fn preferences(t: &ToolsWindow) -> Value {
-        json!({"energy": (["any", "calm", "energetic"][t.get_recommendations_energy().clamp(0, 2) as usize]),
-            "vocals": (["any", "vocal", "instrumental"][t.get_recommendations_vocals().clamp(0, 2) as usize]),
-            "discovery": (["balanced", "familiar", "new"][t.get_recommendations_discovery().clamp(0, 2) as usize])})
-    }
     fn start_wave(&self) {
         let (Some(t), Some(ui)) = (self.tools.upgrade(), self.ctx.ui.upgrade()) else { return };
         if self.ctx.hub.wave_busy.get() || self.ctx.hub.wave.borrow().asking { self.status("Дождитесь ответа текущей волны"); return; }
         *self.ctx.hub.wave_start_preferences.borrow_mut() = Self::preferences(&t);
         crate::begin_wave(&ui, &self.ctx.hub, None, "home_card");
-        t.set_recommendations_energy(0); t.set_recommendations_vocals(0); t.set_recommendations_discovery(0);
         self.status("Подготовка полных записей новой волны…");
         self.starting.set(true);
-    }
-    fn load_wave(&self) {
-        let Some(t) = self.tools.upgrade() else { return };
-        let wave = self.ctx.hub.wave.borrow();
-        let p = &wave.preferences;
-        t.set_recommendations_energy(match p["energy"].as_str() { Some("calm") => 1, Some("energetic") => 2, _ => 0 });
-        t.set_recommendations_vocals(match p["vocals"].as_str() { Some("vocal") => 1, Some("instrumental") => 2, _ => 0 });
-        t.set_recommendations_discovery(match p["discovery"].as_str() { Some("familiar") => 1, Some("new") => 2, _ => 0 });
-    }
-    fn apply_wave(&self) {
-        let Some(t) = self.tools.upgrade() else { return };
-        self.apply_preferences(Self::preferences(&t));
-    }
-    fn apply_preferences(&self, preferences: Value) {
-        let mut wave = self.ctx.hub.wave.borrow_mut();
-        if !wave.on() { self.status("Нет активной волны"); return; }
-        if wave.asking || self.ctx.hub.wave_busy.get() { self.status("Дождитесь подготовки следующей партии"); return; }
-        let session = wave.id.clone();
-        wave.asking = true;
-        let played = std::mem::take(&mut wave.pending);
-        drop(wave);
-        let q = self.ctx.queue.borrow();
-        let queued: Vec<_> = q.items().iter().skip(q.index().map_or(0, |i| i + 1))
-            .filter(|item| !item.listen_ref.is_empty()).map(|item| item.listen_ref.clone()).collect();
-        let body = json!({"played": &played, "queued": queued, "preferences": preferences});
-        self.request(Job::Wave { session: session.clone(), instance: q.instance(), played }, "POST", format!("/api/wave/{}/next", encode(&session)), Some(body));
     }
     fn target(&self) -> Option<(String, crate::queue::Item, String)> {
         let t = self.tools.upgrade()?;
@@ -333,15 +307,7 @@ impl State {
             self.starting.set(false);
             self.status(&self.ctx.hub.hub_note.borrow());
         }
-        if let Some(instance) = self.policy_refresh.get() {
-            if instance != self.ctx.queue.borrow().instance() || !self.ctx.hub.wave.borrow().on() {
-                self.policy_refresh.set(None);
-            } else if !self.ctx.hub.wave.borrow().asking && !self.ctx.hub.wave_busy.get() {
-                self.policy_refresh.set(None);
-                let preferences = self.ctx.hub.wave.borrow().preferences.clone();
-                self.apply_preferences(preferences);
-            }
-        }
+        self.poll_mood();
         let q = self.ctx.queue.borrow();
         if self.revision.replace(q.revision()) != q.revision() {
             self.displayed_current.set(q.current_token());
@@ -373,7 +339,7 @@ impl State {
             self.apply(reply, &t);
         }
         self.poll_preview(&t, active && t.get_recommendations_page() == 0);
-        t.set_recommendations_busy(self.requests.get() != 0 || self.ctx.hub.wave_busy.get());
+        t.set_recommendations_busy(self.requests.get() != 0 || self.ctx.hub.wave_busy.get() || self.mood.borrow().waiting());
     }
     fn apply(&self, reply: Reply, t: &ToolsWindow) {
         match reply.job {
@@ -486,32 +452,55 @@ impl State {
                     }
                 }
             }
-            Job::Wave { session, instance, played } => {
-                if self.ctx.hub.wave.borrow().id != session { return; }
+            Job::Wave { session, instance, current, mut played } => {
+                if self.ctx.hub.wave.borrow().id != session || self.ctx.queue.borrow().instance() != instance { return; }
                 self.ctx.hub.wave.borrow_mut().asking = false;
-                if self.ctx.queue.borrow().instance() != instance { return; }
-                match reply.result {
+                match reply.result.and_then(|value| {
+                    let batch = hub::parse_wave(&value);
+                    if batch.session_id == session { Ok(batch) }
+                    else { Err("Сервер вернул другую сессию; очередь не изменена".into()) }
+                }) {
                     Err(error) => {
-                        self.ctx.hub.wave.borrow_mut().pending.extend(played);
-                        self.status(&error);
+                        let mut wave = self.ctx.hub.wave.borrow_mut();
+                        played.append(&mut wave.pending);
+                        wave.pending = played;
+                        if !self.mood.borrow().waiting() { self.status(&error); }
                     },
-                    Ok(value) => {
-                        let batch = hub::parse_wave(&value);
-                        if batch.session_id != session { self.status("Сервер вернул другую сессию; очередь не изменена"); return; }
+                    Ok(batch) => {
+                        if self.mood.borrow_mut().superseded(&batch.preferences) { return; }
+                        if self.ctx.queue.borrow().current_token() != current || self.policy_refresh.get() == Some(instance) {
+                            // The old anchor or policy is stale. Include new playback events before replacing any rows.
+                            self.mood.borrow_mut().schedule(batch.preferences);
+                            self.ctx.hub.wave.borrow_mut().retuning = true;
+                            return;
+                        }
+                        let unsupported = batch.preferences.get("diversity").is_none();
                         {
                             let mut wave = self.ctx.hub.wave.borrow_mut();
                             wave.preferences = batch.preferences; wave.notice = batch.notice;
+                            wave.retuning = false;
                             wave.exhausted = batch.tracks.is_empty() && !batch.pending;
                             wave.retry_at = Some(std::time::Instant::now() + Duration::from_secs(3));
                         }
-                        {
+                        let at_end = {
                             let mut q = self.ctx.queue.borrow_mut();
+                            let at_end = q.index().is_some_and(|i| i + 1 == q.items().len());
                             replace_upcoming(&mut q);
-                        }
+                            at_end
+                        };
                         crate::append_playables(&self.ctx.queue, &batch.tracks);
                         self.ctx.refresh_queue();
+                        if at_end && self.ctx.player.borrow().snapshot().phase == crate::player::PlaybackPhase::Ended {
+                            let moved = {
+                                let mut q = self.ctx.queue.borrow_mut();
+                                q.index().is_some_and(|i| i + 1 < q.items().len()) && q.next()
+                            };
+                            if moved { self.ctx.play_current(crate::queue::Start::Auto); }
+                        }
                         if let Some(ui) = self.ctx.ui.upgrade() { crate::record_playback(&ui, &self.ctx.hub, &self.ctx.queue.borrow(), &self.ctx.player.borrow().snapshot(), true); }
-                        self.status(if !batch.tracks.is_empty() {
+                        self.status(if unsupported {
+                            "Этот Хаб не поддерживает настройку разнообразия."
+                        } else if !batch.tracks.is_empty() {
                             "Настройки применены к следующим песням; текущая не перезапущена."
                         } else if batch.pending {
                             "Настройки применены. Полные записи ещё готовятся; текущая песня сохранена."
@@ -714,8 +703,12 @@ mod tests {
     fn reranking_preserves_current_occurrence_and_history() {
         let mut q = crate::queue::Queue::from_tracks("wave", vec![crate::queue::Item::file("a", "A"), crate::queue::Item::file("b", "B"), crate::queue::Item::file("c", "C")]);
         q.select(1); let token = q.current_token(); let instance = q.instance();
+        q.insert_next(crate::queue::Item::file("d", "Вручную"));
+        q.set_source(2..3, "search");
+        let manual = q.row_token(2);
         replace_upcoming(&mut q);
         assert_eq!(q.current_token(), token); assert_eq!(q.instance(), instance);
-        assert_eq!(q.index(), Some(1)); assert_eq!(q.items().len(), 2); assert_eq!(q.current().unwrap().title, "B");
+        assert_eq!(q.index(), Some(1)); assert_eq!(q.items().len(), 3); assert_eq!(q.current().unwrap().title, "B");
+        assert_eq!(q.row_token(2), manual);
     }
 }

@@ -2,7 +2,9 @@ import { Large } from "large.slint";
 import { Medium } from "medium.slint";
 import { Mini } from "mini.slint";
 import { Equalizer, ModeSwitch, NowPlayingArt, StereoLevels, Theme, TitleButton, VisualizationMode } from "theme.slint";
-export { VisualizationMode }
+export { VisualizationMode, Theme }
+export { ListeningHistory, HistoryRow } from "history.slint";
+import { MusicView } from "music-view.slint";
 
 export { ItemActions, TrackList, TrackPlacement } from "item-menus.slint";
 import { AlbumItem, AlbumSections, ArtistItem, CatalogHit, HomeRow, HomeSection, QueueItem } from "types.slint";
@@ -37,8 +39,9 @@ export component AppWindow inherits Window {
     background: Theme.bg;
     default-font-size: 14px;
     no-frame: true;
-    always-on-top: root.mode == Mode.mini;
-    resize-border-width: 6px;
+    in property <bool> settings-focused;
+    always-on-top: root.mode == Mode.mini && !root.music-mode && !root.settings-focused;
+    resize-border-width: root.music-mode ? 0px : 6px;
     forward-focus: keys;
     min-width: root.mode == Mode.mini ? 520px : (root.mode == Mode.medium ? 420px : 1000px);
     min-height: root.layout-min-height;
@@ -56,6 +59,19 @@ export component AppWindow inherits Window {
     in-out property <string> error;
     in-out property <image> cover;
     in-out property <bool> has-cover: false;
+    in-out property <bool> music-mode;
+    in property <image> backdrop;
+    in property <[LyricLine]> lyrics-lines;
+    in property <int> lyrics-active: -1;
+    in property <string> lyrics-note: "Выберите трек";
+    callback lyrics-seek(int);
+    callback refresh-lyrics();
+    changed track-title => { if root.music-mode { root.refresh-lyrics(); } }
+    changed track-artist => { if root.music-mode { root.refresh-lyrics(); } }
+    callback toggle-music();
+    callback refresh-art();
+    changed cover => { root.refresh-art(); }
+    changed music-mode => { keys.focus(); }
     in-out property <VisualizationMode> visualizer-mode: VisualizationMode.cover;
     in-out property <[float]> spectrum-levels: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     in-out property <[float]> scope-samples;
@@ -185,6 +201,13 @@ export component AppWindow inherits Window {
     callback open-tools();
 
     function player-key(event: KeyEvent) -> EventResult {
+        if event.text == Key.F11 || (event.text == Key.Escape && root.music-mode) {
+            if !event.repeat {
+                if root.visualizer-expanded { expanded-view.close(); }
+                root.toggle-music();
+            }
+            return accept;
+        }
         return root.shortcut(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta)
             ? EventResult.accept : EventResult.reject;
     }
@@ -301,6 +324,7 @@ export component AppWindow inherits Window {
         key-pressed(event) => { return root.player-key(event); }
 
         Rectangle {
+            visible: !root.music-mode;
             width: 100%;
             height: 100%;
             background: Theme.bg;
@@ -380,6 +404,7 @@ export component AppWindow inherits Window {
                                 }
                                 TitleButton { glyph: "×"; tip: "Скрыть уведомление"; clicked => { root.release-notice-action(false); } }
                             }
+                            TitleButton { icon: "fullscreen"; tip: "На весь экран с текстом (F11)"; clicked => { root.toggle-music(); } }
                             TitleButton { icon: "settings"; tip: "Настройки плеера и подключение"; clicked => { root.open-tools(); } }
                             ModeSwitch {
                                 mode: root.mode-index;
@@ -673,6 +698,32 @@ export component AppWindow inherits Window {
                     apply-preset(index) => { root.apply-eq-preset(index); }
                 }
             }
+        }
+        if root.music-mode : MusicView {
+            cover: root.cover;
+            has-cover: root.has-cover;
+            backdrop: root.backdrop;
+            track-title: root.track-title;
+            track-artist: root.track-artist;
+            track-album: root.track-album;
+            lines: root.lyrics-lines;
+            active: root.lyrics-active;
+            note: root.lyrics-note;
+            playing: root.playing;
+            playback-message: root.playback-message;
+            time-label: root.time-label;
+            duration-label: root.duration-label;
+            position: root.position;
+            duration: root.duration;
+            seek-enabled: root.seek-enabled;
+            volume: root.volume;
+            close => { root.toggle-music(); }
+            seek-line(index) => { root.lyrics-seek(index); }
+            seek(ratio) => { root.seek(ratio); }
+            play-pause => { root.play-pause(); }
+            prev => { root.prev(); }
+            next => { root.next(); }
+            set-volume(value) => { root.set-volume(value); }
         }
     }
 }

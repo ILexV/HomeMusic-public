@@ -1,13 +1,42 @@
-import { Button, ComboBox, CheckBox, LineEdit } from "std-widgets.slint";
+import { Button, ComboBox, CheckBox, LineEdit, Slider } from "std-widgets.slint";
 import { Theme, ScrollPort } from "theme.slint";
 
 export struct RecommendationRow { key: string, title: string, detail: string, flag: bool }
 
+component MoodSlider inherits VerticalLayout {
+    in property <string> title;
+    in property <string> low;
+    in property <string> high;
+    in property <string> neutral: "Баланс";
+    in-out property <float> level: 1;
+    callback adjusted();
+    spacing: 2px;
+    caption := Text {
+        text: root.title + ": " + (round(root.level) == 0 ? root.low : round(root.level) == 2 ? root.high : root.neutral);
+        color: Theme.text;
+    }
+    Slider {
+        accessible-label: caption.text;
+        minimum: 0; maximum: 2; step: 1;
+        value <=> root.level;
+        changed(value) => { root.adjusted(); }
+    }
+    HorizontalLayout {
+        Text { text: root.low; color: Theme.muted; font-size: 13px; }
+        Text { text: root.high; color: Theme.muted; font-size: 13px; horizontal-alignment: right; }
+    }
+}
+
 export component RecommendationsPanel inherits Rectangle {
     in-out property <int> page: 0;
-    in-out property <int> energy;
+    in-out property <float> energy: 1;
     in-out property <int> vocals;
-    in-out property <int> discovery;
+    in-out property <float> discovery: 1;
+    in-out property <float> diversity: 1;
+    private property <bool> live: true;
+    function mood-changed() {
+        if root.live && root.wave-active { root.apply-wave(); }
+    }
     in-out property <int> days: 1;
     in-out property <int> period;
     in-out property <bool> unseen;
@@ -92,23 +121,59 @@ export component RecommendationsPanel inherits Rectangle {
             ScrollPort {
                 VerticalLayout {
                     spacing: 10px;
-                    Button { text: "Другой вариант · F5"; enabled: !root.busy; clicked => { root.preview-wave(); } }
+                    Text { text: "Настроение волны"; color: Theme.text; font-size: 17px; }
                     Text {
-                        text: root.wave-active ? "Посмотрите другие песни с настройками текущей волны, не меняя очередь." : "Посмотрите песни до запуска волны с выбранными ниже настройками.";
+                        text: root.wave-active ? "Меняются только следующие песни. Текущая продолжит играть с того же места." : "Выберите настроение для новой волны. Настройки не меняют ваш музыкальный вкус.";
                         color: Theme.muted; wrap: word-wrap;
                     }
-                    Text { text: "Настроение сессии (не меняет постоянный вкус)"; color: Theme.text; wrap: word-wrap; }
-                    ComboBox { model: ["Любая энергия", "Спокойнее", "Энергичнее"]; current-index <=> root.energy; }
-                    ComboBox { model: ["Любой вокал", "С вокалом", "Инструментальное"]; current-index <=> root.vocals; }
-                    ComboBox { model: ["Баланс знакомого и нового", "Больше знакомого", "Больше открытий"]; current-index <=> root.discovery; }
+                    if root.wave-active : CheckBox {
+                        text: "Сразу применять к текущей волне";
+                        checked <=> root.live;
+                        toggled => { root.mood-changed(); }
+                    }
+                    MoodSlider {
+                        title: "Энергия"; low: "Спокойнее"; high: "Энергичнее"; neutral: "Любая";
+                        level <=> root.energy;
+                        adjusted => { root.mood-changed(); }
+                    }
+                    MoodSlider {
+                        title: "Знакомость"; low: "Больше открытий"; high: "Больше знакомого";
+                        level <=> root.discovery;
+                        adjusted => { root.mood-changed(); }
+                    }
+                    MoodSlider {
+                        title: "Разнообразие"; low: "Похожие песни"; high: "Больше контрастов";
+                        level <=> root.diversity;
+                        adjusted => { root.mood-changed(); }
+                    }
+                    ComboBox {
+                        accessible-label: "Вокал";
+                        model: ["Любой вокал", "С вокалом", "Инструментальное"];
+                        current-index <=> root.vocals;
+                        selected(value) => { root.mood-changed(); }
+                    }
                     HorizontalLayout {
                         spacing: 6px;
                         Button { text: "Новая волна"; enabled: !root.busy; clicked => { root.start-wave(); } }
                         Button { text: "Применить к текущей"; enabled: !root.busy && root.wave-active; clicked => { root.apply-wave(); } }
                     }
-                    Button { text: "Показать настройки текущей волны"; enabled: root.wave-active; clicked => { root.load-wave(); } }
-                    Text { text: "Текущая песня не перезапускается. Новая волна по умолчанию нейтральна; здесь можно явно выбрать настройки перед запуском."; color: Theme.dim; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Button {
+                            text: "Нейтрально";
+                            clicked => {
+                                root.energy = 1; root.discovery = 1; root.diversity = 1; root.vocals = 0;
+                                root.mood-changed();
+                            }
+                        }
+                        Button { text: "Показать настройки текущей волны"; enabled: root.wave-active && !root.busy; clicked => { root.load-wave(); } }
+                    }
                     Text { text: root.wave-status; color: Theme.muted; wrap: word-wrap; }
+                    Button { text: "Другой вариант · F5"; enabled: !root.busy; clicked => { root.preview-wave(); } }
+                    Text {
+                        text: root.wave-active ? "Посмотрите другие песни с настройками текущей волны, не меняя очередь." : "Посмотрите песни до запуска волны с выбранными настройками.";
+                        color: Theme.dim; wrap: word-wrap;
+                    }
                     Text { text: "Песня для действий"; color: Theme.text; }
                     ComboBox { model: root.targets; current-index <=> root.target; selected(value) => { root.target-changed(); } }
                     Button { text: "Исключить из рекомендаций"; clicked => { root.page = 2; root.refresh(); } }

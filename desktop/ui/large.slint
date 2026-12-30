@@ -546,7 +546,7 @@ export component Large inherits Rectangle {
                         if root.home-notice != "" : Text { text: root.home-notice; color: Theme.orange; font-size: 12px; wrap: word-wrap; }
                         for row in root.home-rows : Rectangle {
                             height: row.kind == "section" ? 36px : (row.kind == "note" ? max(32px, detail-text.preferred-height + 16px) : (row.kind == "mode" || row.kind == "taste" || row.detail != "" ? 48px : 36px));
-                            background: row.accent ? #e8872a18 : (home-touch.has-hover && home-touch.enabled ? Theme.raised : transparent);
+                            background: row.accent ? Theme.orange.with-alpha(9%) : (home-touch.has-hover && home-touch.enabled ? Theme.raised : transparent);
                             border-radius: 4px;
                             HorizontalLayout {
                                 padding: 10px;

@@ -33,6 +33,7 @@ from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from itertools import islice
 from typing import Any
 
 from sqlalchemy import func, or_, select, update
@@ -644,6 +645,32 @@ def _genre_slots(first_percent: int, started: int) -> tuple[str, ...]:
                  for i in range(started, started + BATCH))
 
 
+def _spread_pick(best: build.Cand, choices: list[build.Cand], out: list[build.Cand], st: State,
+                 vectors: dict[str, list[float]], values: dict[int, float], discover: bool) -> build.Cand:
+    """Re-rank close alternatives inside the chosen slot, never changing its quota or eligibility."""
+    direction = 1 if st.preferences["diversity"] == "focused" else -1
+    # Compare to the closest sound, not just the last song: A-B-A is not a varied batch.
+    anchors = [vectors[c.key] for c in out if c.key in vectors]
+    if st.played and st.played[-1].key in vectors:
+        anchors.append(vectors[st.played[-1].key])
+    artists = {x.artist for x in st.played[-2 * ARTIST_GAP:]}
+    sources = Counter(c.generator for c in out)
+
+    def score(c: build.Cand) -> float:
+        # A missing vector is not proof of dissimilarity. Generator concentration and recent
+        # artists remain useful even with no audio model, without relaxing the artist gap.
+        proximity = 0.4 * (c.artist in artists)
+        if out:
+            proximity += 0.4 * sources[c.generator] / len(out)
+        if anchors and (vec := vectors.get(c.key)):
+            proximity += max(build._cos(vec, a) for a in anchors) - 0.5
+        return values[id(c)] + direction * proximity
+
+    # Limit pairwise vector work even for a very large radio pool. Ties keep the original rank.
+    alternatives = (c for c in choices if c.familiar == best.familiar and (not discover or c.novelty == best.novelty))
+    return max(islice(alternatives, PREPARE_POOL), key=score, default=best)
+
+
 def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: int = BATCH,
          queued: set[str] = frozenset(), first: build.Cand | None = None,
          values: dict[str, float] | None = None, eligible: set[str] | None = None,
@@ -661,6 +688,7 @@ def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: i
         values.update((c.track.ref, vals[id(c)]) for c in pool)
     ranked = sorted(pool, key=lambda c: -vals[id(c)])
     share = _familiar_share(st, mode)
+    adjust_spread = st.preferences.get("diversity", "balanced") != "balanced"
     out: list[build.Cand] = [first] if first is not None else []
     recent = [x.artist for x in st.played]
     while len(out) < n and ranked:
@@ -685,6 +713,8 @@ def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: i
             if {c.novelty for c in batch if c.novelty in build.DISCOVERIES} == {best.novelty}:
                 spaced = ok or (c for c in ranked if not seq or c.artist != seq[-1])
                 best = next((c for c in spaced if c.novelty in build.DISCOVERIES and c.novelty != best.novelty), best)
+        if adjust_spread and ok and (out or st.played):
+            best = _spread_pick(best, ok, out, st, vectors, vals, share == build.MODES["discover"])
         ranked.remove(best)
         out.append(best)
     if share == build.MODES["discover"] and known_artist_share is not None and ranked:
@@ -731,13 +761,19 @@ async def _vectors(rt: Runtime) -> dict[str, list[float]]:
     """Vectors of the best candidates and of the session's likes and skips (asked once, missing ones again a minute
     later)."""
     st = rt.state
+    spread = st.preferences.get("diversity", "balanced") != "balanced"
+    if st.taste_model != "v2" and (not embedder.configured() or not (st.pos or st.neg or spread)):
+        return rt.vectors
+    anchors = [*st.pos, *st.neg]
+    if spread and st.played:
+        anchors.append(st.played[-1].key)
     if st.taste_model == "v2":
         from app.mixes import heard_audio
         from app.mixes.taste_select import geometry_scores
         p = rt.profile
         assert isinstance(p, V2Profile)
         candidates = [*st.out.values(), *st.pool.values()]
-        rt.vectors = await geometry_scores(p, candidates, [*st.pos, *st.neg])
+        rt.vectors = await geometry_scores(p, candidates, anchors)
         st.space = {"model": p.geometry.model, "space_id": p.geometry.space_id,
                     "dim": p.geometry.dim} if p.geometry else None
         for c in candidates:
@@ -769,11 +805,9 @@ async def _vectors(rt: Runtime) -> dict[str, list[float]]:
                 except embedder.EmbedderDown:
                     pass
         return rt.vectors
-    if not embedder.configured() or not (st.pos or st.neg):
-        return rt.vectors
     best = sorted([*st.out.values(), *st.pool.values()], key=lambda c: -c.score)[:VECTORS_TOP]
     now = time.monotonic()
-    keys = [k for k in dict.fromkeys([*st.pos, *st.neg, *(c.key for c in best)])
+    keys = [k for k in dict.fromkeys([*anchors, *(c.key for c in best)])
             if k not in rt.vectors and rt.asked.get(k, 0) < now - ASK_AGAIN_S]
     if keys:
         try:

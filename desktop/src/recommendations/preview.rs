@@ -96,7 +96,7 @@ impl State {
         if crate::show_centered(&ui, &t).is_err() { return; }
         if !self.active.replace(true) { self.refresh(); }
         let hub = &self.ctx.hub;
-        if hub.wave_busy.get() || ui.get_queue_busy() {
+        if hub.wave_busy.get() || hub.wave.borrow().asking || self.mood.borrow().waiting() || ui.get_queue_busy() {
             self.status("Дождитесь загрузки очереди и нажмите F5 ещё раз.");
             return;
         }

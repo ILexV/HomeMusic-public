@@ -1,4 +1,5 @@
-import { Button, Palette } from "std-widgets.slint";
+import { Button, CheckBox, Palette } from "std-widgets.slint";
+import { HistoryPanel } from "history.slint";
 import { Theme, ScrollPort } from "theme.slint";
 import { AudioPanel } from "audio.slint";
 import { ModesPanel, ModeRecommendation } from "modes.slint";
@@ -24,6 +25,7 @@ export component ToolsWindow inherits Window {
     min-width: 760px;
     min-height: 560px;
     in-out property <int> active-panel: 0;
+    callback change-theme(bool);
     init => { Palette.color-scheme = ColorScheme.dark; }
     in-out property <float> audio-crossfade: 0;
     in-out property <bool> audio-overlap-album: false;
@@ -141,9 +143,10 @@ export component ToolsWindow inherits Window {
     callback connection-test();
     callback connection-save();
     in-out property <int> recommendations-page;
-    in-out property <int> recommendations-energy;
+    in-out property <float> recommendations-energy: 1;
     in-out property <int> recommendations-vocals;
-    in-out property <int> recommendations-discovery;
+    in-out property <float> recommendations-discovery: 1;
+    in-out property <float> recommendations-diversity: 1;
     in-out property <int> recommendations-days: 1;
     in-out property <int> recommendations-period;
     in-out property <bool> recommendations-unseen;
@@ -196,6 +199,11 @@ export component ToolsWindow inherits Window {
                     padding: 12px;
                     spacing: 5px;
                     Text { text: "Настройки"; color: Theme.text; font-size: 22px; font-weight: 600; }
+                    CheckBox {
+                        text: "Цвет обложки";
+                        checked: Theme.adaptive;
+                        toggled => { root.change-theme(self.checked); }
+                    }
                     for entry in [
                         { panel: 0, group: "Воспроизведение", name: "Звук и переходы" },
                         { panel: 9, group: "", name: "Профили EQ" },
@@ -206,6 +214,7 @@ export component ToolsWindow inherits Window {
                         { panel: 3, group: "", name: "Офлайн-музыка" },
                         { panel: 2, group: "Инструменты", name: "Источник и версии" },
                         { panel: 4, group: "", name: "Текст песни" },
+                        { panel: 10, group: "", name: "История" },
                         { panel: 5, group: "", name: "Умные плейлисты" },
                     ] : VerticalLayout {
                         if entry.group != "" : Text {
@@ -234,6 +243,7 @@ export component ToolsWindow inherits Window {
                 audio-set-normalization(value) => { root.audio-set-normalization(value); }
             }
             if root.active-panel == 9 : SoundPanel {}
+            if root.active-panel == 10 : HistoryPanel {}
             if root.active-panel == 1 : ModesPanel {
                 repeat-mode: root.modes-repeat; shuffle-mode: root.modes-shuffle;
                 smart-enabled: root.modes-smart-enabled; can-smart: root.modes-can-smart;
@@ -328,6 +338,7 @@ export component ToolsWindow inherits Window {
                 energy <=> root.recommendations-energy;
                 vocals <=> root.recommendations-vocals;
                 discovery <=> root.recommendations-discovery;
+                diversity <=> root.recommendations-diversity;
                 days <=> root.recommendations-days;
                 period <=> root.recommendations-period;
                 unseen <=> root.recommendations-unseen;

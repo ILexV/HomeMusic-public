@@ -995,6 +995,7 @@ class WavePreferences(BaseModel):
     energy: Literal["any", "calm", "energetic"] = "any"
     vocals: Literal["any", "vocal", "instrumental"] = "any"
     discovery: Literal["balanced", "familiar", "new"] = "balanced"
+    diversity: Literal["balanced", "focused", "varied"] = "balanced"
 
 
 class WavePreparation(BaseModel):

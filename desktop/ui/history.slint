@@ -1,0 +1,123 @@
+import { Button } from "std-widgets.slint";
+import { Theme, ScrollPort } from "theme.slint";
+
+export struct HistoryRow {
+    date: string,
+    title: string,
+    detail: string,
+}
+
+export global ListeningHistory {
+    in property <[HistoryRow]> rows;
+    in property <string> status;
+    in property <bool> busy;
+    in property <int> pages;
+    in-out property <bool> queues;
+    in-out property <int> day;
+    in-out property <int> page;
+    callback refresh();
+    callback open(int);
+    callback clear();
+}
+
+export component HistoryPanel inherits Rectangle {
+    background: Theme.panel;
+    private property <bool> confirm-clear;
+
+    function show-page(page: int) {
+        root.confirm-clear = false;
+        ListeningHistory.page = page;
+        ListeningHistory.refresh();
+        list.scroll-y = 0px;
+    }
+
+    VerticalLayout {
+        padding: 16px; spacing: 10px;
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "История прослушивания"; color: Theme.text;
+                font-size: 20px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1;
+            }
+            Button {
+                text: "Очистить историю"; enabled: !ListeningHistory.busy && !root.confirm-clear;
+                clicked => { root.confirm-clear = true; }
+            }
+        }
+        if root.confirm-clear : VerticalLayout {
+            spacing: 6px;
+            Text {
+                text: "Удалить все треки и снимки из истории этой учётной записи на этом устройстве? Текущая очередь и данные на сервере не изменятся.";
+                wrap: word-wrap; color: Theme.text;
+            }
+            HorizontalLayout {
+                alignment: start; spacing: 6px;
+                Button { text: "Удалить историю"; clicked => { root.confirm-clear = false; ListeningHistory.clear(); } }
+                Button { text: "Отмена"; clicked => { root.confirm-clear = false; } }
+            }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            for label[i] in ["Треки", "Очереди"] : Button {
+                text: label; checked: ListeningHistory.queues == (i == 1); enabled: !ListeningHistory.busy;
+                clicked => { ListeningHistory.queues = i == 1; root.show-page(0); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            for label[i] in ["Все дни", "Сегодня", "Вчера"] : Button {
+                text: label; checked: ListeningHistory.day == i; enabled: !ListeningHistory.busy;
+                clicked => { ListeningHistory.day = i; root.show-page(0); }
+            }
+        }
+        Text {
+            text: ListeningHistory.queues
+                ? "Снимок заменит текущую очередь и откроется на паузе с сохранённой позиции. Волна останется списком треков."
+                : "На этом устройстве хранится до 500 прослушиваний и 24 снимков очередей. «Играть» откроет трек в отдельной очереди.";
+            color: Theme.muted; wrap: word-wrap; font-size: 13px;
+        }
+        if ListeningHistory.status != "" : Text {
+            text: ListeningHistory.status; color: Theme.orange; wrap: word-wrap; font-size: 13px;
+        }
+        Rectangle {
+            min-height: 80px; vertical-stretch: 1;
+            if ListeningHistory.rows.length == 0 : Text {
+                text: ListeningHistory.day != 0 ? "За этот день записей нет" : ListeningHistory.queues ? "Сохранённых очередей пока нет" : "Включите музыку, чтобы начать историю";
+                color: Theme.muted; horizontal-alignment: center; vertical-alignment: center;
+            }
+            list := ScrollPort {
+                for row[index] in ListeningHistory.rows : Rectangle {
+                    height: 78px;
+                    HorizontalLayout {
+                        padding: 6px; spacing: 8px;
+                        VerticalLayout {
+                            spacing: 3px; horizontal-stretch: 1; alignment: center;
+                            Text { text: row.date; color: Theme.dim; font-size: 12px; overflow: elide; }
+                            Text { text: row.title; color: Theme.text; font-weight: 600; overflow: elide; }
+                            Text { text: row.detail; color: Theme.muted; font-size: 13px; overflow: elide; }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Button {
+                                text: ListeningHistory.queues ? "Восстановить" : "Играть";
+                                enabled: !ListeningHistory.busy && !root.confirm-clear;
+                                clicked => { ListeningHistory.open(index); }
+                            }
+                        }
+                    }
+                    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+                }
+            }
+        }
+        if ListeningHistory.pages > 1 : HorizontalLayout {
+            alignment: center; spacing: 10px;
+            Button {
+                text: "Новее"; enabled: ListeningHistory.page > 0;
+                clicked => { root.show-page(ListeningHistory.page - 1); }
+            }
+            Text { text: "\{ListeningHistory.page + 1} из \{ListeningHistory.pages}"; color: Theme.muted; vertical-alignment: center; }
+            Button {
+                text: "Старее"; enabled: ListeningHistory.page + 1 < ListeningHistory.pages;
+                clicked => { root.show-page(ListeningHistory.page + 1); }
+            }
+        }
+    }
+}

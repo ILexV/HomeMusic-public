@@ -1,0 +1,138 @@
+import { CoverArt, Glyph, SeekBar, Theme, TransportButton, VolumeBar } from "theme.slint";
+import { LyricLine, LyricsList } from "lyrics.slint";
+
+export component MusicView inherits Rectangle {
+    in property <image> cover;
+    in property <image> backdrop;
+    in property <bool> has-cover;
+    in property <string> track-title;
+    in property <string> track-artist;
+    in property <string> track-album;
+    in property <[LyricLine]> lines;
+    in property <int> active;
+    in property <string> note;
+    in property <bool> playing;
+    in property <string> playback-message;
+    in property <string> time-label;
+    in property <string> duration-label;
+    in property <float> position;
+    in property <float> duration;
+    in property <bool> seek-enabled;
+    in property <float> volume;
+    callback close();
+    callback seek-line(int);
+    callback play-pause();
+    callback prev();
+    callback next();
+    callback seek(float);
+    callback set-volume(float);
+
+    width: 100%;
+    height: 100%;
+    clip: true;
+    background: Theme.bg;
+    private property <length> gutter: min(96px, root.width * 0.06);
+    private property <bool> lyrics: root.lines.length > 0;
+    private property <bool> narrow: root.width < 760px;
+    private property <length> edge: max(40px, min((root.lyrics ? 0.35 : 0.55) * root.width, root.height - 338px));
+
+    // Move only with the playhead. The tiny blurred image is produced once per cover.
+    if root.has-cover : Image {
+        source: root.backdrop;
+        width: root.width * 1.25;
+        height: root.height * 1.25;
+        x: (parent.width - self.width) * (0.5 + 0.5 * cos(root.position * 4deg));
+        y: (parent.height - self.height) * (0.5 + 0.5 * sin(root.position * 3deg));
+        animate x, y { duration: 260ms; }
+        image-fit: ImageFit.cover;
+    }
+    Rectangle {
+        background: @linear-gradient(90deg, Theme.orange.with-alpha(13%), #000000a0);
+    }
+    Rectangle { background: @linear-gradient(180deg, #08090b80, #08090bf5); }
+
+    HorizontalLayout {
+        x: root.gutter; y: 18px;
+        width: root.width - 2 * root.gutter; height: 36px;
+        spacing: 12px; cross-axis-alignment: center;
+        Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Theme.orange; }
+        Text { text: "HomeMusic"; color: Theme.text; font-size: 16px; font-weight: 700; }
+        Text {
+            text: root.playback-message != "" ? root.playback-message : root.playing ? "Сейчас играет" : "Пауза";
+            color: #ffffffb3; font-size: 14px; overflow: elide; horizontal-stretch: 1;
+        }
+        Rectangle {
+            width: 110px; height: 34px; border-radius: 17px;
+            background: exit-touch.has-hover ? #ffffff30 : #ffffff14;
+            accessible-role: button;
+            accessible-label: "Вернуться к плееру";
+            accessible-action-default => { root.close(); }
+            Text {
+                text: "Выйти · Esc"; color: Theme.text; font-size: 14px;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+            exit-touch := TouchArea { mouse-cursor: pointer; clicked => { root.close(); } }
+        }
+    }
+
+    art := Rectangle {
+        width: root.lyrics ? root.width * 0.4 : root.width - 2 * root.gutter;
+        height: root.edge + 100px;
+        x: root.gutter;
+        y: (root.height - self.height - 88px) / 2;
+        CoverArt {
+            width: root.edge; height: self.width;
+            x: (parent.width - self.width) / 2; y: 0px;
+            cover: root.cover; has-cover: root.has-cover;
+            mark: min(110px, root.edge / 3);
+        }
+        Text {
+            y: root.edge + 18px; height: 44px; width: 100%;
+            text: root.track-title; color: Theme.text; horizontal-alignment: center;
+            overflow: elide; font-weight: 700; font-size: min(34px, max(20px, root.width / 46));
+        }
+        Text {
+            y: root.edge + 62px; height: 30px; width: 100%;
+            text: root.track-artist + (root.track-artist != "" && root.track-album != "" ? "  ·  " : "") + root.track-album;
+            horizontal-alignment: center; color: #ffffffbd; overflow: elide;
+            font-size: root.narrow ? 15px : 20px;
+        }
+    }
+    if root.lyrics : LyricsList {
+        x: art.x + art.width + root.gutter; y: 84px;
+        width: root.width - self.x - root.gutter; height: max(40px, root.height - 250px);
+        lines: root.lines; active: root.active; stage: true; seekable: root.seek-enabled;
+        seek(index) => { root.seek-line(index); }
+    }
+    Text {
+        x: root.gutter; y: root.height - 160px; height: 42px;
+        width: root.width - 2 * root.gutter;
+        text: root.note; color: #ffffffac; font-size: 14px; wrap: word-wrap;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    HorizontalLayout {
+        x: root.gutter; y: root.height - 112px; height: 28px;
+        width: root.width - 2 * root.gutter;
+        spacing: 16px; cross-axis-alignment: center;
+        Text { text: root.time-label; color: Theme.text; }
+        SeekBar {
+            position: root.position; duration: root.duration;
+            seek-enabled: root.seek-enabled;
+            seek(value) => { root.seek(value); }
+        }
+        Text { text: root.duration-label; color: Theme.text; }
+    }
+    HorizontalLayout {
+        x: (root.width - self.width) / 2; y: root.height - 74px;
+        width: 156px; height: 40px; cross-axis-alignment: center; spacing: 26px;
+        TransportButton { kind: "prev"; clicked => { root.prev(); } }
+        TransportButton { kind: root.playing ? "pause" : "play"; primary: true; clicked => { root.play-pause(); } }
+        TransportButton { kind: "next"; clicked => { root.next(); } }
+    }
+    if !root.narrow : HorizontalLayout {
+        x: root.width - root.gutter - self.width; y: root.height - 74px;
+        width: 162px; height: 40px; spacing: 10px; cross-axis-alignment: center;
+        Glyph { kind: "speaker"; tint: Theme.text; }
+        VolumeBar { width: 136px; volume: root.volume; set-volume(value) => { root.set-volume(value); } }
+    }
+}
