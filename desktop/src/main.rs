@@ -26,6 +26,8 @@ mod chroma;
 mod vectorscope;
 mod visualizer;
 mod window_place;
+#[cfg(any(windows, test))]
+mod mini_pin;
 mod audio_features;
 mod feature_context;
 mod lyrics;
@@ -1265,18 +1267,19 @@ fn main() -> Result<(), slint::PlatformError> {
     let mut playback_flow = playback_flow::State::default();
     #[cfg(target_os = "windows")]
     let mut windows_media_tried = false;
+    #[cfg(windows)]
+    let mut mini_pin = mini_pin::MiniPin::default();
     timer.start(
         slint::TimerMode::Repeated,
         Duration::from_millis(200),
         move || {
-            #[cfg(target_os = "windows")]
-            if !windows_media_tried {
-                if let Some(ui) = ui_tick.upgrade() {
-                    if let Some(hwnd) = window_hwnd(&ui) {
-                        windows_media_tried = true;
-                        *media_tick.borrow_mut() =
-                            media_keys::attach(media_tx_win.clone(), Some(hwnd));
-                    }
+            #[cfg(windows)]
+            if let Some(ui) = ui_tick.upgrade() {
+                let hwnd = if ui.window().is_visible() { window_hwnd(&ui) } else { None };
+                mini_pin.sync(hwnd, ui.get_mode() == Mode::Mini, mini_pin::explorer::set_pinned);
+                if let Some(hwnd) = hwnd.filter(|_| !windows_media_tried) {
+                    windows_media_tried = true;
+                    *media_tick.borrow_mut() = media_keys::attach(media_tx_win.clone(), Some(hwnd));
                 }
             }
             while let Ok(command) = media_rx.try_recv() {
