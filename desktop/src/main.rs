@@ -3,6 +3,8 @@
 mod album_view;
 mod artwork;
 mod track_notice;
+mod ultra;
+mod windows_shell;
 mod history;
 mod commands;
 mod context_actions;
@@ -25,6 +27,7 @@ mod player;
 mod queue;
 mod queue_actions;
 mod wave;
+mod media_cache;
 mod chroma;
 mod vectorscope;
 mod visualizer;
@@ -163,6 +166,7 @@ struct HubState {
     playback_store: RefCell<playback_session::Store>,
     playback_ready: Cell<bool>,
     mix_control: mix_actions::State,
+    ultra: ultra::Dock,
     mini_position: Cell<Option<(f32, f32)>>,
     normal_position: Cell<Option<(f32, f32)>>,
     windowed_geometry: Cell<Option<(slint::LogicalPosition, slint::LogicalSize)>>,
@@ -196,10 +200,9 @@ impl HubState {
         let cover_config = config.clone();
         let cover_events = Arc::clone(&events);
         std::thread::spawn(move || {
+            let cache = media_cache::Cache::new(&cover_config);
             while let Ok(id) = cover_jobs.recv() {
-                let pixels = navidrome::cover_art(&cover_config, &id)
-                    .as_deref()
-                    .and_then(decode_cover);
+                let pixels = cache.cover(&id, || navidrome::cover_art(&cover_config, &id));
                 push_event(&cover_events, HubEvent::Cover { id, pixels });
             }
         });
@@ -240,6 +243,7 @@ impl HubState {
             playback_store: RefCell::new(playback_session::Store::new(config)),
             playback_ready: Cell::new(false),
             mix_control: mix_actions::State::default(),
+            ultra: ultra::Dock::default(),
             mini_position: Cell::new(None),
             normal_position: Cell::new(None),
             windowed_geometry: Cell::new(None),
@@ -349,16 +353,24 @@ fn main() -> Result<(), slint::PlatformError> {
     show_bands(&ui, &player.borrow().eq().bands);
     ui.set_preamp(player.borrow().eq().preamp);
     ui.set_eq_on(player.borrow().eq().enabled);
-    let waves = wave::WaveHub::shared();
     let config = Rc::new(navidrome::ServerConfig::load());
+    let waves = wave::WaveHub::with_cache(media_cache::Cache::new(&config));
     ui.set_home_title(home::greeting(home::local_hour(), &config.user).into());
     let hub_state = Rc::new(HubState::start(&config));
     hub_state.mini_position.set(session.and_then(|place| {
         place.mini_position.or_else(|| (place.mode.unwrap_or(0) == 0).then_some((place.x, place.y)))
     }));
     hub_state.normal_position.set(session.and_then(|place| {
-        place.normal_position.or_else(|| (place.mode.unwrap_or(0) != 0).then_some((place.x, place.y)))
+        place.normal_position.or_else(|| matches!(place.mode, Some(1 | 2)).then_some((place.x, place.y)))
     }));
+    hub_state.ultra.position.set(session.and_then(|place| {
+        place.ultra_position.or_else(|| (place.mode == Some(3)).then_some((place.x, place.y)))
+    }));
+    let dock_hub = hub_state.clone();
+    let dock_window = ui.as_weak();
+    ui.on_wake_ultra(move || {
+        if let Some(ui) = dock_window.upgrade() { dock_hub.ultra.wake(&ui); }
+    });
     let queue = Rc::new(RefCell::new(queue::Queue::from_tracks("", Vec::new())));
     let browser = Rc::new(RefCell::new(Browser::empty()));
     clear_track(&ui);
@@ -412,8 +424,9 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_toggle_music(move || {
         let Some(ui) = music_window.upgrade() else { return };
         let enter = !ui.get_music_mode();
+        ui.invoke_wake_ultra();
         // Volume and theme can still change while the window covers the monitor.
-        music_hub.windowed_geometry.set(enter.then(|| window_geometry(&ui)).flatten());
+        music_hub.windowed_geometry.set(enter.then(|| music_hub.ultra.expanded_geometry(&ui)).flatten());
         ui.set_music_mode(enter);
         ui.window().set_fullscreen(enter);
         if !ui.global::<Theme>().get_adaptive() { ui.invoke_refresh_art(); }
@@ -800,14 +813,9 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Some(t) = tools.upgrade() { t.invoke_recommendations_preview_wave(); }
         }
     };
-    let ui_back = ui.as_weak();
-    commands::bind_navigation(ui.window(), preview(), Some(move || {
-        if let Some(ui) = ui_back.upgrade() {
-            if ui.get_album_open() { ui.invoke_close_album(); }
-        }
-    }));
-    commands::bind_navigation(tools.window(), preview(), None::<fn()>);
-    commands::bind_navigation(explore.window(), preview(), None::<fn()>);
+    commands::bind_navigation(ui.window(), preview(), Some(ui.as_weak()));
+    commands::bind_navigation(tools.window(), preview(), None);
+    commands::bind_navigation(explore.window(), preview(), None);
 
     let ui_nav = ui.as_weak();
     let hub_nav = hub_state.clone();
@@ -1208,18 +1216,16 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui_mode = ui.as_weak();
     let hub_mode = hub_state.clone();
     ui.on_set_mode(move |mode| {
-        let mode = mode.clamp(0, 2);
+        let mode = mode.clamp(0, 3);
         if let Some(ui) = ui_mode.upgrade() {
-            let position = ui.window().position().to_logical(ui.window().scale_factor());
-            if ui.get_mode() == Mode::Mini {
-                hub_mode.mini_position.set(Some((position.x, position.y)));
-            } else {
-                hub_mode.normal_position.set(Some((position.x, position.y)));
-            }
+            if ui.get_music_mode() { return; }
+            let Some((position, _)) = hub_mode.ultra.expanded_geometry(&ui) else { return };
+            mode_position(&hub_mode, ui.get_mode()).set(Some((position.x, position.y)));
+            ui.set_tucked(false);
             ui.set_mode(mode_from_index(mode));
             let size = preset_size(&ui, mode);
             set_window_size(&ui, size);
-            let saved = if mode == 0 { hub_mode.mini_position.get() } else { hub_mode.normal_position.get() };
+            let saved = mode_position(&hub_mode, ui.get_mode()).get();
             let target = saved.map_or(position, |(x, y)| slint::LogicalPosition::new(x, y));
             position_in_monitor(&ui, target, size);
         }
@@ -1275,6 +1281,13 @@ fn main() -> Result<(), slint::PlatformError> {
     let watch_tick = place_watch.clone();
     let media_watch = Rc::new(RefCell::new(MediaWatch::default()));
     let media_watch_tick = media_watch.clone();
+    let tray = PlayerTray::new()?;
+    tray.set_tray_icon(tray_icon());
+    let mut shell = windows_shell::bind(&ui, &tray);
+    let lyric_tools = tools.as_weak();
+    tray.on_toggle_lyrics(move || {
+        if let Some(tools) = lyric_tools.upgrade() { tools.invoke_toggle_lyrics(); }
+    });
     let timer = slint::Timer::default();
     let playback_context = feature_context.clone();
     let mut playback_flow = playback_flow::State::default();
@@ -1295,7 +1308,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     glass_window = hwnd;
                     ui.set_glass(hwnd.is_some_and(enable_acrylic));
                 }
-                mini_pin.sync(hwnd, ui.get_mode() == Mode::Mini && !ui.get_music_mode(), mini_pin::explorer::set_pinned);
+                mini_pin.sync(hwnd, ui.get_compact() && !ui.get_music_mode(), mini_pin::explorer::set_pinned);
                 if let Some(hwnd) = hwnd.filter(|_| !windows_media_tried) {
                     windows_media_tried = true;
                     *media_tick.borrow_mut() = media_keys::attach(media_tx_win.clone(), Some(hwnd));
@@ -1317,7 +1330,8 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             playback_flow.tick(&playback_context);
             if let Some(ui) = ui_tick.upgrade() {
-                if ui.get_mode() == Mode::Mini {
+                hub_tick.ultra.tick(&ui);
+                if ui.get_compact() {
                     use slint::winit_030::WinitWindowAccessor;
                     ui.set_settings_focused(settings_tick.upgrade().is_some_and(|dialog| {
                         dialog.window().is_visible() && dialog.window().with_winit_window(|w| w.has_focus()).unwrap_or(false)
@@ -1339,6 +1353,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 hub_tick.listening.borrow_mut().tick(&snapshot, &queue_tick.borrow(), &hub_tick);
                 maybe_extend_wave(&hub_tick, &queue_tick.borrow());
                 push_playback(&ui, &snapshot);
+                shell.sync(&ui);
                 show_status(&ui, &player, &hub_tick, &status_tick);
                 let playing = snapshot.playing;
                 if playing != hub_tick.was_playing.get() {
@@ -1357,8 +1372,6 @@ fn main() -> Result<(), slint::PlatformError> {
         },
     );
 
-    let tray = PlayerTray::new()?;
-    tray.set_tray_icon(tray_icon());
     let click_origin = Instant::now();
     let last_click = Rc::new(Cell::new(None::<u128>));
     let ui_tray_click = ui.as_weak();
@@ -1491,13 +1504,21 @@ fn window_geometry(ui: &AppWindow) -> Option<(slint::LogicalPosition, slint::Log
     (size.width >= 1.0 && size.height >= 1.0).then_some((pos, size))
 }
 
-fn current_place(ui: &AppWindow, hub: &HubState) -> Option<window_place::Place> {
-    let (pos, size) = if ui.get_music_mode() { hub.windowed_geometry.get() } else { window_geometry(ui) }?;
-    if ui.get_mode() == Mode::Mini {
-        hub.mini_position.set(Some((pos.x, pos.y)));
-    } else {
-        hub.normal_position.set(Some((pos.x, pos.y)));
+fn mode_position(hub: &HubState, mode: Mode) -> &Cell<Option<(f32, f32)>> {
+    match mode {
+        Mode::Ultra => &hub.ultra.position,
+        Mode::Mini => &hub.mini_position,
+        Mode::Medium | Mode::Large => &hub.normal_position,
     }
+}
+
+fn current_place(ui: &AppWindow, hub: &HubState) -> Option<window_place::Place> {
+    let (pos, size) = if ui.get_music_mode() {
+        hub.windowed_geometry.get()
+    } else {
+        hub.ultra.expanded_geometry(ui)
+    }?;
+    mode_position(hub, ui.get_mode()).set(Some((pos.x, pos.y)));
     Some(window_place::Place {
         x: pos.x,
         y: pos.y,
@@ -1512,6 +1533,7 @@ fn current_place(ui: &AppWindow, hub: &HubState) -> Option<window_place::Place> 
         appearance: ui.global::<Theme>().get_look(),
         preamp: Some(ui.get_preamp()),
         bands: Some(bands_from_ui(ui)),
+        ultra_position: hub.ultra.position.get(),
         mini_position: hub.mini_position.get(),
         normal_position: hub.normal_position.get(),
     })
@@ -1522,7 +1544,7 @@ fn apply_session(ui: &AppWindow, session: Option<window_place::Place>) {
     let mode = session
         .and_then(|place| place.mode)
         .unwrap_or(0)
-        .clamp(0, 2);
+        .clamp(0, 3);
     ui.set_mode(mode_from_index(mode));
     if let Some(place) = session {
         ui.set_eq_open(place.eq_open.unwrap_or(false));
@@ -1531,8 +1553,8 @@ fn apply_session(ui: &AppWindow, session: Option<window_place::Place>) {
             ui.set_large_queue_width(width);
         }
     }
-    if let Some((width, height)) =
-        session.and_then(|place| window_place::usable_size(place.width, place.height))
+    if let Some((width, height)) = session.filter(|_| ui.get_mode() != Mode::Ultra)
+        .and_then(|place| window_place::usable_size(place.width, place.height))
     {
         ui.window().set_size(slint::LogicalSize::new(width, height.max(ui.get_layout_min_height())));
     } else {
@@ -1549,6 +1571,7 @@ fn mode_index(mode: Mode) -> i32 {
         Mode::Mini => 0,
         Mode::Medium => 1,
         Mode::Large => 2,
+        Mode::Ultra => 3,
     }
 }
 
@@ -1556,6 +1579,7 @@ fn mode_from_index(mode: i32) -> Mode {
     match mode {
         0 => Mode::Mini,
         1 => Mode::Medium,
+        3 => Mode::Ultra,
         _ => Mode::Large,
     }
 }
@@ -1737,6 +1761,7 @@ fn shutdown(ui: &slint::Weak<AppWindow>, tray: &slint::Weak<PlayerTray>, hub: &H
 fn reveal(ui: &AppWindow) {
     let _ = ui.show();
     ui.window().set_minimized(false);
+    ui.invoke_wake_ultra();
 }
 
 fn load_wave(
@@ -1786,6 +1811,7 @@ fn tray_icon() -> slint::Image {
 fn push_playback(ui: &AppWindow, state: &player::PlaybackState) {
     use player::PlaybackPhase;
     ui.set_playing(state.playing);
+    ui.set_playback_paused(state.phase == PlaybackPhase::Paused);
     ui.set_position(state.position_s);
     ui.set_duration(state.duration_s);
     ui.set_volume(state.volume);
@@ -1817,6 +1843,7 @@ fn preset_size(ui: &AppWindow, mode: i32) -> slint::LogicalSize {
     let (width, mut height) = match mode {
         0 => (560.0, 150.0),
         1 => (460.0, 668.0),
+        3 => return slint::LogicalSize::new(380.0, 64.0),
         _ => (1180.0, 760.0),
     };
     if ui.get_eq_open() {
@@ -1845,8 +1872,7 @@ fn position_in_monitor(ui: &AppWindow, target: slint::LogicalPosition, size: sli
                 && (origin.y..origin.y + area.height as i32).contains(&target.y)
         }).or_else(|| window.current_monitor());
         if let Some(monitor) = monitor {
-            let origin = monitor.position();
-            let area = monitor.size();
+            let (origin, area) = window_place::work_area(&monitor);
             let size = size.to_physical(monitor.scale_factor() as f32);
             window.set_outer_position(PhysicalPosition::new(
                 target.x.clamp(origin.x, origin.x + area.width.saturating_sub(size.width) as i32),
@@ -3183,6 +3209,7 @@ fn bind_queue_artwork(ui: &AppWindow, hub: &Rc<HubState>) {
 }
 
 fn show_queue(ui: &AppWindow, queue: &queue::Queue, hub: &HubState) {
+    ui.set_has_track(queue.current().is_some());
     ui.set_queue_undo_available(queue.has_undo());
     if !queue.is_empty() {
         hub.playback_ready.set(true);
@@ -3305,6 +3332,7 @@ fn apply_cover(
 }
 
 fn clear_track(ui: &AppWindow) {
+    ui.set_has_track(false);
     ui.set_queue_undo_available(false);
     ui.set_track_title("Нет трека".into());
     ui.set_track_artist(String::new().into());
@@ -3358,9 +3386,10 @@ fn record_playback(
 }
 
 fn decode_cover(bytes: &[u8]) -> Option<CoverPixels> {
+    use media_cache::COVER_SIDE;
     let image = image::load_from_memory(bytes).ok()?;
-    let image = if image.width() > 256 || image.height() > 256 {
-        image.thumbnail(256, 256)
+    let image = if image.width() > COVER_SIDE || image.height() > COVER_SIDE {
+        image.thumbnail(COVER_SIDE, COVER_SIDE)
     } else {
         image
     }.into_rgba8();

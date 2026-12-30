@@ -5,10 +5,11 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
+use slint::winit_030::{winit::dpi::PhysicalPosition, WinitWindowAccessor};
+use slint::{CloseRequestResponse, ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 
 use crate::feature_context::Context;
-use crate::{LyricLine, ToolsWindow};
+use crate::{FloatingLyrics, LyricLine, ToolsWindow};
 
 #[derive(Debug)]
 struct Line {
@@ -46,6 +47,7 @@ type ResultEvent = (u64, Result<Reply, String>);
 pub(crate) struct State {
     ctx: Context,
     tools: slint::Weak<ToolsWindow>,
+    floating: RefCell<Option<FloatingLyrics>>,
     timer: Timer,
     token: Cell<Option<u64>>,
     generation: Cell<u64>,
@@ -60,6 +62,7 @@ pub(crate) fn bind(ctx: &Context, tools: &ToolsWindow) -> Rc<State> {
     let (sender, receiver) = mpsc::sync_channel(1);
     let state = Rc::new(State {
         ctx: ctx.clone(), tools: tools.as_weak(), timer: Timer::default(),
+        floating: RefCell::new(None),
         token: Cell::new(None), generation: Cell::new(0), attempted: Cell::new(true),
         inflight: Cell::new(false), lines: RefCell::new(Vec::new()), sender, receiver,
     });
@@ -92,6 +95,37 @@ pub(crate) fn bind(ctx: &Context, tools: &ToolsWindow) -> Rc<State> {
     }
     tools.on_lyrics_seek(seek);
     let weak = Rc::downgrade(&state);
+    tools.on_toggle_lyrics(move || {
+        let Some(state) = weak.upgrade() else { return };
+        let Some(tools) = state.tools.upgrade() else { return };
+        tools.set_lyrics_window_error(Default::default());
+        if let Err(error) = state.toggle_floating(&tools) {
+            eprintln!("Floating lyrics: {error}");
+            tools.set_lyrics_window_error("Не удалось показать или скрыть плавающий текст".into());
+        }
+    });
+    let weak = Rc::downgrade(&state);
+    tools.on_toggle_lyrics_click_through(move || {
+        let Some(state) = weak.upgrade() else { return };
+        let Some(tools) = state.tools.upgrade() else { return };
+        let floating = state.floating.borrow();
+        let Some(window) = floating.as_ref() else { return };
+        let pass = !tools.get_lyrics_click_through();
+        if matches!(window.window().with_winit_window(|w| w.set_cursor_hittest(!pass)), Some(Ok(()))) {
+            window.set_click_through(pass);
+            tools.set_lyrics_click_through(pass);
+            tools.set_lyrics_window_error(Default::default());
+        } else {
+            tools.set_lyrics_window_error("Не удалось изменить сквозные нажатия. Закройте и снова откройте плавающий текст.".into());
+        }
+    });
+    let weak = Rc::downgrade(&state);
+    tools.on_lyrics_style(move |look| {
+        if let Some(state) = weak.upgrade() {
+            if let Some(window) = state.floating.borrow().as_ref() { window.set_look(look); }
+        }
+    });
+    let weak = Rc::downgrade(&state);
     tools.on_lyrics_search(move || {
         let Some(state) = weak.upgrade() else { return };
         let Some(tools) = state.tools.upgrade() else { return };
@@ -112,8 +146,71 @@ pub(crate) fn bind(ctx: &Context, tools: &ToolsWindow) -> Rc<State> {
 }
 
 impl State {
+    fn toggle_floating(self: &Rc<Self>, tools: &ToolsWindow) -> Result<(), slint::PlatformError> {
+        // Recreate the native window on the next open: the tray remains an escape
+        // hatch even if the window manager cannot restore mouse input in place.
+        if let Some(window) = self.floating.take() {
+            if let Err(error) = window.hide() {
+                self.floating.replace(Some(window));
+                return Err(error);
+            }
+            tools.set_lyrics_floating(false);
+            tools.set_lyrics_click_through(false);
+            return Ok(());
+        }
+
+        let window = FloatingLyrics::new()?;
+        let target = tools.as_weak();
+        window.on_seek(move |index| {
+            if let Some(tools) = target.upgrade() { tools.invoke_lyrics_seek(index); }
+        });
+        let target = tools.as_weak();
+        window.on_dismiss(move || {
+            if let Some(tools) = target.upgrade() { tools.invoke_toggle_lyrics(); }
+        });
+        let weak = Rc::downgrade(self);
+        window.window().on_close_requested(move || {
+            if let Some(state) = weak.upgrade() {
+                state.floating.take();
+                if let Some(tools) = state.tools.upgrade() {
+                    tools.set_lyrics_floating(false);
+                    tools.set_lyrics_click_through(false);
+                    tools.set_lyrics_window_error(Default::default());
+                }
+            }
+            CloseRequestResponse::HideWindow
+        });
+        window.set_look(tools.get_look());
+        window.show()?;
+        let monitor = tools.window().with_winit_window(|w| w.current_monitor()).flatten();
+        window.window().with_winit_window(|w| {
+            let Some(monitor) = monitor.or_else(|| w.current_monitor()) else { return };
+            let origin = monitor.position();
+            let screen = monitor.size();
+            let size = w.outer_size();
+            let margin = (72.0 * monitor.scale_factor()) as u32;
+            w.set_outer_position(PhysicalPosition::new(
+                origin.x + (screen.width.saturating_sub(size.width) / 2) as i32,
+                origin.y + screen.height.saturating_sub(size.height + margin) as i32,
+            ));
+        });
+        self.floating.replace(Some(window));
+        tools.set_lyrics_floating(true);
+        // The tray can open this window while both other lyrics views are dormant.
+        self.tick();
+        if let Some(window) = self.floating.borrow().as_ref() {
+            window.set_track(tools.get_lyrics_title());
+            window.set_note(tools.get_lyrics_note());
+            window.set_lines(tools.get_lyrics_lines());
+            window.set_active(tools.get_lyrics_active());
+            window.set_seekable(tools.get_lyrics_seekable());
+        }
+        Ok(())
+    }
+
     fn set_note(&self, tools: &ToolsWindow, note: &str) {
         tools.set_lyrics_note(note.into());
+        if let Some(window) = self.floating.borrow().as_ref() { window.set_note(tools.get_lyrics_note()); }
         if let Some(ui) = self.ctx.ui.upgrade() { ui.set_lyrics_note(tools.get_lyrics_note()); }
     }
 
@@ -122,6 +219,10 @@ impl State {
         if let Some(ui) = self.ctx.ui.upgrade() {
             ui.set_lyrics_lines(model.clone());
             ui.set_lyrics_active(-1);
+        }
+        if let Some(window) = self.floating.borrow().as_ref() {
+            window.set_lines(model.clone());
+            window.set_active(-1);
         }
         tools.set_lyrics_lines(model);
         tools.set_lyrics_active(-1);
@@ -144,6 +245,7 @@ impl State {
             let queue = self.ctx.queue.borrow();
             let item = queue.current();
             tools.set_lyrics_title(item.map(|item| format!("{} — {}", item.artist, item.title)).unwrap_or_default().into());
+            if let Some(window) = self.floating.borrow().as_ref() { window.set_track(tools.get_lyrics_title()); }
             tools.set_lyrics_local(item.is_some_and(|item| item.id.is_empty() && item.listen_ref.is_empty()));
             tools.set_lyrics_query_title(item.map(|item| item.title.clone()).unwrap_or_default().into());
             tools.set_lyrics_query_artist(item.map(|item| item.artist.clone()).unwrap_or_default().into());
@@ -159,17 +261,23 @@ impl State {
         }
         let Some(ui) = self.ctx.ui.upgrade() else { return };
         let music_visible = ui.get_music_mode() && ui.window().is_visible() && !ui.window().is_minimized();
-        if !music_visible && !(tools.window().is_visible() && tools.get_active_panel() == 4) { return; }
+        let panel_visible = tools.window().is_visible() && tools.get_active_panel() == 4;
+        if !music_visible && !panel_visible && self.floating.borrow().is_none() { return; }
         if !self.attempted.get() && !self.inflight.get() {
             self.fetch(&tools);
         }
         let playback = self.ctx.player.borrow().playback_position();
-        tools.set_lyrics_seekable(playback.is_some_and(|(_, seekable)| seekable));
+        let seekable = playback.is_some_and(|(_, seekable)| seekable);
+        if tools.get_lyrics_seekable() != seekable {
+            tools.set_lyrics_seekable(seekable);
+            if let Some(window) = self.floating.borrow().as_ref() { window.set_seekable(seekable); }
+        }
         let active = playback.and_then(|(position, _)| current_line(&self.lines.borrow(), position))
             .map(|index| index as i32).unwrap_or(-1);
         if tools.get_lyrics_active() != active {
             tools.set_lyrics_active(active);
             ui.set_lyrics_active(active);
+            if let Some(window) = self.floating.borrow().as_ref() { window.set_active(active); }
         }
     }
 

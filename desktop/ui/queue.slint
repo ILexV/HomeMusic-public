@@ -59,9 +59,12 @@ export component QueueView inherits Rectangle {
         root.drag-source != root.queue[root.current-row].source &&
         !(root.hovered-row == root.current-row && pointer.mouse-x < 24px);
     private property <bool> use-spectrum: (root.visualizer-mode == VisualizationMode.cover
-        || root.visualizer-mode == VisualizationMode.spectrum) && root.spectrum-levels.length >= 10;
+        || root.visualizer-mode == VisualizationMode.vinyl || root.visualizer-mode == VisualizationMode.spectrum
+        || root.visualizer-mode == VisualizationMode.circular-spectrum) && root.spectrum-levels.length >= 10;
+    private property <bool> use-stereo: root.visualizer-mode == VisualizationMode.stereo
+        || root.visualizer-mode == VisualizationMode.analog-vu;
     private property <bool> live-bars: root.playing && root.current-status == "" && Theme.motion > 0 &&
-        (root.visualizer-mode == VisualizationMode.stereo || root.use-spectrum || (root.duration > 0 && root.wave.length > 0));
+        (root.use-stereo || root.use-spectrum || (root.duration > 0 && root.wave.length > 0));
     private property <int> hovered-row: pointer.has-hover && pointer.mouse-x >= 0px &&
         pointer.mouse-x < pointer.width - 7px && pointer.mouse-y >= 0px && pointer.mouse-y < pointer.height
         ? root.row-at(pointer.mouse-y) : -1;
@@ -92,7 +95,7 @@ export component QueueView inherits Rectangle {
             return max(root.spectrum-levels[i], root.spectrum-levels[i + 1],
                 bar == 3 ? max(root.spectrum-levels[8], root.spectrum-levels[9]) : 0);
         }
-        if root.visualizer-mode == VisualizationMode.stereo {
+        if root.use-stereo {
             return bar == 0 ? root.levels.peak-left : bar == 1 ? root.levels.left
                 : bar == 2 ? root.levels.right : root.levels.peak-right;
         }

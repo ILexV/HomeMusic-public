@@ -50,7 +50,7 @@ pub fn open_album(
 pub(super) fn show_explore_album(ctx: &crate::feature_context::Context, id: &str, catalog: bool, title: &str, artist: &str) {
     let Some(ui) = ctx.ui.upgrade() else { return };
     if id.is_empty() { return; }
-    if ui.get_mode() == crate::Mode::Mini { ui.invoke_set_mode(1); }
+    if ui.get_compact() { ui.invoke_set_mode(1); }
     if !catalog {
         open_album(&ui, &ctx.hub, &ctx.config, id, title, artist, id);
         return;

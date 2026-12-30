@@ -5,7 +5,7 @@ use slint::ComponentHandle;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
-use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::dpi::PhysicalPosition;
 use winit::window::WindowAttributes;
 
 // Slint calls the backend hook synchronously while constructing the window
@@ -133,7 +133,7 @@ fn position(ui: &AppWindow, popup: &slint::Window) {
     let corner = ui.global::<Theme>().get_notice_corner();
     popup.with_winit_window(|window| {
         let Some(monitor) = monitor.or_else(|| window.primary_monitor()).or_else(|| window.current_monitor()) else { return };
-        let (origin, screen) = work_area(&monitor);
+        let (origin, screen) = crate::window_place::work_area(&monitor);
         let size = window.inner_size();
         let inset = (16.0 * monitor.scale_factor()).round() as u32;
         let offset = |space: u32, far: bool| {
@@ -145,22 +145,6 @@ fn position(ui: &AppWindow, popup: &slint::Window) {
             origin.y + offset(screen.height.saturating_sub(size.height), matches!(corner, 1 | 2)),
         ));
     });
-}
-
-fn work_area(monitor: &winit::monitor::MonitorHandle) -> (PhysicalPosition<i32>, PhysicalSize<u32>) {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
-        use winit::platform::windows::MonitorHandleExtWindows;
-        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        // SAFETY: winit owns this monitor handle and info is a sized, writable MONITORINFO.
-        if unsafe { GetMonitorInfoW(monitor.hmonitor() as _, &mut info) } != 0 {
-            let r = info.rcWork;
-            return (PhysicalPosition::new(r.left, r.top),
-                PhysicalSize::new((r.right - r.left) as u32, (r.bottom - r.top) as u32));
-        }
-    }
-    (monitor.position(), monitor.size())
 }
 
 #[cfg(windows)]

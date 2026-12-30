@@ -1,6 +1,8 @@
 import { Large } from "large.slint";
 import { Medium } from "medium.slint";
 import { Mini } from "mini.slint";
+import { Ultra } from "ultra.slint";
+export { FloatingLyrics } from "lyrics.slint";
 import { ArtFade, Equalizer, ModeSwitch, NowPlayingArt, StereoLevels, Theme, TitleButton, VisualizationMode } from "theme.slint";
 export { VisualizationMode, Theme }
 export { Appearance } from "theme.slint";
@@ -35,7 +37,7 @@ export component ExploreWindow inherits Window {
     if root.similar : SimilarPanel { }
 }
 
-export enum Mode { mini, medium, large }
+export enum Mode { mini, medium, large, ultra }
 
 export component AppWindow inherits Window {
     title: "HomeMusic";
@@ -46,16 +48,22 @@ export component AppWindow inherits Window {
     default-font-size: 14px;
     no-frame: true;
     in property <bool> settings-focused;
-    always-on-top: root.mode == Mode.mini && !root.music-mode && !root.settings-focused;
-    resize-border-width: root.music-mode ? 0px : 6px;
+    out property <bool> compact: root.mode == Mode.mini || root.mode == Mode.ultra;
+    in property <bool> tucked;
+    in property <bool> ultra-hover;
+    callback wake-ultra();
+    always-on-top: root.compact && !root.music-mode && !root.settings-focused;
+    resize-border-width: root.music-mode || root.mode == Mode.ultra ? 0px : 6px;
     forward-focus: keys;
-    out property <length> layout-min-width: root.mode == Mode.mini ? 520px : (root.mode == Mode.medium ? 420px : 1000px);
+    out property <length> layout-min-width: root.mode == Mode.ultra ? (root.tucked ? 8px : 380px)
+        : root.mode == Mode.mini ? 520px : (root.mode == Mode.medium ? 420px : 1000px);
     min-width: root.layout-min-width;
     min-height: root.layout-min-height;
-    out property <length> layout-min-height: (root.mode == Mode.mini ? 150px : (root.mode == Mode.medium ? 560px : 660px)) + (root.eq-open ? root.eq-panel-height : 0px);
+    out property <length> layout-min-height: root.mode == Mode.ultra ? (root.tucked ? 8px : 64px)
+        : (root.mode == Mode.mini ? 150px : (root.mode == Mode.medium ? 560px : 660px)) + (root.eq-open ? root.eq-panel-height : 0px);
 
     in-out property <Mode> mode: Mode.mini;
-    property <int> mode-index: root.mode == Mode.mini ? 0 : root.mode == Mode.medium ? 1 : 2;
+    property <int> mode-index: root.mode == Mode.mini ? 0 : root.mode == Mode.medium ? 1 : root.mode == Mode.large ? 2 : 3;
     in-out property <string> track-title;
     in-out property <string> track-artist;
     in-out property <string> track-album;
@@ -81,8 +89,8 @@ export component AppWindow inherits Window {
     in property <string> lyrics-note: "Выберите трек";
     callback lyrics-seek(int);
     callback refresh-lyrics();
-    changed track-title => { if root.music-mode { root.refresh-lyrics(); } }
-    changed track-artist => { if root.music-mode { root.refresh-lyrics(); } }
+    changed track-title => { root.refresh-lyrics(); }
+    changed track-artist => { root.refresh-lyrics(); }
     callback toggle-music();
     callback refresh-art();
     changed cover => { root.refresh-art(); }
@@ -108,6 +116,8 @@ export component AppWindow inherits Window {
     in-out property <float> duration;
     in-out property <float> track-duration;
     in-out property <string> playback-message;
+    in property <bool> has-track;
+    in property <bool> playback-paused;
     in-out property <bool> playback-busy;
     in-out property <bool> playback-error;
     in-out property <bool> seek-enabled;
@@ -219,6 +229,15 @@ export component AppWindow inherits Window {
     callback open-tools();
 
     function player-key(event: KeyEvent) -> EventResult {
+        if root.tucked { root.wake-ultra(); }
+        if !root.music-mode && event.text == Key.Escape && root.mode == Mode.ultra {
+            root.set-mode(0);
+            return accept;
+        }
+        if !root.music-mode && event.modifiers.control && (event.text == "u" || event.text == "U") {
+            if !event.repeat { root.set-mode(root.mode == Mode.ultra ? 0 : 3); }
+            return accept;
+        }
         if event.text == Key.F11 || (event.text == Key.Escape && root.music-mode) {
             if !event.repeat {
                 if root.visualizer-expanded { expanded-view.close(); }
@@ -275,6 +294,7 @@ export component AppWindow inherits Window {
             }
             NowPlayingArt {
                 expanded: true;
+                cover: root.cover;
                 visualizer-mode: root.visualizer-mode;
                 spectrum-levels: root.spectrum-levels;
                 scope-samples: root.scope-samples;
@@ -353,14 +373,31 @@ export component AppWindow inherits Window {
                 width: parent.width - 2px; height: parent.height - 2px;
                 source: Theme.adaptive && Theme.look.preset != 1 && Theme.look.blur > 0 ? root.backdrop : self.blank;
                 private property <image> blank;
-                opacity: Theme.glass ? (root.mode == Mode.mini ? 0.20 : 0.13) : 0.07;
+                opacity: Theme.glass ? (root.compact ? 0.20 : 0.13) : 0.07;
             }
             Rectangle {
                 x: 1px; y: 1px;
                 width: parent.width - 2px; height: parent.height - 2px;
                 background: @linear-gradient(125deg, transparent, Theme.bg.with-alpha(52%));
             }
-            VerticalLayout {
+            if root.mode == Mode.ultra && !root.tucked : Ultra {
+                cover: root.cover; track-title: root.track-title; artist: root.track-artist;
+                message: root.playback-message; playing: root.playing; liked: root.liked;
+                position: root.position; duration: root.duration; volume: root.volume;
+                seek-enabled: root.seek-enabled;
+                play-pause => { root.play-pause(); }
+                prev => { root.prev(); }
+                next => { root.next(); }
+                seek(ratio) => { root.seek(ratio); }
+                toggle-like => { root.toggle-like(); }
+                expand => { root.set-mode(0); }
+                minimize => { root.minimize(); }
+            }
+            if root.tucked : Rectangle {
+                background: Theme.orange;
+                TouchArea { clicked => { root.wake-ultra(); } }
+            }
+            if root.mode != Mode.ultra : VerticalLayout {
                 padding: 1px;
                 Rectangle {
                     height: 28px;
@@ -755,19 +792,78 @@ export component AppWindow inherits Window {
 
 export component PlayerTray inherits SystemTrayIcon {
     in-out property <image> tray-icon;
-    icon: root.tray-icon;
-    tooltip: "HomeMusic";
+    in property <image> artwork;
+    in property <string> track-label;
+    in property <string> track-tip;
+    in property <bool> has-track;
+    in property <bool> playing;
+    in property <bool> liked;
+    in property <bool> player-visible;
+    in property <bool> ultra;
+    in property <bool> music-mode;
+    icon: root.has-track && root.artwork.width > 0 ? root.artwork : root.tray-icon;
+    tooltip: root.has-track ? root.track-tip : "HomeMusic";
     title: "HomeMusic";
+    callback prev();
+    callback play-pause();
+    callback next();
+    callback toggle-like();
+    callback toggle-lyrics();
+    callback toggle-ultra();
+    callback open-tools();
     callback show-window();
+    callback hide-window();
     callback quit();
     callback icon-clicked();
     clicked => { root.icon-clicked(); }
 
     Menu {
         MenuItem {
-            title: "Показать";
+            title: root.has-track ? root.track-label : "Нет трека";
             activated => { root.show-window(); }
         }
+        MenuSeparator { }
+        MenuItem {
+            title: "Предыдущий трек";
+            enabled: root.has-track;
+            activated => { root.prev(); }
+        }
+        MenuItem {
+            title: root.playing ? "Пауза" : "Воспроизвести";
+            enabled: root.has-track;
+            activated => { root.play-pause(); }
+        }
+        MenuItem {
+            title: "Следующий трек";
+            enabled: root.has-track;
+            activated => { root.next(); }
+        }
+        MenuItem {
+            title: root.liked ? "Убрать из избранного" : "В избранное";
+            enabled: root.has-track;
+            activated => { root.toggle-like(); }
+        }
+        MenuSeparator { }
+        MenuItem {
+            title: "Плавающий текст";
+            activated => { root.toggle-lyrics(); }
+        }
+        MenuItem {
+            title: root.ultra ? "Компактный вид" : "Ультракомпактный вид";
+            enabled: !root.music-mode;
+            activated => { root.show-window(); root.toggle-ultra(); }
+        }
+        MenuItem {
+            title: "Настройки";
+            activated => { root.open-tools(); }
+        }
+        MenuItem {
+            title: root.player-visible ? "Скрыть плеер" : "Показать плеер";
+            activated => {
+                if root.player-visible { root.hide-window(); } else { root.show-window(); }
+            }
+        }
+        MenuSeparator { }
         MenuItem {
             title: "Выход";
             activated => { root.quit(); }

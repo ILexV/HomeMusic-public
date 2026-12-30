@@ -1,5 +1,5 @@
-import { Button, CheckBox } from "std-widgets.slint";
-import { Theme, ScrollPort, SearchField } from "theme.slint";
+import { Button, CheckBox, ComboBox, Slider } from "std-widgets.slint";
+import { Appearance, Theme, ScrollPort, SearchField } from "theme.slint";
 
 export struct LyricLine {
     text: string,
@@ -82,6 +82,12 @@ export component LyricsPanel inherits Rectangle {
     in-out property <string> query-title;
     in-out property <string> query-artist;
     in-out property <string> query-album;
+    in-out property <Appearance> look;
+    in property <bool> floating;
+    in property <bool> click-through;
+    in property <string> window-error;
+    callback toggle-lyrics();
+    callback toggle-click-through();
     private property <bool> following: true;
     callback seek(int);
     callback search();
@@ -93,6 +99,40 @@ export component LyricsPanel inherits Rectangle {
             Text { text: root.title; color: Theme.text; font-size: 15px; overflow: elide; vertical-alignment: center; }
             CheckBox { text: "Следить за текущей строкой"; checked <=> root.following; }
         }
+        HorizontalLayout {
+            spacing: 8px;
+            Button {
+                text: root.floating ? "Скрыть плавающий текст" : "Текст поверх окон";
+                clicked => { root.toggle-lyrics(); }
+            }
+            if root.floating : Button {
+                text: root.click-through ? "Отключить сквозные нажатия" : "Включить сквозные нажатия";
+                clicked => { root.toggle-click-through(); }
+            }
+        }
+        if root.floating : HorizontalLayout {
+            spacing: 8px;
+            cross-axis-alignment: center;
+            Text { text: "Шрифт: " + root.look.lyrics-size + " px"; color: Theme.text; }
+            Slider {
+                accessible-label: "Размер плавающего текста";
+                minimum: 16; maximum: 36; step: 1; value: root.look.lyrics-size;
+                changed(v) => { root.look.lyrics-size = round(v); }
+            }
+            ComboBox {
+                accessible-label: "Цвет плавающего текста";
+                model: ["Янтарный", "Мятный", "Голубой", "Розовый", "Белый"];
+                current-index: root.look.lyrics-color;
+                selected(v) => { root.look.lyrics-color = self.current-index; }
+            }
+            Text { text: "Фон: " + root.look.lyrics-opacity + "%"; color: Theme.text; }
+            Slider {
+                accessible-label: "Непрозрачность фона";
+                minimum: 0; maximum: 100; step: 1; value: root.look.lyrics-opacity;
+                changed(v) => { root.look.lyrics-opacity = round(v); }
+            }
+        }
+        if root.window-error != "" : Text { text: root.window-error; color: Theme.orange; wrap: word-wrap; }
         if root.local : VerticalLayout {
             spacing: 5px;
             HorizontalLayout {
@@ -115,6 +155,148 @@ export component LyricsPanel inherits Rectangle {
             following: root.following;
             seekable: root.seekable;
             seek(index) => { root.seek(index); }
+        }
+    }
+}
+
+// A timed slot can change while the mouse button is down.
+component FloatingLine inherits Rectangle {
+    in property <int> line-index;
+    in property <string> text;
+    in property <bool> current;
+    in property <bool> timed;
+    in property <bool> seekable;
+    in property <length> size;
+    in property <color> accent;
+    in property <length> slot-height;
+    private property <int> pressed-line: -1;
+    callback seek(int);
+    height: root.slot-height > 0px ? root.slot-height : label.preferred-height + 10px;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    background: touch.enabled && touch.has-hover ? root.accent.with-alpha(12%) : transparent;
+    label := Text {
+        x: 6px;
+        width: parent.width - 12px;
+        height: parent.height;
+        text: root.text;
+        color: root.current || !root.timed ? root.accent : #ced1db;
+        stroke: #0a0a0ac0;
+        stroke-width: 1px;
+        font-size: root.current || !root.timed ? root.size : root.size * 80%;
+        font-weight: root.current ? 800 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+        overflow: elide;
+    }
+    touch := TouchArea {
+        enabled: root.timed && root.seekable;
+        mouse-cursor: pointer;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down { root.pressed-line = root.line-index; }
+        }
+        clicked => {
+            if root.line-index == root.pressed-line && abs(self.mouse-y - self.pressed-y) < 6px
+                && abs(self.mouse-x - self.pressed-x) < 6px {
+                root.seek(root.line-index);
+            }
+        }
+    }
+}
+
+export component FloatingLyrics inherits Window {
+    title: "HomeMusic · Плавающий текст";
+    icon: @image-url("../assets/icon.png");
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    preferred-width: 700px;
+    preferred-height: 236px;
+    min-width: 360px;
+    min-height: 50px + 4 * root.size;
+
+    in property <Appearance> look;
+    in property <string> track;
+    in property <string> note;
+    in property <[LyricLine]> lines;
+    in property <int> active: -1;
+    in property <bool> seekable;
+    in property <bool> click-through;
+    callback seek(int);
+    callback dismiss();
+    private property <length> size: root.look.lyrics-size * 1px;
+    private property <[color]> colors: [#ffba5c, #7af0c4, #87ceff, #ff9dcc, #ffffff];
+    private property <color> accent: root.colors[root.look.lyrics-color];
+    private property <bool> timed: root.lines.length > 0 && root.lines[0].timed;
+    private property <bool> manual;
+    changed lines => { root.manual = false; }
+
+    Rectangle {
+        border-radius: 14px;
+        background: #101117.with-alpha(root.look.lyrics-opacity / 100);
+        HorizontalLayout {
+            x: 10px; y: 5px;
+            width: parent.width - 20px; height: 30px;
+            spacing: 6px;
+            WindowMoveArea {
+                horizontal-stretch: 1;
+                Text {
+                    text: root.track == "" ? "HomeMusic" : root.track;
+                    color: #dddfe7;
+                    font-size: 14px;
+                    stroke: #101117;
+                    stroke-width: 1px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+            if root.timed && !root.click-through : Button {
+                text: root.manual ? "К строке" : "Весь текст";
+                clicked => { root.manual = !root.manual; }
+            }
+            if !root.click-through : Button { text: "Закрыть"; clicked => { root.dismiss(); } }
+        }
+        Rectangle {
+            x: 8px; y: 38px;
+            width: parent.width - 16px; height: parent.height - 46px;
+            if root.lines.length == 0 : Text {
+                text: root.note;
+                color: white;
+                stroke: #101117;
+                stroke-width: 1px;
+                font-size: 17px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+            if root.timed && !root.manual : Rectangle {
+                for slot in 3 : FloatingLine {
+                    line-index: max(0, root.active) + slot - 1;
+                    private property <bool> valid: self.line-index >= 0 && self.line-index < root.lines.length;
+                    y: slot * self.slot-height;
+                    slot-height: parent.height / 3;
+                    text: self.valid ? root.lines[self.line-index].text : "";
+                    timed: true;
+                    current: self.line-index == root.active && self.valid;
+                    seekable: root.seekable && self.valid;
+                    size: root.size;
+                    accent: root.accent;
+                    seek(index) => { root.seek(index); }
+                }
+            }
+            if root.lines.length > 0 && (!root.timed || root.manual) : ScrollPort {
+                for line[index] in root.lines : FloatingLine {
+                    line-index: index;
+                    text: line.text;
+                    timed: line.timed;
+                    current: line.timed && index == root.active;
+                    seekable: root.seekable;
+                    size: root.size;
+                    accent: root.accent;
+                    seek(row) => { root.seek(row); }
+                }
+            }
         }
     }
 }

@@ -9,14 +9,39 @@ const TRAY_DOUBLE_CLICK: Duration = Duration::from_millis(400);
 pub fn bind_navigation(
     window: &slint::Window,
     mut preview: impl FnMut() + 'static,
-    mut back: Option<impl FnMut() + 'static>,
+    player: Option<slint::Weak<crate::AppWindow>>,
 ) {
     use slint::winit_030::{winit, EventResult, WinitWindowAccessor};
     use winit::event::{ElementState, MouseButton, WindowEvent};
     use winit::keyboard::{Key, NamedKey};
 
     let mut modified = false;
+    let mut wheel = 0.0;
     window.on_winit_window_event(move |_, event| {
+        let player = player.as_ref().and_then(|p| p.upgrade());
+        if let Some(ui) = &player {
+            match event {
+                WindowEvent::CursorEntered { .. } => {
+                    ui.set_ultra_hover(true);
+                    if ui.get_tucked() { ui.invoke_wake_ultra(); }
+                }
+                WindowEvent::CursorLeft { .. } => ui.set_ultra_hover(false),
+                WindowEvent::MouseWheel { delta, .. } if ui.get_mode() == crate::Mode::Ultra && !ui.get_music_mode() => {
+                    use winit::event::MouseScrollDelta;
+                    wheel += match delta {
+                        MouseScrollDelta::LineDelta(_, y) => *y,
+                        MouseScrollDelta::PixelDelta(p) => p.y as f32 / 50.0,
+                    };
+                    let steps = wheel.trunc();
+                    wheel -= steps;
+                    if steps != 0.0 {
+                        ui.invoke_set_volume((ui.get_volume() + steps * VOLUME_STEP).clamp(0.0, 1.0));
+                    }
+                    return EventResult::PreventDefault;
+                }
+                _ => {}
+            }
+        }
         match event {
             WindowEvent::ModifiersChanged(keys) => modified = !keys.state().is_empty(),
             WindowEvent::Focused(false) => modified = false,
@@ -26,13 +51,13 @@ pub fn bind_navigation(
                 return EventResult::PreventDefault;
             }
             WindowEvent::MouseInput { button: MouseButton::Back, state, .. } => {
-                let Some(back) = &mut back else { return EventResult::Propagate };
-                if *state == ElementState::Pressed { back(); }
+                let Some(ui) = player else { return EventResult::Propagate };
+                if *state == ElementState::Pressed && ui.get_album_open() { ui.invoke_close_album(); }
                 return EventResult::PreventDefault;
             }
             WindowEvent::KeyboardInput { event, .. } if event.logical_key == Key::Named(NamedKey::BrowserBack) => {
-                let Some(back) = &mut back else { return EventResult::Propagate };
-                if event.state == ElementState::Pressed && !event.repeat { back(); }
+                let Some(ui) = player else { return EventResult::Propagate };
+                if event.state == ElementState::Pressed && !event.repeat && ui.get_album_open() { ui.invoke_close_album(); }
                 return EventResult::PreventDefault;
             }
             _ => {}

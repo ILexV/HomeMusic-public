@@ -13,6 +13,10 @@ export struct Appearance {
     round-bars: bool = true,
     speed: int = 2,
     notice-corner: int = 1,
+    lyrics-size: int = 24,
+    lyrics-color: int = 0,
+    lyrics-opacity: int = 78,
+    auto-hide: bool,
 }
 
 export global Theme {
@@ -22,6 +26,7 @@ export global Theme {
     out property <bool> light: look.preset == 3;
     private property <bool> oled: look.preset == 1;
     out property <float> motion: look.speed == 0 ? 0 : look.speed == 1 ? 0.60 : look.speed == 2 ? 1 : 1.5;
+    in property <float> vinyl-degrees;
     out property <int> wave-width: look.wave-width;
     out property <int> wave-gap: look.wave-gap;
     out property <bool> round-bars: look.round-bars;
@@ -39,7 +44,9 @@ export global Theme {
     out property <color> dim: light ? #586370 : #9a9a9a;
 }
 
-export enum VisualizationMode { cover, stereo, spectrum, scope, waterfall, vectorscope, chroma }
+export enum VisualizationMode {
+    cover, stereo, spectrum, scope, waterfall, vectorscope, chroma, vinyl, analog-vu, circular-spectrum
+}
 
 
 export component Glyph inherits Rectangle {
@@ -224,6 +231,33 @@ export component Glyph inherits Rectangle {
         stroke: root.tint;
         stroke-width: 1.4px;
     }
+    if root.kind == "vinyl" : Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: "M8 1.5 A6.5 6.5 0 1 0 8 14.5 A6.5 6.5 0 1 0 8 1.5 M8 6 A2 2 0 1 0 8 10 A2 2 0 1 0 8 6 M4 8 A4 4 0 0 1 8 4";
+        stroke: root.tint;
+        stroke-width: 1.4px;
+    }
+    if root.kind == "analog-vu" : Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: "M1.5 11 A6.5 6.5 0 0 1 14.5 11 M8 12 L11 6 M6 12 H10 M4 7 L5 8 M8 4 V6";
+        stroke: root.tint;
+        stroke-width: 1.5px;
+    }
+    if root.kind == "circular-spectrum" : Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: "M8 5 A3 3 0 1 0 8 11 A3 3 0 1 0 8 5 M8 1 V3 M8 13 V15 M1 8 H3 M13 8 H15 M3 3 L4.5 4.5 M11.5 11.5 L13 13 M3 13 L4.5 11.5 M11.5 4.5 L13 3";
+        stroke: root.tint;
+        stroke-width: 1.6px;
+    }
     if root.kind == "settings" : Path {
         width: 100%;
         height: 100%;
@@ -271,7 +305,7 @@ component ControlFace inherits Rectangle {
     }
 }
 
-component ActionButton inherits Rectangle {
+export component ActionButton inherits Rectangle {
     in property <string> icon;
     in property <string> tip;
     in property <bool> active;
@@ -329,11 +363,13 @@ component VisualizerButton inherits ActionButton {
     private property <[VisualizationMode]> modes: [
         VisualizationMode.cover, VisualizationMode.stereo, VisualizationMode.spectrum, VisualizationMode.scope,
         VisualizationMode.waterfall, VisualizationMode.vectorscope, VisualizationMode.chroma,
+        VisualizationMode.vinyl, VisualizationMode.analog-vu, VisualizationMode.circular-spectrum,
     ];
     private property <int> selected: root.mode == root.modes[0] ? 0
         : root.mode == root.modes[1] ? 1 : root.mode == root.modes[2] ? 2
         : root.mode == root.modes[3] ? 3 : root.mode == root.modes[4] ? 4
-        : root.mode == root.modes[5] ? 5 : 6;
+        : root.mode == root.modes[5] ? 5 : root.mode == root.modes[6] ? 6
+        : root.mode == root.modes[7] ? 7 : root.mode == root.modes[8] ? 8 : 9;
     private property <int> next: mod(root.selected + 1, root.modes.length);
     private property <int> highlighted;
 
@@ -344,7 +380,10 @@ component VisualizerButton inherits ActionButton {
         else if mode == VisualizationMode.scope { "Осциллограмма" }
         else if mode == VisualizationMode.waterfall { "Водопад" }
         else if mode == VisualizationMode.vectorscope { "Стереоскоп" }
-        else { "Нотный водопад" }
+        else if mode == VisualizationMode.chroma { "Нотный водопад" }
+        else if mode == VisualizationMode.vinyl { "Винил" }
+        else if mode == VisualizationMode.analog-vu { "Стрелочные VU" }
+        else { "Круговой спектр" }
     }
 
     pure function icon-for(mode: VisualizationMode) -> string {
@@ -354,7 +393,10 @@ component VisualizerButton inherits ActionButton {
         else if mode == VisualizationMode.scope { "scope" }
         else if mode == VisualizationMode.waterfall { "waterfall" }
         else if mode == VisualizationMode.vectorscope { "vectorscope" }
-        else { "chroma" }
+        else if mode == VisualizationMode.chroma { "chroma" }
+        else if mode == VisualizationMode.vinyl { "vinyl" }
+        else if mode == VisualizationMode.analog-vu { "analog-vu" }
+        else { "circular-spectrum" }
     }
 
     icon: root.mode == VisualizationMode.cover ? "visualizer" : root.icon-for(root.mode);
@@ -367,9 +409,9 @@ component VisualizerButton inherits ActionButton {
         picker.show();
     }
 
-    // Winit can embed popups inside the player; four rows fit even the 150px mini window.
+    // Winit can embed popups inside the player; keep the menu within the 150px mini window.
     picker := PopupWindow {
-        width: 344px;
+        width: 360px;
         height: 128px;
         x: root.width - self.width;
         y: -self.height;
@@ -403,7 +445,7 @@ component VisualizerButton inherits ActionButton {
                 border-radius: 6px;
                 for mode[index] in root.modes : row := Rectangle {
                     width: (parent.width - 8px) / 2;
-                    height: (parent.height - 8px) / 4;
+                    height: (parent.height - 8px) / ceil(root.modes.length / 2);
                     x: 4px + mod(index, 2) * self.width;
                     y: 4px + floor(index / 2) * self.height;
                     border-radius: 4px;
@@ -898,7 +940,8 @@ component ModeChip inherits Rectangle {
         height: 18px;
         viewbox-width: 18;
         viewbox-height: 18;
-        commands: root.glyph == "–" ? "M 5 9 L 13 9"
+        commands: root.glyph == "ultra" ? "M 3 7 H 15 V 11 H 3 Z M 7 7 V 11"
+            : root.glyph == "–" ? "M 5 9 L 13 9"
             : root.glyph == "☰" ? "M 5 4 L 13 4 L 13 14 L 5 14 Z M 5 8 L 13 8"
             : "M 4 4 L 14 4 L 14 14 L 4 14 Z M 7 4 L 7 14 M 11 4 L 11 14 M 4 11 L 14 11";
         fill: transparent;
@@ -1639,6 +1682,179 @@ component ScopeTrace inherits Rectangle {
     }
 }
 
+component RoundCover inherits Rectangle {
+    in property <image> cover;
+    in property <angle> rotation;
+    border-radius: self.width / 2;
+    clip: true;
+    ArtFade {
+        transform-rotation: root.rotation;
+        source: root.cover;
+        mark: parent.width * 0.6;
+    }
+}
+
+component VinylRecord inherits Rectangle {
+    in property <image> cover;
+    private property <angle> turn: Theme.vinyl-degrees * 1deg;
+    border-radius: self.width / 2;
+    border-color: Theme.dim;
+    border-width: max(1px, self.width * 0.005);
+    background: @linear-gradient(125deg, #101013 12%, #424248 32%, #101013 46%, #101013 54%, #36363d 68%, #101013 88%);
+    for groove in (root.width < 100px ? 5 : 11) : Rectangle {
+        width: root.width * (0.93 - groove * (root.width < 100px ? 0.085 : 0.04));
+        height: self.width;
+        border-radius: self.width / 2;
+        border-width: max(0.8px, root.width * 0.003);
+        border-color: #ffffff24;
+    }
+    // The rim mark makes rotation visible even on a plain or missing cover.
+    Rectangle {
+        x: (root.width - self.width) / 2 + root.width * 0.435 * sin(root.turn);
+        y: (root.height - self.height) / 2 - root.height * 0.435 * cos(root.turn);
+        width: max(2px, root.width * 0.028);
+        height: self.width;
+        border-radius: self.width / 2;
+        background: Theme.orange;
+    }
+    Rectangle {
+        width: root.width * 0.48;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: Theme.orange;
+        RoundCover {
+            width: parent.width * 0.94;
+            height: self.width;
+            cover: root.cover;
+            rotation: root.turn;
+        }
+    }
+    Rectangle {
+        width: max(3px, root.width * 0.054);
+        height: self.width;
+        border-radius: self.width / 2;
+        background: Theme.bg;
+        border-width: max(1px, root.width * 0.006);
+        border-color: Theme.text;
+    }
+}
+
+component CircularSpectrum inherits Rectangle {
+    in property <image> cover;
+    in property <[float]> levels;
+
+    // Mirror the ten measured bands from bass at six o'clock to treble
+    // at twelve. The intervening spokes interpolate adjacent frequencies.
+    pure function strength(spoke: int) -> float {
+        if root.levels.length < 10 { return 0; }
+        let i = floor(spoke / 2);
+        return mod(spoke, 2) == 0 ? root.levels[i] : (root.levels[i] + root.levels[i + 1]) / 2;
+    }
+
+    RoundCover {
+        width: root.width * 0.54;
+        height: self.width;
+        cover: root.cover;
+    }
+    for i in 36 : ray := Path {
+        private property <angle> direction: i * 10deg;
+        private property <float> level: root.strength(min(i, 36 - i));
+        private property <float> radius: 31 + 17 * self.level;
+        viewbox-width: 100;
+        viewbox-height: 100;
+        stroke: Theme.orange.mix(Theme.dim, 35% + self.level * 65%);
+        stroke-width: root.width * 0.028;
+        stroke-line-cap: round;
+        MoveTo { x: 50 + 30 * sin(ray.direction); y: 50 + 30 * cos(ray.direction); }
+        LineTo { x: 50 + ray.radius * sin(ray.direction); y: 50 + ray.radius * cos(ray.direction); }
+    }
+}
+
+component AnalogDial inherits Rectangle {
+    in property <string> channel;
+    in property <float> level;
+    private property <angle> needle: -70deg + 140deg * clamp(root.level, 0, 1);
+    private property <int> intervals: root.width < 100px ? 8 : 16;
+    background: Theme.panel;
+    border-color: Theme.line;
+    border-width: 1px;
+    border-radius: 4px;
+    accessible-role: image;
+    accessible-label: root.channel == "L" ? "Индикатор VU, левый канал" : "Индикатор VU, правый канал";
+
+    // The player's RMS output is linear in dBFS over -48..0, for both channels.
+    Path {
+        viewbox-width: 200;
+        viewbox-height: 100;
+        commands: "M39.86 64.11 A64 64 0 0 1 160.14 64.11";
+        stroke: Theme.dim;
+        stroke-width: max(1px, root.width * 0.006);
+    }
+    for i in root.intervals + 1 : tick := Path {
+        private property <angle> direction: -70deg + 140deg * i / root.intervals;
+        private property <bool> major: mod(i, root.intervals / 4) == 0;
+        private property <float> radius: self.major ? 55 : 60;
+        viewbox-width: 200;
+        viewbox-height: 100;
+        stroke: i * 4 >= root.intervals * 3 ? Theme.orange : Theme.muted;
+        stroke-width: max(1px, root.width * (self.major ? 0.009 : 0.005));
+        MoveTo { x: 100 + tick.radius * sin(tick.direction); y: 86 - tick.radius * cos(tick.direction); }
+        LineTo { x: 100 + 66 * sin(tick.direction); y: 86 - 66 * cos(tick.direction); }
+    }
+    if root.width >= 156px : Rectangle {
+        for i in 5 : Text {
+            private property <angle> direction: -70deg + 35deg * i;
+            width: root.width * 0.18;
+            height: root.height * 0.17;
+            x: (root.width - self.width) / 2 + root.width * 0.385 * sin(self.direction);
+            y: root.width * (0.43 - 0.385 * cos(self.direction)) - self.height / 2;
+            text: "\{i * 12 - 48}";
+            color: i >= 3 ? Theme.orange : Theme.muted;
+            font-size: clamp(root.width * 0.06, 10px, 22px);
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    Text {
+        x: root.width * 0.05;
+        y: root.height * 0.57;
+        width: root.width * 0.22;
+        height: root.height * 0.4;
+        text: root.channel;
+        font-size: clamp(root.width * 0.10, 9px, 28px);
+        font-weight: 600;
+        color: Theme.text;
+        vertical-alignment: center;
+    }
+    if root.width >= 100px : Text {
+        x: root.width * 0.68;
+        y: root.height * 0.71;
+        width: root.width * 0.27;
+        height: root.height * 0.24;
+        text: root.width >= 156px ? "VU · dBFS" : "VU";
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        font-size: clamp(root.width * 0.055, 9px, 20px);
+        color: Theme.dim;
+    }
+    Path {
+        viewbox-width: 200;
+        viewbox-height: 100;
+        stroke: Theme.orange;
+        stroke-width: max(1.5px, root.width * 0.012);
+        stroke-line-cap: round;
+        MoveTo { x: 100; y: 86; }
+        LineTo { x: 100 + 65 * sin(root.needle); y: 86 - 65 * cos(root.needle); }
+    }
+    Rectangle {
+        width: root.width * 0.07;
+        height: self.width;
+        y: root.height * 0.86 - self.height / 2;
+        border-radius: self.width / 2;
+        background: Theme.text;
+    }
+}
+
 // Only the now-playing artwork switches; library and album covers keep using CoverArt.
 export component NowPlayingArt inherits Rectangle {
     in property <VisualizationMode> visualizer-mode;
@@ -1662,6 +1878,30 @@ export component NowPlayingArt inherits Rectangle {
         border-radius: 6px;
         border-width: 1px;
         border-color: Theme.line;
+        if root.visualizer-mode == VisualizationMode.vinyl : VinylRecord {
+            width: min(root.width, root.height) * 0.94;
+            height: self.width;
+            cover: root.cover;
+        }
+        if root.visualizer-mode == VisualizationMode.circular-spectrum : CircularSpectrum {
+            width: min(root.width, root.height) * 0.96;
+            height: self.width;
+            cover: root.cover;
+            levels: root.spectrum-levels;
+        }
+        if root.visualizer-mode == VisualizationMode.analog-vu : dials := Rectangle {
+            private property <bool> wide: root.width >= root.height * 1.8;
+            private property <length> size: self.wide ? min(root.width * 0.46, root.height * 1.8)
+                : min(root.width, root.height) * 0.90;
+            for i in 2 : AnalogDial {
+                width: dials.size;
+                height: self.width / 2;
+                x: (root.width - self.width) / 2 + (dials.wide ? (i - 0.5) * self.width * 1.04 : 0px);
+                y: (root.height - self.height) / 2 + (dials.wide ? 0px : (i - 0.5) * self.height * 1.08);
+                channel: i == 0 ? "L" : "R";
+                level: i == 0 ? root.levels.left : root.levels.right;
+            }
+        }
         if root.visualizer-mode == VisualizationMode.stereo : VerticalLayout {
             padding-left: root.width * 0.10;
             padding-right: root.width * 0.10;
@@ -1895,6 +2135,7 @@ export component ModeSwitch inherits HorizontalLayout {
     spacing: 3px;
     alignment: center;
 
+    ModeChip { glyph: "ultra"; tip: "Ультракомпактный вид (Ctrl+U)"; active: root.mode == 3; clicked => { root.set-mode(3); } }
     ModeChip { glyph: "–"; tip: "Компактный вид"; active: root.mode == 0; clicked => { root.set-mode(0); } }
     ModeChip { glyph: "☰"; tip: "Средний вид"; active: root.mode == 1; clicked => { root.set-mode(1); } }
     ModeChip { glyph: "▦"; tip: "Большой вид"; active: root.mode == 2; clicked => { root.set-mode(2); } }

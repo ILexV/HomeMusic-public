@@ -118,6 +118,11 @@ export component AppearancePanel inherits Rectangle {
                 }
             }
             Text { text: "Показывается при смене трека, когда плеер свёрнут или скрыт в трее."; color: Theme.muted; wrap: word-wrap; }
+            CheckBox {
+                text: "Прятать ультракомпактный плеер у края экрана";
+                checked: root.look.auto-hide;
+                toggled => { root.look.auto-hide = self.checked; }
+            }
         }
     }
 }

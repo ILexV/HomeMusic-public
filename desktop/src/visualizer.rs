@@ -188,9 +188,30 @@ struct StereoDisplay {
     pcm: [[f32; 2]; VECTOR_SAMPLES],
 }
 
+// The inline and expanded labels share a spindle. Count only time spent
+// playing in this view, never the time since the last repaint across a pause.
+#[derive(Default)]
+struct Turntable {
+    degrees: f32,
+    last: Option<Instant>,
+}
+
+impl Turntable {
+    fn advance(&mut self, now: Instant, motion: f32) -> f32 {
+        if let Some(previous) = self.last.replace(now) {
+            // 33 1/3 rpm at normal animation speed.
+            self.degrees = (self.degrees + 200.0 * (now - previous).as_secs_f32() / motion) % 360.0;
+        }
+        self.degrees
+    }
+
+    fn freeze(&mut self) { self.last = None; }
+}
+
 #[derive(Default)]
 pub(crate) struct Meter {
     active: VisualizationMode,
+    vinyl: Turntable,
     last_sample: Option<Instant>,
     channels: [Channel; 2],
     spectrum: Option<Rc<VecModel<f32>>>,
@@ -203,31 +224,44 @@ pub(crate) struct Meter {
 impl Meter {
     /// Called by the transport tick so a hidden window needs no animation timer.
     pub(crate) fn sync_mode(&mut self, ui: &AppWindow, player: &mut Player) -> bool {
-        let mode = if !ui.get_music_mode() && ui.window().is_visible() && !ui.window().is_minimized() {
-            match ui.get_visualizer_mode() {
-                // Keep the cover on screen; only the queue consumes the spectrum.
-                VisualizationMode::Cover if ui.get_queue_visible() && ui.get_current_queue_row() >= 0
-                    && ui.global::<crate::Theme>().get_motion() > 0.0 => VisualizationMode::Spectrum,
-                mode => mode,
-            }
+        let visible = !ui.get_music_mode() && (ui.get_mode() != crate::Mode::Ultra || ui.get_visualizer_expanded())
+            && ui.window().is_visible() && !ui.window().is_minimized();
+        let view = ui.get_visualizer_mode();
+        let theme = ui.global::<crate::Theme>();
+        let motion = theme.get_motion();
+        if visible && view == VisualizationMode::Vinyl && motion > 0.0 && ui.get_playing()
+            && !ui.get_playback_busy() && !ui.get_playback_error()
+        {
+            theme.set_vinyl_degrees(self.vinyl.advance(Instant::now(), motion));
         } else {
+            self.vinyl.freeze();
+        }
+
+        let mode = if !visible {
             VisualizationMode::Cover
+        } else if matches!(view, VisualizationMode::Cover | VisualizationMode::Vinyl)
+            && ui.get_queue_visible() && ui.get_current_queue_row() >= 0 && motion > 0.0
+        {
+            // Neither artwork view needs an audio tap of its own.
+            VisualizationMode::Spectrum
+        } else {
+            view
         };
         if mode != self.active {
             player.set_meter_mode(match mode {
-                VisualizationMode::Cover => MeterMode::Off,
-                VisualizationMode::Stereo => MeterMode::Stereo,
-                VisualizationMode::Spectrum | VisualizationMode::Waterfall => MeterMode::Spectrum,
+                VisualizationMode::Cover | VisualizationMode::Vinyl => MeterMode::Off,
+                VisualizationMode::Stereo | VisualizationMode::AnalogVu => MeterMode::Stereo,
+                VisualizationMode::Spectrum | VisualizationMode::CircularSpectrum | VisualizationMode::Waterfall => MeterMode::Spectrum,
                 VisualizationMode::Scope => MeterMode::Scope,
                 VisualizationMode::Chroma => MeterMode::Chroma,
                 VisualizationMode::Vectorscope => MeterMode::Vectorscope,
             });
             match self.active {
-                VisualizationMode::Stereo => {
+                VisualizationMode::Stereo | VisualizationMode::AnalogVu => {
                     self.channels = Default::default();
                     self.publish_stereo(ui);
                 }
-                VisualizationMode::Spectrum => {
+                VisualizationMode::Spectrum | VisualizationMode::CircularSpectrum => {
                     if let Some(bands) = &self.spectrum {
                         for i in 0..bands.row_count() { bands.set_row_data(i, 0.0); }
                     }
@@ -241,12 +275,12 @@ impl Meter {
                     self.vectorscope = None;
                     ui.set_visualizer_image(Image::default());
                 }
-                VisualizationMode::Cover => {}
+                VisualizationMode::Cover | VisualizationMode::Vinyl => {}
             }
             self.active = mode;
             self.last_sample = None;
         }
-        mode != VisualizationMode::Cover
+        !matches!(mode, VisualizationMode::Cover | VisualizationMode::Vinyl)
     }
 
     pub(crate) fn update(&mut self, ui: &AppWindow, player: &Player) {
@@ -286,7 +320,7 @@ impl Meter {
                 }
             }
             VisualizationMode::Scope => self.update_scope(ui, player.scope_samples()),
-            VisualizationMode::Stereo => {
+            VisualizationMode::Stereo | VisualizationMode::AnalogVu => {
                 let elapsed = self.elapsed();
                 let envelope = Envelope::new(elapsed);
                 for (channel, sample) in self.channels.iter_mut().zip(player.meter_levels()) {
@@ -294,11 +328,11 @@ impl Meter {
                 }
                 self.publish_stereo(ui);
             }
-            VisualizationMode::Spectrum => {
+            VisualizationMode::Spectrum | VisualizationMode::CircularSpectrum => {
                 let envelope = Envelope::new(self.elapsed());
                 self.update_bands(ui, player.spectrum_levels(), &envelope);
             }
-            VisualizationMode::Cover => {}
+            VisualizationMode::Cover | VisualizationMode::Vinyl => {}
         }
     }
 
@@ -343,6 +377,20 @@ impl Meter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vinyl_resumes_at_the_same_angle_even_after_a_long_pause() {
+        let mut disc = Turntable::default();
+        let start = Instant::now();
+        disc.advance(start, 1.0);
+        let stopped = disc.advance(start + Duration::from_millis(450), 1.0);
+        assert!((stopped - 90.0).abs() < 0.001);
+        disc.freeze();
+        let resume = start + Duration::from_secs(60);
+        assert_eq!(disc.advance(resume, 1.5), stopped);
+        let next = disc.advance(resume + Duration::from_millis(2250), 1.5);
+        assert!((next - 30.0).abs() < 0.001);
+    }
 
     #[test]
     fn vectorscope_range_holds_a_peak_then_recovers_on_audio_time() {

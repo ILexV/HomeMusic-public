@@ -32,6 +32,7 @@ export component ToolsWindow inherits Window {
     changed look => {
         Palette.color-scheme = Theme.light ? ColorScheme.light : ColorScheme.dark;
         root.change-appearance(root.look);
+        root.lyrics-style(root.look);
     }
     in-out property <float> audio-crossfade: 0;
     in-out property <bool> audio-overlap-album: false;
@@ -99,6 +100,12 @@ export component ToolsWindow inherits Window {
     in-out property <string> lyrics-query-album;
     callback lyrics-seek(int);
     callback lyrics-search();
+    in property <bool> lyrics-floating;
+    in property <bool> lyrics-click-through;
+    in property <string> lyrics-window-error;
+    callback toggle-lyrics();
+    callback toggle-lyrics-click-through();
+    callback lyrics-style(Appearance);
     in-out property <[SmartPlaylistRow]> smart-rows;
     in-out property <[SmartRuleRow]> smart-rules;
     in-out property <string> smart-selected;
@@ -290,6 +297,12 @@ export component ToolsWindow inherits Window {
                 query-title <=> root.lyrics-query-title;
                 query-artist <=> root.lyrics-query-artist;
                 query-album <=> root.lyrics-query-album;
+                look <=> root.look;
+                floating: root.lyrics-floating;
+                click-through: root.lyrics-click-through;
+                window-error: root.lyrics-window-error;
+                toggle-lyrics => { root.toggle-lyrics(); }
+                toggle-click-through => { root.toggle-lyrics-click-through(); }
                 seek(index) => { root.lyrics-seek(index); }
                 search => { root.lyrics-search(); }
             }

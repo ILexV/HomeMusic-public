@@ -9,10 +9,14 @@ use std::time::{Duration, SystemTime};
 use libmpv2::{events::Event, mpv_end_file_reason, Mpv};
 use tempfile::NamedTempFile;
 
+use crate::media_cache::{Cache, Entry};
+
 const BARS: usize = 4096;
 // About 21 ms at 48 kHz. Avoid emitting four text records per decoder frame.
 const CHUNK: usize = 1024;
 const CACHE_SIZE: usize = 128;
+const WAVE_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
+const WAVES_PER_BUCKET: usize = 32; // 32 MiB of envelopes at most.
 const ANALYSIS_TIMEOUT: Duration = Duration::from_secs(180);
 // Bound scratch disk usage. Never present a prefix as the complete track.
 const MAX_DOWNLOAD: u64 = 1024 * 1024 * 1024;
@@ -24,13 +28,38 @@ pub enum Update {
     Unavailable,
 }
 
-// The cache lives only for this player/account. Navidrome signs each new URL;
-// Hub URLs include the full/preview policy but not the selected recording.
+// Navidrome signs each new URL; Hub URLs include the full/preview policy but
+// not the selected recording. Both caches distinguish those choices.
 #[derive(PartialEq, Eq)]
 enum Key {
     Library(String),
     Remote(String, Option<String>),
-    File(String, Option<(u64, SystemTime)>),
+    File(String, Option<(u64, SystemTime)>, Option<String>),
+}
+
+fn file_stamp(target: &str) -> Option<(u64, SystemTime)> {
+    let metadata = std::fs::metadata(target).ok()?;
+    Some((metadata.len(), metadata.modified().ok()?))
+}
+
+impl Key {
+    fn disk_entry(&self, cache: &Cache, authenticated: bool) -> Option<Entry> {
+        match self {
+            Self::Library(id) => cache.entry("wave", &[b"nd", id.as_bytes()]),
+            Self::Remote(target, selected) if authenticated => {
+                // listen_url's query is just the encoded reference and optional full=1.
+                let (_, query) = target.split_once('?')?;
+                cache.entry("wave", &[b"hub", query.as_bytes(), selected.as_deref().unwrap_or("").as_bytes()])
+            }
+            Self::File(path, Some((size, changed)), selected) => {
+                let nanos = changed.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_nanos();
+                cache.entry("wave", &[b"file", path.as_bytes(), &size.to_le_bytes(), &nanos.to_le_bytes(),
+                    selected.as_deref().unwrap_or("").as_bytes()])
+            }
+            // Neither an arbitrary stream nor an unstatable file has a stable identity.
+            _ => None,
+        }
+    }
 }
 
 pub struct Source {
@@ -42,8 +71,7 @@ pub struct Source {
 impl Source {
     pub fn new(item: &crate::queue::Item, target: String, cookie: String, selected: Option<&str>) -> Self {
         let key = if !remote(&target) {
-            let stamp = std::fs::metadata(&target).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
-            Key::File(target.clone(), stamp)
+            Key::File(target.clone(), file_stamp(&target), selected.map(str::to_owned))
         } else if cookie.is_empty() && !item.id.is_empty() {
             Key::Library(item.id.clone())
         } else {
@@ -78,10 +106,16 @@ struct State {
 #[derive(Default)]
 pub struct WaveHub {
     state: Mutex<State>,
+    cache: Cache,
 }
 
 impl WaveHub {
-    pub fn shared() -> Arc<Self> { Arc::default() }
+    pub fn with_cache(cache: Cache) -> Arc<Self> {
+        Arc::new(Self { state: Mutex::default(), cache })
+    }
+
+    #[cfg(test)]
+    fn shared() -> Arc<Self> { Arc::default() }
 
     /// A prepared wave belongs to the very first frame of the new track.
     pub fn load(self: &Arc<Self>, source: Option<Source>) -> Update {
@@ -125,12 +159,14 @@ impl WaveHub {
         if state.workers >= 2 { return; }
         let Some(job) = state.current.as_mut().or(state.next.as_mut()) else { return; };
         let Some((target, cookie)) = job.input.take() else { return; };
+        let entry = job.key.disk_entry(&self.cache, !cookie.is_empty());
+        let stamp = match &job.key { Key::File(_, stamp, _) => *stamp, _ => None };
         let lifetime = Arc::downgrade(&job.lifetime);
         state.workers += 1;
         let hub = self.clone();
         std::thread::spawn(move || {
             let active = || lifetime.strong_count() != 0;
-            let result = analyze(&target, &cookie, active).map(Arc::new);
+            let result = load_or_analyze(entry, stamp, &target, &cookie, active).map(Arc::new);
             let mut state = hub.state.lock().unwrap();
             state.workers -= 1;
             if active() {
@@ -152,6 +188,38 @@ impl WaveHub {
     pub fn poll(&self) -> Option<Update> {
         self.state.lock().unwrap().pending.take()
     }
+}
+
+fn read_wave(entry: &Entry) -> Option<Vec<f32>> {
+    let bytes = entry.read(BARS * 4, WAVE_AGE)?;
+    if bytes.len() != BARS * 4 { return None; }
+    let mut peaks = Vec::with_capacity(BARS);
+    for chunk in bytes.chunks_exact(4) {
+        let peak = f32::from_le_bytes(chunk.try_into().ok()?);
+        if !(0.0..=1.0).contains(&peak) { return None; }
+        peaks.push(peak);
+    }
+    peaks.contains(&1.0).then_some(peaks)
+}
+
+fn load_or_analyze(
+    entry: Option<Entry>, stamp: Option<(u64, SystemTime)>, target: &str, cookie: &str,
+    active: impl Fn() -> bool,
+) -> Option<Vec<f32>> {
+    let Some(entry) = entry else { return analyze(target, cookie, active); };
+    if !active() { return None; }
+    let unchanged = || stamp.is_none() || file_stamp(target) == stamp;
+    if let Some(peaks) = read_wave(&entry) {
+        return unchanged().then_some(peaks);
+    }
+    let peaks = analyze(target, cookie, &active)?;
+    if !active() || !unchanged() { return None; }
+    let mut bytes = [0; BARS * 4];
+    for (out, peak) in bytes.chunks_exact_mut(4).zip(&peaks) {
+        out.copy_from_slice(&peak.to_le_bytes());
+    }
+    let _ = entry.write(&[&bytes], WAVES_PER_BUCKET);
+    Some(peaks)
 }
 
 fn remote(target: &str) -> bool {
@@ -589,7 +657,9 @@ mod tests {
             socket.write_all(&audio).unwrap();
             listens
         });
-        let waves = WaveHub::shared();
+        let root = tempfile::tempdir().unwrap();
+        let open = || WaveHub::with_cache(Cache::at(Some(root.path().into()), &crate::navidrome::ServerConfig::default()));
+        let waves = open();
         let source = |selected| Source::new(&crate::queue::Item::file("", ""),
             format!("http://{address}/api/listen/stream?ref=dz:test"), "wave-test".into(), selected);
         waves.prepare(Some(source(None)));
@@ -601,6 +671,18 @@ mod tests {
         assert!(envelope[0] > envelope[envelope.len() - 1] * 2.0);
         assert_eq!(server.join().unwrap(), 0, "analysis counted as playback");
         assert!(matches!(waves.load(Some(source(None))), Update::Ready(_)));
+        drop(waves);
+        let waves = open();
+        let mut resumed = source(None);
+        resumed.cookie = "new-session".into();
+        waves.load(Some(resumed));
+        wait_for_analysis(&waves);
+        assert!(matches!(waves.poll(), Some(Update::Ready(p)) if p == envelope));
+        let full = Source::new(&crate::queue::Item::file("", ""),
+            format!("http://{address}/api/listen/stream?ref=dz:test&full=1"), "new-session".into(), None);
+        waves.load(Some(full));
+        wait_for_analysis(&waves);
+        assert!(matches!(waves.poll(), Some(Update::Unavailable)));
         assert!(matches!(waves.load(Some(source(Some("file:other")))), Update::Loading));
         wait_for_analysis(&waves);
         assert!(matches!(waves.poll(), Some(Update::Unavailable)));
@@ -657,18 +739,62 @@ mod tests {
             Source::new(&item, format!("http://{address}/rest/stream.view?s={salt}&id={id}"),
                 String::new(), None)
         };
-        let waves = WaveHub::shared();
+        let root = tempfile::tempdir().unwrap();
+        let open = |user: &str| WaveHub::with_cache(Cache::at(Some(root.path().into()),
+            &crate::navidrome::ServerConfig { user: user.into(), ..Default::default() }));
+        let waves = open("first");
         waves.prepare(Some(source("one", "a")));
         let (mut socket, _) = accept_request(&listener);
         let audio = include_bytes!("../testdata/tone.opus");
         write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", audio.len()).unwrap();
         socket.write_all(audio).unwrap();
-        drop(listener);
+        drop(socket);
         wait_for_analysis(&waves);
-        assert!(matches!(waves.load(Some(source("one", "b"))), Update::Ready(_)));
+        let Update::Ready(first) = waves.load(Some(source("one", "b"))) else { panic!("memory miss") };
+        drop(waves);
+        let waves = open("first");
+        waves.prepare(Some(source("one", "c")));
+        wait_for_analysis(&waves);
+        assert!(matches!(waves.load(Some(source("one", "d"))), Update::Ready(p) if p == first));
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock, "second download");
+        drop(listener);
         assert!(matches!(waves.load(Some(source("two", "b"))), Update::Loading));
         wait_for_analysis(&waves);
         assert!(matches!(waves.poll(), Some(Update::Unavailable)));
+        let other = open("other");
+        other.load(Some(source("one", "b")));
+        wait_for_analysis(&other);
+        assert!(matches!(other.poll(), Some(Update::Unavailable)));
+    }
+
+    #[test]
+    fn local_wave_rejects_invalid_levels_and_same_size_replacements() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("local.wav");
+        let target = path.to_str().unwrap();
+        let open = || Cache::at(Some(root.path().into()), &crate::navidrome::ServerConfig::default());
+        let load = || {
+            let waves = WaveHub::with_cache(open());
+            waves.load(Some(local(target)));
+            wait_for_analysis(&waves);
+            let Some(Update::Ready(peaks)) = waves.poll() else { panic!("missing local wave") };
+            peaks
+        };
+        let mut samples = vec![2_000; CHUNK * 8];
+        samples[..CHUNK * 4].fill(16_000);
+        std::fs::write(&path, wav_pcm16(&samples, 48_000)).unwrap();
+        let entry = local(target).key.disk_entry(&open(), false).unwrap();
+        let mut invalid = 1.0f32.to_le_bytes().repeat(BARS);
+        invalid[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        entry.write(&[&invalid], WAVES_PER_BUCKET).unwrap();
+        let first = load();
+        assert!(first[0] > 2.0 * first[BARS - 1]);
+        samples.reverse();
+        std::fs::write(&path, wav_pcm16(&samples, 48_000)).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(60)).unwrap();
+        let second = load();
+        assert!(second[BARS - 1] > 2.0 * second[0]);
     }
 
     fn wav_pcm16(samples: &[i16], rate: u32) -> Vec<u8> {

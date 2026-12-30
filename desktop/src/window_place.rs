@@ -3,6 +3,23 @@
 
 use std::path::{Path, PathBuf};
 use crate::{Appearance, VisualizationMode};
+use slint::winit_030::winit::{self, dpi::{PhysicalPosition, PhysicalSize}};
+
+pub(super) fn work_area(monitor: &winit::monitor::MonitorHandle) -> (PhysicalPosition<i32>, PhysicalSize<u32>) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+        use winit::platform::windows::MonitorHandleExtWindows;
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: winit owns this monitor handle and info is a sized, writable MONITORINFO.
+        if unsafe { GetMonitorInfoW(monitor.hmonitor() as _, &mut info) } != 0 {
+            let r = info.rcWork;
+            return (PhysicalPosition::new(r.left, r.top),
+                PhysicalSize::new((r.right - r.left) as u32, (r.bottom - r.top) as u32));
+        }
+    }
+    (monitor.position(), monitor.size())
+}
 
 impl Copy for Appearance {}
 
@@ -21,6 +38,7 @@ pub struct Place {
     pub appearance: Appearance,
     pub preamp: Option<f32>,
     pub bands: Option<[f32; 10]>,
+    pub ultra_position: Option<(f32, f32)>,
     pub mini_position: Option<(f32, f32)>,
     pub normal_position: Option<(f32, f32)>,
 }
@@ -44,6 +62,7 @@ pub fn same(left: Place, right: Place) -> bool {
     (left.x - right.x).abs() < 0.5
         && (left.y - right.y).abs() < 0.5
         && left.mode == right.mode
+        && same_position(left.ultra_position, right.ultra_position)
         && same_position(left.mini_position, right.mini_position)
         && same_position(left.normal_position, right.normal_position)
         && near(left.width, right.width, 0.5)
@@ -84,6 +103,9 @@ fn save_at(path: &Path, place: Place) -> std::io::Result<bool> {
         return Ok(false);
     }
     let mut body = format!("x = {}\ny = {}\n", place.x, place.y);
+    if let Some((x, y)) = place.ultra_position {
+        body.push_str(&format!("ultra-x = {x}\nultra-y = {y}\n"));
+    }
     if let Some((x, y)) = place.mini_position {
         body.push_str(&format!("mini-x = {x}\nmini-y = {y}\n"));
     }
@@ -115,6 +137,9 @@ fn save_at(path: &Path, place: Place) -> std::io::Result<bool> {
         ));
     }
     let look = place.appearance;
+    if look.auto_hide {
+        body.push_str("ultra-auto-hide = true\n");
+    }
     if look != Appearance::default() {
         body.push_str(&format!(
             "theme = {}\nadaptive-theme = {}\naccent = \"{:02x}{:02x}{:02x}\"\n\
@@ -123,6 +148,10 @@ fn save_at(path: &Path, place: Place) -> std::io::Result<bool> {
             look.preset, look.adaptive, look.accent.red(), look.accent.green(), look.accent.blue(),
             look.opacity, look.blur, look.wave_width, look.wave_gap, look.round_bars,
             look.speed, look.notice_corner,
+        ));
+        body.push_str(&format!(
+            "lyrics-size = {}\nlyrics-color = {}\nlyrics-opacity = {}\n",
+            look.lyrics_size, look.lyrics_color, look.lyrics_opacity,
         ));
     }
     match place.visualizer_mode {
@@ -133,6 +162,9 @@ fn save_at(path: &Path, place: Place) -> std::io::Result<bool> {
         VisualizationMode::Waterfall => body.push_str("visualizer = \"waterfall\"\n"),
         VisualizationMode::Vectorscope => body.push_str("visualizer = \"vectorscope\"\n"),
         VisualizationMode::Chroma => body.push_str("visualizer = \"chroma\"\n"),
+        VisualizationMode::Vinyl => body.push_str("visualizer = \"vinyl\"\n"),
+        VisualizationMode::AnalogVu => body.push_str("visualizer = \"analog-vu\"\n"),
+        VisualizationMode::CircularSpectrum => body.push_str("visualizer = \"circular-spectrum\"\n"),
     }
     if let Some(preamp) = place.preamp {
         body.push_str(&format!("preamp = {preamp}\n"));
@@ -163,6 +195,8 @@ pub fn parse(text: &str) -> Option<Place> {
     let mut appearance = Appearance::default();
     let mut preamp = None;
     let mut bands = None;
+    let mut ultra_x = None;
+    let mut ultra_y = None;
     let mut mini_x = None;
     let mut mini_y = None;
     let mut normal_x = None;
@@ -179,13 +213,16 @@ pub fn parse(text: &str) -> Option<Place> {
         match key.trim() {
             "x" => x = parse_f32(value),
             "y" => y = parse_f32(value),
+            "ultra-x" => ultra_x = parse_f32(value),
+            "ultra-y" => ultra_y = parse_f32(value),
+            "ultra-auto-hide" => appearance.auto_hide = parse_bool(value).unwrap_or(false),
             "mini-x" => mini_x = parse_f32(value),
             "mini-y" => mini_y = parse_f32(value),
             "normal-x" => normal_x = parse_f32(value),
             "normal-y" => normal_y = parse_f32(value),
             "mode" => {
                 if let Ok(parsed) = value.parse::<i32>() {
-                    if (0..=2).contains(&parsed) {
+                    if (0..=3).contains(&parsed) {
                         mode = Some(parsed);
                     }
                 }
@@ -216,12 +253,18 @@ pub fn parse(text: &str) -> Option<Place> {
             "round-bars" => appearance.round_bars = parse_bool(value).unwrap_or(true),
             "animation-speed" => read_setting(value, &mut appearance.speed, 0..=3),
             "notice-corner" => read_setting(value, &mut appearance.notice_corner, 0..=4),
+            "lyrics-size" => read_setting(value, &mut appearance.lyrics_size, 16..=36),
+            "lyrics-color" => read_setting(value, &mut appearance.lyrics_color, 0..=4),
+            "lyrics-opacity" => read_setting(value, &mut appearance.lyrics_opacity, 0..=100),
             "visualizer" => visualizer_mode = match value {
                 "spectrum" => VisualizationMode::Spectrum,
                 "scope" => VisualizationMode::Scope,
                 "waterfall" => VisualizationMode::Waterfall,
                 "vectorscope" => VisualizationMode::Vectorscope,
                 "chroma" => VisualizationMode::Chroma,
+                "vinyl" => VisualizationMode::Vinyl,
+                "analog-vu" => VisualizationMode::AnalogVu,
+                "circular-spectrum" => VisualizationMode::CircularSpectrum,
                 "stereo" => VisualizationMode::Stereo,
                 // Earlier versions saved the L/R toggle as a boolean.
                 _ if parse_bool(value) == Some(true) => VisualizationMode::Stereo,
@@ -246,6 +289,7 @@ pub fn parse(text: &str) -> Option<Place> {
         appearance,
         preamp,
         bands,
+        ultra_position: ultra_x.zip(ultra_y),
         mini_position: mini_x.zip(mini_y),
         normal_position: normal_x.zip(normal_y),
     })
@@ -322,8 +366,21 @@ mod tests {
             appearance: Appearance::default(),
             preamp: None,
             bands: None,
+            ultra_position: None,
             mini_position: None,
             normal_position: None,
+        }
+    }
+
+    #[test]
+    fn restored_visualizer_preserves_the_artwork_and_needle_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("window-place.toml");
+        let mut place = bare(80.0, 60.0);
+        for mode in [VisualizationMode::Vinyl, VisualizationMode::AnalogVu, VisualizationMode::CircularSpectrum] {
+            place.visualizer_mode = mode;
+            save_at(&path, place).unwrap();
+            assert_eq!(parse(&std::fs::read_to_string(&path).unwrap()), Some(place));
         }
     }
 
@@ -355,9 +412,22 @@ mod tests {
     #[test]
     fn malformed_appearance_does_not_override_legacy_theme_or_geometry() {
         let place = parse("x=-2\ny=3\nadaptive-theme=false\ntheme=8\nopacity=-1\nblur=101\n\
-                           wave-width=0\nwave-gap=-4\naccent=+11abc\nanimation-speed=4\nnotice-corner=5").unwrap();
+                           wave-width=0\nwave-gap=-4\naccent=+11abc\nanimation-speed=4\nnotice-corner=5\n\
+                           lyrics-size=0\nlyrics-color=5\nlyrics-opacity=101").unwrap();
         assert_eq!(place.appearance, Appearance { adaptive: false, ..Appearance::default() });
         assert_eq!((place.x, place.y), (-2.0, 3.0));
+    }
+
+    #[test]
+    fn transparent_lyrics_and_large_type_survive_restart_without_changing_the_player_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("window-place.toml");
+        let mut place = bare(80.0, 60.0);
+        place.appearance.lyrics_size = 36;
+        place.appearance.lyrics_color = 4;
+        place.appearance.lyrics_opacity = 0;
+        save_at(&path, place).unwrap();
+        assert_eq!(parse(&std::fs::read_to_string(path).unwrap()), Some(place));
     }
 
     #[test]
@@ -405,6 +475,30 @@ mod tests {
         let bands = place.bands.unwrap();
         assert_eq!(bands[5], 6.0);
         assert_eq!(bands[9], 12.0);
+    }
+
+    #[test]
+    fn ultra_restores_its_edge_without_overwriting_other_modes() {
+        let place = parse("x=-380\ny=80\nmode=3\nultra-x=-380\nultra-y=80\nultra-auto-hide=true\n\
+                           mini-x=70\nmini-y=44\nnormal-x=130\nnormal-y=10").unwrap();
+        assert_eq!(place.mode, Some(3));
+        assert_eq!(place.ultra_position, Some((-380., 80.)));
+        assert_eq!(place.mini_position, Some((70., 44.)));
+        assert_eq!(place.normal_position, Some((130., 10.)));
+        assert!(place.appearance.auto_hide);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("window-place.toml");
+        assert!(save_at(&path, place).unwrap());
+        assert!(!save_at(&path, place).unwrap());
+        let restored = parse(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(restored, place);
+        for invalid in ["ultra-x=7", "ultra-y=5\nultra-x=NaN"] {
+            let settings = parse(&format!("x=1\ny=2\n{invalid}")).unwrap();
+            assert_eq!(settings.ultra_position, None);
+        }
+        let mut moved = restored;
+        moved.ultra_position = Some((1., 3.));
+        assert!(!same(moved, place));
     }
 
     #[test]
