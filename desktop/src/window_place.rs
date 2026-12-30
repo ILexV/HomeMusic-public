@@ -2,7 +2,9 @@
 //! A file that only has `x` and `y` still loads.
 
 use std::path::{Path, PathBuf};
-use crate::VisualizationMode;
+use crate::{Appearance, VisualizationMode};
+
+impl Copy for Appearance {}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Place {
@@ -16,7 +18,7 @@ pub struct Place {
     pub eq_on: Option<bool>,
     pub eq_open: Option<bool>,
     pub visualizer_mode: VisualizationMode,
-    pub adaptive_theme: bool,
+    pub appearance: Appearance,
     pub preamp: Option<f32>,
     pub bands: Option<[f32; 10]>,
     pub mini_position: Option<(f32, f32)>,
@@ -51,7 +53,7 @@ pub fn same(left: Place, right: Place) -> bool {
         && left.eq_on == right.eq_on
         && left.eq_open == right.eq_open
         && left.visualizer_mode == right.visualizer_mode
-        && left.adaptive_theme == right.adaptive_theme
+        && left.appearance == right.appearance
         && near(left.preamp, right.preamp, 0.05)
         && match (left.bands, right.bands) {
             (Some(left), Some(right)) => left.iter().zip(right).all(|(a, b)| (a - b).abs() < 0.05),
@@ -112,8 +114,16 @@ fn save_at(path: &Path, place: Place) -> std::io::Result<bool> {
             if eq_open { "true" } else { "false" }
         ));
     }
-    if !place.adaptive_theme {
-        body.push_str("adaptive-theme = false\n");
+    let look = place.appearance;
+    if look != Appearance::default() {
+        body.push_str(&format!(
+            "theme = {}\nadaptive-theme = {}\naccent = \"{:02x}{:02x}{:02x}\"\n\
+             opacity = {}\nblur = {}\nwave-width = {}\nwave-gap = {}\nround-bars = {}\n\
+             animation-speed = {}\nnotice-corner = {}\n",
+            look.preset, look.adaptive, look.accent.red(), look.accent.green(), look.accent.blue(),
+            look.opacity, look.blur, look.wave_width, look.wave_gap, look.round_bars,
+            look.speed, look.notice_corner,
+        ));
     }
     match place.visualizer_mode {
         VisualizationMode::Cover => {}
@@ -150,7 +160,7 @@ pub fn parse(text: &str) -> Option<Place> {
     let mut eq_on = None;
     let mut eq_open = None;
     let mut visualizer_mode = VisualizationMode::Cover;
-    let mut adaptive_theme = true;
+    let mut appearance = Appearance::default();
     let mut preamp = None;
     let mut bands = None;
     let mut mini_x = None;
@@ -192,7 +202,20 @@ pub fn parse(text: &str) -> Option<Place> {
             }
             "eq" => eq_on = parse_bool(value),
             "eq-open" => eq_open = parse_bool(value),
-            "adaptive-theme" => adaptive_theme = parse_bool(value).unwrap_or(true),
+            "adaptive-theme" => appearance.adaptive = parse_bool(value).unwrap_or(true),
+            "theme" => read_setting(value, &mut appearance.preset, 0..=3),
+            "accent" if value.len() == 6 && value.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                if let Ok(rgb) = u32::from_str_radix(value, 16) {
+                    appearance.accent = slint::Color::from_argb_encoded(0xff00_0000 | rgb);
+                }
+            }
+            "opacity" => read_setting(value, &mut appearance.opacity, 45..=100),
+            "blur" => read_setting(value, &mut appearance.blur, 0..=100),
+            "wave-width" => read_setting(value, &mut appearance.wave_width, 1..=6),
+            "wave-gap" => read_setting(value, &mut appearance.wave_gap, 0..=4),
+            "round-bars" => appearance.round_bars = parse_bool(value).unwrap_or(true),
+            "animation-speed" => read_setting(value, &mut appearance.speed, 0..=3),
+            "notice-corner" => read_setting(value, &mut appearance.notice_corner, 0..=4),
             "visualizer" => visualizer_mode = match value {
                 "spectrum" => VisualizationMode::Spectrum,
                 "scope" => VisualizationMode::Scope,
@@ -220,7 +243,7 @@ pub fn parse(text: &str) -> Option<Place> {
         eq_on,
         eq_open,
         visualizer_mode,
-        adaptive_theme,
+        appearance,
         preamp,
         bands,
         mini_position: mini_x.zip(mini_y),
@@ -240,6 +263,12 @@ pub fn usable_size(width: Option<f32>, height: Option<f32>) -> Option<(f32, f32)
         Some((width, height))
     } else {
         None
+    }
+}
+
+fn read_setting(value: &str, target: &mut i32, range: std::ops::RangeInclusive<i32>) {
+    if let Some(n) = value.parse::<i32>().ok().filter(|n| range.contains(n)) {
+        *target = n;
     }
 }
 
@@ -290,7 +319,7 @@ mod tests {
             eq_on: None,
             eq_open: None,
             visualizer_mode: VisualizationMode::Cover,
-            adaptive_theme: true,
+            appearance: Appearance::default(),
             preamp: None,
             bands: None,
             mini_position: None,
@@ -321,6 +350,14 @@ mod tests {
         assert_eq!(place.width, None);
         assert_eq!(place.large_queue_width, None);
         assert_eq!(place.volume, None);
+    }
+
+    #[test]
+    fn malformed_appearance_does_not_override_legacy_theme_or_geometry() {
+        let place = parse("x=-2\ny=3\nadaptive-theme=false\ntheme=8\nopacity=-1\nblur=101\n\
+                           wave-width=0\nwave-gap=-4\naccent=+11abc\nanimation-speed=4\nnotice-corner=5").unwrap();
+        assert_eq!(place.appearance, Appearance { adaptive: false, ..Appearance::default() });
+        assert_eq!((place.x, place.y), (-2.0, 3.0));
     }
 
     #[test]
@@ -426,7 +463,7 @@ mod tests {
         let mut place = bare(80.0, 60.0);
         assert!(save_at(&path, place).unwrap());
         assert!(!save_at(&path, place).unwrap());
-        for change in 0..20 {
+        for change in 0..29 {
             match change {
                 0 => place.x = 100.0,
                 1 => place.mode = Some(0),
@@ -446,7 +483,16 @@ mod tests {
                 15 => place.visualizer_mode = VisualizationMode::Waterfall,
                 16 => place.visualizer_mode = VisualizationMode::Vectorscope,
                 17 => place.visualizer_mode = VisualizationMode::Chroma,
-                18 => place.adaptive_theme = false,
+                18 => place.appearance.adaptive = false,
+                19 => place.appearance.preset = 3,
+                20 => place.appearance.accent = slint::Color::from_rgb_u8(1, 25, 240),
+                21 => place.appearance.opacity = 100,
+                22 => place.appearance.blur = 0,
+                23 => place.appearance.wave_width = 1,
+                24 => place.appearance.wave_gap = 0,
+                25 => place.appearance.round_bars = false,
+                26 => place.appearance.speed = 0,
+                27 => place.appearance.notice_corner = 4,
                 _ => place.visualizer_mode = VisualizationMode::Cover,
             }
             assert!(save_at(&path, place).unwrap(), "change {change}");

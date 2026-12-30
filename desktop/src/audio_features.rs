@@ -159,6 +159,9 @@ impl State {
         let tick = self.tick.get().wrapping_add(1);
         self.tick.set(tick);
         if let Some(ui) = self.ctx.ui.upgrade() {
+            if let Some(update) = self.ctx.waves.poll() {
+                crate::show_wave(&ui, update);
+            }
             let active = self.meter.borrow_mut().sync_mode(&ui, &mut self.ctx.player.borrow_mut());
             if active != self.frame_timer.running() {
                 if active { self.frame_timer.restart(); } else { self.frame_timer.stop(); }

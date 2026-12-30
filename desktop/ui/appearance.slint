@@ -1,0 +1,123 @@
+import { Button, CheckBox, ComboBox, Slider } from "std-widgets.slint";
+import { Appearance, Theme, ScrollPort } from "theme.slint";
+
+component Caption inherits Text {
+    color: Theme.text;
+    vertical-alignment: center;
+    width: 178px;
+}
+
+component Adjustment inherits HorizontalLayout {
+    in property <string> label;
+    in property <int> amount;
+    in property <int> minimum: 0;
+    in property <int> maximum: 100;
+    in property <string> unit: "%";
+    callback adjust(int);
+    spacing: 12px;
+    Caption { text: root.label; }
+    Slider {
+        accessible-label: root.label;
+        minimum: root.minimum; maximum: root.maximum; step: 1; value: root.amount;
+        changed(value) => { root.adjust(round(value)); }
+    }
+    Text {
+        text: root.amount + root.unit; color: Theme.muted;
+        width: 50px; horizontal-alignment: right; vertical-alignment: center;
+    }
+}
+
+export component AppearancePanel inherits Rectangle {
+    in-out property <Appearance> look;
+    background: Theme.panel;
+    ScrollPort {
+        VerticalLayout {
+            padding: 24px; spacing: 10px;
+            HorizontalLayout {
+                Text { text: "Внешний вид"; color: Theme.text; font-size: 22px; font-weight: 600; }
+                Button { text: "Сбросить оформление"; clicked => { root.look = {}; } }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                Caption { text: "Тема"; }
+                ComboBox {
+                    accessible-label: "Тема"; model: ["Classic", "OLED Black", "Glass", "Light"];
+                    current-index: root.look.preset;
+                    selected(value) => { root.look.preset = self.current-index; }
+                }
+            }
+            if Theme.glass : Adjustment {
+                label: "Непрозрачность окна"; minimum: 45; amount: root.look.opacity;
+                adjust(value) => { root.look.opacity = value; }
+            }
+            if Theme.glass : Text {
+                text: "Прозрачность доступна в Windows 11 с поддержкой Acrylic.";
+                color: Theme.muted; wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 12px; cross-axis-alignment: center;
+                CheckBox {
+                    text: "Цвет обложки"; checked: root.look.adaptive;
+                    toggled => { root.look.adaptive = self.checked; }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Rectangle { width: 16px; height: 16px; border-radius: 8px; background: Theme.orange; }
+                Text { text: "Текущий акцент"; color: Theme.muted; }
+            }
+            if !root.look.adaptive : VerticalLayout {
+                spacing: 4px;
+                Adjustment {
+                    label: "Красный"; maximum: 255; unit: ""; amount: root.look.accent.red;
+                    adjust(v) => { root.look.accent = rgb(v, root.look.accent.green, root.look.accent.blue); }
+                }
+                Adjustment {
+                    label: "Зелёный"; maximum: 255; unit: ""; amount: root.look.accent.green;
+                    adjust(v) => { root.look.accent = rgb(root.look.accent.red, v, root.look.accent.blue); }
+                }
+                Adjustment {
+                    label: "Синий"; maximum: 255; unit: ""; amount: root.look.accent.blue;
+                    adjust(v) => { root.look.accent = rgb(root.look.accent.red, root.look.accent.green, v); }
+                }
+            }
+            if root.look.adaptive && root.look.preset != 1 : Adjustment {
+                label: "Размытие фона"; amount: root.look.blur;
+                adjust(value) => { root.look.blur = value; }
+            }
+            Rectangle { height: 1px; background: Theme.line; }
+            Text { text: "Волна воспроизведения"; color: Theme.text; font-size: 17px; font-weight: 600; }
+            Adjustment {
+                label: "Ширина столбиков"; minimum: 1; maximum: 6; unit: " px"; amount: root.look.wave-width;
+                adjust(value) => { root.look.wave-width = value; }
+            }
+            Adjustment {
+                label: "Интервал"; maximum: 4; unit: " px"; amount: root.look.wave-gap;
+                adjust(value) => { root.look.wave-gap = value; }
+            }
+            CheckBox {
+                text: "Скруглённые столбики"; checked: root.look.round-bars;
+                toggled => { root.look.round-bars = self.checked; }
+            }
+            Rectangle { height: 1px; background: Theme.line; }
+            HorizontalLayout {
+                spacing: 12px;
+                Caption { text: "Анимации плеера"; }
+                ComboBox {
+                    accessible-label: "Анимации плеера"; model: ["Выключены", "Быстрые", "Обычные", "Медленные"];
+                    current-index: root.look.speed;
+                    selected(value) => { root.look.speed = self.current-index; }
+                }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                Caption { text: "Карточка трека"; }
+                ComboBox {
+                    accessible-label: "Карточка трека";
+                    model: ["Выключена", "Справа внизу", "Слева внизу", "Справа вверху", "Слева вверху"];
+                    current-index: root.look.notice-corner;
+                    selected(value) => { root.look.notice-corner = self.current-index; }
+                }
+            }
+            Text { text: "Показывается при смене трека, когда плеер свёрнут или скрыт в трее."; color: Theme.muted; wrap: word-wrap; }
+        }
+    }
+}

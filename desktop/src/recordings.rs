@@ -324,9 +324,12 @@ impl State {
         let (target, cookie) = self.ctx.current_target().ok_or("Не удалось открыть запись")?;
         // Replace only the audio. Re-selecting the row would change the shared
         // occurrence and emit an interruption/start pair for a single listen.
-        player.load_cookie_at(&target, &cookie, state.position_s, !state.playing)?;
-        self.ctx.waves.load(Some(target), &cookie);
-        Ok(())
+        let loaded = player.load_cookie_at(&target, &cookie, state.position_s, !state.playing);
+        if let Some(ui) = self.ctx.ui.upgrade() {
+            crate::load_wave(&ui, &self.ctx.waves, &self.ctx.queue.borrow(), &self.ctx.hub,
+                loaded.is_ok().then_some((target, cookie)));
+        }
+        loaded
     }
 }
 

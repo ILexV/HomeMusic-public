@@ -1,6 +1,7 @@
-import { Button, CheckBox, Palette } from "std-widgets.slint";
+import { Button, Palette } from "std-widgets.slint";
+import { AppearancePanel } from "appearance.slint";
 import { HistoryPanel } from "history.slint";
-import { Theme, ScrollPort } from "theme.slint";
+import { Appearance, Theme, ScrollPort } from "theme.slint";
 import { AudioPanel } from "audio.slint";
 import { ModesPanel, ModeRecommendation } from "modes.slint";
 import { SoundPanel } from "sound.slint";
@@ -25,8 +26,13 @@ export component ToolsWindow inherits Window {
     min-width: 760px;
     min-height: 560px;
     in-out property <int> active-panel: 0;
-    callback change-theme(bool);
-    init => { Palette.color-scheme = ColorScheme.dark; }
+    in-out property <Appearance> look <=> Theme.look;
+    callback change-appearance(Appearance);
+    init => { Palette.color-scheme = Theme.light ? ColorScheme.light : ColorScheme.dark; }
+    changed look => {
+        Palette.color-scheme = Theme.light ? ColorScheme.light : ColorScheme.dark;
+        root.change-appearance(root.look);
+    }
     in-out property <float> audio-crossfade: 0;
     in-out property <bool> audio-overlap-album: false;
     in-out property <bool> audio-beat-mix: false;
@@ -199,12 +205,8 @@ export component ToolsWindow inherits Window {
                     padding: 12px;
                     spacing: 5px;
                     Text { text: "Настройки"; color: Theme.text; font-size: 22px; font-weight: 600; }
-                    CheckBox {
-                        text: "Цвет обложки";
-                        checked: Theme.adaptive;
-                        toggled => { root.change-theme(self.checked); }
-                    }
                     for entry in [
+                        { panel: 11, group: "", name: "Внешний вид" },
                         { panel: 0, group: "Воспроизведение", name: "Звук и переходы" },
                         { panel: 9, group: "", name: "Профили EQ" },
                         { panel: 1, group: "", name: "Режим очереди" },
@@ -242,6 +244,7 @@ export component ToolsWindow inherits Window {
                 audio-set-beat-mix(value) => { root.audio-set-beat-mix(value); }
                 audio-set-normalization(value) => { root.audio-set-normalization(value); }
             }
+            if root.active-panel == 11 : AppearancePanel { look <=> root.look; }
             if root.active-panel == 9 : SoundPanel {}
             if root.active-panel == 10 : HistoryPanel {}
             if root.active-panel == 1 : ModesPanel {

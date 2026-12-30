@@ -1,12 +1,16 @@
 import { Large } from "large.slint";
 import { Medium } from "medium.slint";
 import { Mini } from "mini.slint";
-import { Equalizer, ModeSwitch, NowPlayingArt, StereoLevels, Theme, TitleButton, VisualizationMode } from "theme.slint";
+import { ArtFade, Equalizer, ModeSwitch, NowPlayingArt, StereoLevels, Theme, TitleButton, VisualizationMode } from "theme.slint";
 export { VisualizationMode, Theme }
+export { Appearance } from "theme.slint";
+export { TrackNotice } from "track-notice.slint";
 export { ListeningHistory, HistoryRow } from "history.slint";
 import { MusicView } from "music-view.slint";
 
 export { ItemActions, TrackList, TrackPlacement } from "item-menus.slint";
+import { QueueArtwork, QueueThumbnail } from "queue.slint";
+export { QueueArtwork, QueueThumbnail }
 import { AlbumItem, AlbumSections, ArtistItem, CatalogHit, HomeRow, HomeSection, QueueItem } from "types.slint";
 import { SoundProfiles } from "sound.slint";
 export { SoundProfiles }
@@ -36,14 +40,17 @@ export enum Mode { mini, medium, large }
 export component AppWindow inherits Window {
     title: "HomeMusic";
     icon: @image-url("../assets/icon.png");
-    background: Theme.bg;
+    in property <bool> glass;
+    background: root.glass && Theme.glass && !root.music-mode
+        ? Theme.bg.with-alpha(Theme.look.opacity / 100) : Theme.bg;
     default-font-size: 14px;
     no-frame: true;
     in property <bool> settings-focused;
     always-on-top: root.mode == Mode.mini && !root.music-mode && !root.settings-focused;
     resize-border-width: root.music-mode ? 0px : 6px;
     forward-focus: keys;
-    min-width: root.mode == Mode.mini ? 520px : (root.mode == Mode.medium ? 420px : 1000px);
+    out property <length> layout-min-width: root.mode == Mode.mini ? 520px : (root.mode == Mode.medium ? 420px : 1000px);
+    min-width: root.layout-min-width;
     min-height: root.layout-min-height;
     out property <length> layout-min-height: (root.mode == Mode.mini ? 150px : (root.mode == Mode.medium ? 560px : 660px)) + (root.eq-open ? root.eq-panel-height : 0px);
 
@@ -58,7 +65,15 @@ export component AppWindow inherits Window {
     in-out property <string> status;
     in-out property <string> error;
     in-out property <image> cover;
-    in-out property <bool> has-cover: false;
+    callback track-started();
+    in property <color> art-color: #e8872a;
+    in property <bool> art-tinted;
+    private property <color> accent: root.art-color;
+    private property <float> tint: root.art-tinted ? 1 : 0;
+    animate accent, tint { duration: 340ms * Theme.motion; easing: ease-in-out; }
+    callback apply-palette(color, float);
+    changed accent => { root.apply-palette(root.accent, root.tint); }
+    changed tint => { root.apply-palette(root.accent, root.tint); }
     in-out property <bool> music-mode;
     in property <image> backdrop;
     in property <[LyricLine]> lyrics-lines;
@@ -110,6 +125,9 @@ export component AppWindow inherits Window {
     in-out property <[float]> bands;
     in-out property <bool> playing;
     in-out property <[QueueItem]> queue;
+    out property <bool> queue-visible: !root.music-mode && !root.visualizer-expanded &&
+        (root.mode == Mode.large || (root.mode == Mode.medium && !root.album-open && !root.catalog-open));
+    changed queue-visible => { QueueArtwork.enabled = root.queue-visible; }
     in-out property <int> current-queue-row: -1;
     in-out property <string> queue-title: "Очередь";
     in-out property <string> queue-total;
@@ -270,14 +288,14 @@ export component AppWindow inherits Window {
                 y: parent.height - self.height - 12px;
                 width: min(parent.width - 24px, max(title-line.preferred-width, artist-line.preferred-width) + 24px);
                 height: root.splash-artist == "" ? 36px : 54px;
-                background: #151515e6;
+                background: Theme.panel.with-alpha(92%);
                 border-width: 1px;
                 border-color: #ffffff35;
                 border-radius: 8px;
                 visible: root.splash-title != "" && self.opacity > 0;
                 opacity: splash-hold.running ? 1 : 0;
                 animate opacity {
-                    duration: splash-hold.running ? 0ms : 600ms;
+                    duration: splash-hold.running ? 0ms : 600ms * Theme.motion;
                     easing: ease-out;
                 }
                 title-line := Text {
@@ -295,7 +313,7 @@ export component AppWindow inherits Window {
                     width: parent.width - 24px; height: 18px;
                     text: root.splash-artist;
                     visible: self.text != "";
-                    color: #dddddd;
+                    color: Theme.muted;
                     font-size: 14px;
                     vertical-alignment: center;
                     overflow: elide;
@@ -327,15 +345,26 @@ export component AppWindow inherits Window {
             visible: !root.music-mode;
             width: 100%;
             height: 100%;
-            background: Theme.bg;
             border-width: 1px;
-            border-color: Theme.orange;
+            border-color: Theme.orange.with-alpha(62%);
 
+            ArtFade {
+                x: 1px; y: 1px;
+                width: parent.width - 2px; height: parent.height - 2px;
+                source: Theme.adaptive && Theme.look.preset != 1 && Theme.look.blur > 0 ? root.backdrop : self.blank;
+                private property <image> blank;
+                opacity: Theme.glass ? (root.mode == Mode.mini ? 0.20 : 0.13) : 0.07;
+            }
+            Rectangle {
+                x: 1px; y: 1px;
+                width: parent.width - 2px; height: parent.height - 2px;
+                background: @linear-gradient(125deg, transparent, Theme.bg.with-alpha(52%));
+            }
             VerticalLayout {
                 padding: 1px;
                 Rectangle {
                     height: 28px;
-                    background: Theme.panel;
+                    background: Theme.player-panel;
 
                     WindowMoveArea {
                         HorizontalLayout {
@@ -426,7 +455,6 @@ export component AppWindow inherits Window {
                         track-title: root.track-title;
                         track-artist: root.track-artist;
                         cover: root.cover;
-                        has-cover: root.has-cover;
                         visualizer-mode <=> root.visualizer-mode;
                         spectrum-levels: root.spectrum-levels;
                         scope-samples: root.scope-samples;
@@ -468,7 +496,6 @@ export component AppWindow inherits Window {
                         track-album: root.track-album;
                         track-meta: root.track-meta;
                         cover: root.cover;
-                        has-cover: root.has-cover;
                         visualizer-mode <=> root.visualizer-mode;
                         spectrum-levels: root.spectrum-levels;
                         scope-samples: root.scope-samples;
@@ -597,7 +624,6 @@ export component AppWindow inherits Window {
                         albums: root.albums;
                         search <=> root.search;
                         cover: root.cover;
-                        has-cover: root.has-cover;
                         visualizer-mode <=> root.visualizer-mode;
                         spectrum-levels: root.spectrum-levels;
                         scope-samples: root.scope-samples;
@@ -701,7 +727,6 @@ export component AppWindow inherits Window {
         }
         if root.music-mode : MusicView {
             cover: root.cover;
-            has-cover: root.has-cover;
             backdrop: root.backdrop;
             track-title: root.track-title;
             track-artist: root.track-artist;

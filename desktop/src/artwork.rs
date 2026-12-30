@@ -1,40 +1,65 @@
 //! Only the playing cover drives the palette, never thumbnails arriving for the library.
 use slint::{Color, ComponentHandle, Image};
 
-use crate::{AppWindow, ExploreWindow, Theme, ToolsWindow};
+use crate::{AppWindow, Appearance, ExploreWindow, Theme, ToolsWindow};
 
-pub(super) fn bind(ui: &AppWindow, tools: &ToolsWindow, explore: &ExploreWindow, adaptive: bool) {
+pub(super) fn bind(ui: &AppWindow, tools: &ToolsWindow, explore: &ExploreWindow, look: Appearance) {
+    let player = ui.as_weak();
+    let browser = explore.as_weak();
+    tools.on_change_appearance(move |look| {
+        if let (Some(ui), Some(explore)) = (player.upgrade(), browser.upgrade()) {
+            let previous = ui.global::<Theme>().get_look();
+            ui.global::<Theme>().set_look(look);
+            explore.global::<Theme>().set_look(look);
+            if previous.preset != look.preset || previous.adaptive != look.adaptive
+                || previous.accent != look.accent || previous.blur != look.blur
+            {
+                ui.invoke_refresh_art();
+            }
+        }
+    });
+    // One animation in the player drives all three windows, including hidden dialogs.
     let player = ui.as_weak();
     let settings = tools.as_weak();
     let browser = explore.as_weak();
-    tools.on_change_theme(move |enabled| {
-        if let (Some(ui), Some(tools), Some(explore)) = (player.upgrade(), settings.upgrade(), browser.upgrade()) {
-            ui.global::<Theme>().set_adaptive(enabled);
-            tools.global::<Theme>().set_adaptive(enabled);
-            explore.global::<Theme>().set_adaptive(enabled);
-            ui.invoke_refresh_art();
+    ui.on_apply_palette(move |color, tint| {
+        let (Some(ui), Some(tools), Some(explore)) = (player.upgrade(), settings.upgrade(), browser.upgrade()) else { return };
+        for theme in [ui.global::<Theme>(), tools.global::<Theme>(), explore.global::<Theme>()] {
+            theme.set_orange(color);
+            theme.set_tint(tint);
         }
     });
     let player = ui.as_weak();
-    let settings = tools.as_weak();
-    let browser = explore.as_weak();
     ui.on_refresh_art(move || {
-        let (Some(ui), Some(tools), Some(explore)) = (player.upgrade(), settings.upgrade(), browser.upgrade()) else { return };
-        let adaptive = ui.global::<Theme>().get_adaptive();
-        let full = ui.get_music_mode();
-        let pixels = (ui.get_has_cover() && (adaptive || full)).then(|| ui.get_cover().to_rgba8()).flatten();
-        let color = pixels.as_ref().filter(|_| adaptive).and_then(|p| accent(p.as_bytes())).unwrap_or_default();
-        ui.global::<Theme>().set_art_color(color);
-        tools.global::<Theme>().set_art_color(color);
-        explore.global::<Theme>().set_art_color(color);
-        ui.set_backdrop(pixels.filter(|_| full).and_then(|p| {
+        let Some(ui) = player.upgrade() else { return };
+        let look = ui.global::<Theme>().get_look();
+        let pixels = (look.adaptive || ui.get_music_mode()).then(|| ui.get_cover().to_rgba8()).flatten();
+        let color = pixels.as_ref().filter(|_| look.adaptive).and_then(|p| accent(p.as_bytes()));
+        ui.set_art_tinted(color.is_some());
+        ui.set_art_color(readable(color.unwrap_or(look.accent), ui.global::<Theme>().get_light()));
+        ui.set_backdrop(pixels.filter(|_| look.blur > 0).and_then(|p| {
             let source = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(p.width(), p.height(), p.as_bytes())?;
             let small = image::imageops::thumbnail(&source, 24, 24);
-            let blurred = image::imageops::blur(&small, 2.5);
+            let blurred = image::imageops::blur(&small, look.blur as f32 / 20.0);
             Some(Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(blurred.as_raw(), 24, 24)))
         }).unwrap_or_default());
     });
-    tools.invoke_change_theme(adaptive);
+    tools.set_look(look);
+    tools.invoke_change_appearance(look);
+}
+
+// Keep a user-selected hue visible even at the extremes of the RGB sliders.
+fn readable(color: Color, light: bool) -> Color {
+    let channels = [color.red(), color.green(), color.blue()].map(f32::from);
+    let luma = 0.213 * channels[0] + 0.715 * channels[1] + 0.072 * channels[2];
+    let [r, g, b] = if light && luma > 100.0 {
+        channels.map(|v| v * 100.0 / luma)
+    } else if !light && luma < 140.0 {
+        channels.map(|v| v + (255.0 - v) * (140.0 - luma) / (255.0 - luma))
+    } else {
+        return color;
+    };
+    Color::from_rgb_u8(r.round() as u8, g.round() as u8, b.round() as u8)
 }
 
 // Quantize into a small histogram so opposing hues don't average to gray. Weight
@@ -71,6 +96,18 @@ mod tests {
     #[test]
     fn monochrome_and_transparent_covers_use_the_standard_theme() {
         assert_eq!(accent(&[0, 0, 0, 255, 255, 250, 255, 255, 255, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn custom_accent_stays_visible_on_light_and_dark_panels() {
+        let black = Color::from_rgb_u8(0, 0, 0);
+        let white = Color::from_rgb_u8(255, 255, 255);
+        assert!(readable(white, true).red() <= 110);
+        assert!(readable(black, false).green() >= 135);
+        let turquoise = Color::from_rgb_u8(12, 218, 174);
+        assert_eq!(readable(turquoise, false), turquoise);
+        let light = readable(turquoise, true);
+        assert!(light.green() > light.blue() && light.blue() > light.red());
     }
 
     #[test]

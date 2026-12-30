@@ -2,6 +2,7 @@
 
 mod album_view;
 mod artwork;
+mod track_notice;
 mod history;
 mod commands;
 mod context_actions;
@@ -328,7 +329,8 @@ fn take_events(events: &Mutex<Vec<HubEvent>>) -> Vec<HubEvent> {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
-    slint::BackendSelector::new().backend_name("winit".into()).select()?;
+    slint::BackendSelector::new().backend_name("winit".into())
+        .with_winit_window_attributes_hook(track_notice::window_attributes).select()?;
     let ui = AppWindow::new()?;
     let player = Rc::new(RefCell::new(Player::open(PlayerOptions {
         null_audio: false,
@@ -404,7 +406,7 @@ fn main() -> Result<(), slint::PlatformError> {
         waves: waves.clone(),
     };
     let explore = ExploreWindow::new()?;
-    artwork::bind(&ui, &tools, &explore, session.is_none_or(|place| place.adaptive_theme));
+    artwork::bind(&ui, &tools, &explore, session.map(|place| place.appearance).unwrap_or_default());
     let music_window = ui.as_weak();
     let music_hub = hub_state.clone();
     ui.on_toggle_music(move || {
@@ -414,11 +416,12 @@ fn main() -> Result<(), slint::PlatformError> {
         music_hub.windowed_geometry.set(enter.then(|| window_geometry(&ui)).flatten());
         ui.set_music_mode(enter);
         ui.window().set_fullscreen(enter);
-        ui.invoke_refresh_art();
+        if !ui.global::<Theme>().get_adaptive() { ui.invoke_refresh_art(); }
     });
     context_actions::bind(&ui, &feature_context, &explore);
     let _audio_features = audio_features::bind(&feature_context, &tools);
     let _queue_modes = queue_modes::bind(&feature_context, &tools);
+    bind_queue_artwork(&ui, &hub_state);
     *hub_state.modes.borrow_mut() = Rc::downgrade(&_queue_modes);
     let _stream_details = stream_details::bind(&feature_context, &tools);
     let _offline = offline::bind(&feature_context, &tools);
@@ -1213,20 +1216,12 @@ fn main() -> Result<(), slint::PlatformError> {
             } else {
                 hub_mode.normal_position.set(Some((position.x, position.y)));
             }
-            ui.set_mode(match mode {
-                0 => Mode::Mini,
-                1 => Mode::Medium,
-                _ => Mode::Large,
-            });
-            resize(&ui, mode);
-            let position = if mode == 0 {
-                hub_mode.mini_position.get()
-            } else {
-                hub_mode.normal_position.get()
-            };
-            if let Some((x, y)) = position {
-                ui.window().set_position(slint::LogicalPosition::new(x, y));
-            }
+            ui.set_mode(mode_from_index(mode));
+            let size = preset_size(&ui, mode);
+            set_window_size(&ui, size);
+            let saved = if mode == 0 { hub_mode.mini_position.get() } else { hub_mode.normal_position.get() };
+            let target = saved.map_or(position, |(x, y)| slint::LogicalPosition::new(x, y));
+            position_in_monitor(&ui, target, size);
         }
     });
 
@@ -1287,6 +1282,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let mut windows_media_tried = false;
     #[cfg(windows)]
     let mut mini_pin = mini_pin::MiniPin::default();
+    #[cfg(windows)]
+    let mut glass_window = None;
     timer.start(
         slint::TimerMode::Repeated,
         Duration::from_millis(200),
@@ -1294,6 +1291,10 @@ fn main() -> Result<(), slint::PlatformError> {
             #[cfg(windows)]
             if let Some(ui) = ui_tick.upgrade() {
                 let hwnd = if ui.window().is_visible() { window_hwnd(&ui) } else { None };
+                if glass_window != hwnd {
+                    glass_window = hwnd;
+                    ui.set_glass(hwnd.is_some_and(enable_acrylic));
+                }
                 mini_pin.sync(hwnd, ui.get_mode() == Mode::Mini && !ui.get_music_mode(), mini_pin::explorer::set_pinned);
                 if let Some(hwnd) = hwnd.filter(|_| !windows_media_tried) {
                     windows_media_tried = true;
@@ -1333,9 +1334,6 @@ fn main() -> Result<(), slint::PlatformError> {
                     &status_tick,
                 );
                 poll_mix(&hub_tick);
-                if let Some(update) = waves_tick.poll() {
-                    show_wave(&ui, update);
-                }
                 let player = player_tick.borrow();
                 let snapshot = player.snapshot();
                 hub_tick.listening.borrow_mut().tick(&snapshot, &queue_tick.borrow(), &hub_tick);
@@ -1417,6 +1415,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }).map_err(|e| slint::PlatformError::Other(e.to_string()))?;
     }
+    let _track_notice = track_notice::bind(&feature_context)?;
     let result = ui.run();
     record_playback(&ui, &hub_state, &queue.borrow(), &player.borrow().snapshot(), true);
     result
@@ -1510,7 +1509,7 @@ fn current_place(ui: &AppWindow, hub: &HubState) -> Option<window_place::Place> 
         eq_on: Some(ui.get_eq_on()),
         eq_open: Some(ui.get_eq_open()),
         visualizer_mode: ui.get_visualizer_mode(),
-        adaptive_theme: ui.global::<Theme>().get_adaptive(),
+        appearance: ui.global::<Theme>().get_look(),
         preamp: Some(ui.get_preamp()),
         bands: Some(bands_from_ui(ui)),
         mini_position: hub.mini_position.get(),
@@ -1537,7 +1536,7 @@ fn apply_session(ui: &AppWindow, session: Option<window_place::Place>) {
     {
         ui.window().set_size(slint::LogicalSize::new(width, height.max(ui.get_layout_min_height())));
     } else {
-        resize(ui, mode);
+        ui.window().set_size(preset_size(ui, mode));
     }
     if let Some(place) = session {
         ui.window()
@@ -1579,6 +1578,27 @@ fn window_hwnd(ui: &AppWindow) -> Option<isize> {
         raw_window_handle::RawWindowHandle::Win32(win) => Some(win.hwnd.get()),
         _ => None,
     }
+}
+
+#[cfg(windows)]
+fn enable_acrylic(hwnd: isize) -> bool {
+    use windows_sys::Win32::{Foundation::HWND, Graphics::Dwm::*, UI::Controls::MARGINS};
+
+    // Winit creates a transparent, frameless surface. Only expose its alpha
+    // if DWM accepts the material AND extends it behind the whole client area.
+    let margins = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+    let attribute = |name: i32, value: i32| {
+        // SAFETY: the visible player owns this HWND on this thread. Both DWM
+        // attributes take a 32-bit value, read synchronously during the call.
+        unsafe {
+            DwmSetWindowAttribute(hwnd as HWND, name as u32, std::ptr::from_ref(&value).cast(),
+                std::mem::size_of_val(&value) as u32) >= 0
+        }
+    };
+    if !attribute(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW) { return false; }
+    attribute(DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
+    // SAFETY: same HWND, and margins lives for the duration of the call.
+    unsafe { DwmExtendFrameIntoClientArea(hwnd as HWND, &margins) >= 0 }
 }
 
 fn publish_media(
@@ -1719,20 +1739,33 @@ fn reveal(ui: &AppWindow) {
     ui.window().set_minimized(false);
 }
 
-fn empty_wave() -> slint::ModelRc<f32> {
-    slint::ModelRc::from(Rc::new(slint::VecModel::from(Vec::<f32>::new())))
+fn load_wave(
+    ui: &AppWindow, waves: &std::sync::Arc<wave::WaveHub>, queue: &queue::Queue,
+    hub: &HubState, target: Option<(String, String)>,
+) {
+    let source = queue.current().zip(target).map(|(item, (target, cookie))| {
+        wave::Source::new(item, target, cookie, hub.recordings.borrow().selected(item))
+    });
+    show_wave(ui, waves.load(source));
+}
+
+struct WaveModel(std::sync::Arc<Vec<f32>>);
+
+impl slint::Model for WaveModel {
+    type Data = f32;
+    fn row_count(&self) -> usize { self.0.len() }
+    fn row_data(&self, row: usize) -> Option<f32> { self.0.get(row).copied() }
+    fn model_tracker(&self) -> &dyn slint::ModelTracker { &() }
 }
 
 fn show_wave(ui: &AppWindow, update: wave::Update) {
-    let message = match update {
-        wave::Update::Loading => "Загрузка волны…",
-        wave::Update::Cleared => "",
-        wave::Update::Unavailable => "Нет данных волны",
-        wave::Update::Ready(peaks) => {
-            ui.set_wave(slint::ModelRc::from(Rc::new(slint::VecModel::from(peaks))));
-            ""
-        }
+    let (model, message) = match update {
+        wave::Update::Loading => (Default::default(), "Загрузка волны…"),
+        wave::Update::Cleared => (Default::default(), ""),
+        wave::Update::Unavailable => (Default::default(), "Нет данных волны"),
+        wave::Update::Ready(peaks) => (slint::ModelRc::new(WaveModel(peaks)), ""),
     };
+    ui.set_wave(model);
     ui.set_wave_message(message.into());
 }
 
@@ -1779,7 +1812,7 @@ fn push_playback(ui: &AppWindow, state: &player::PlaybackState) {
     ui.set_duration_label(if duration > 0.0 { clock(duration) } else { "—:—".into() }.into());
 }
 
-fn resize(ui: &AppWindow, mode: i32) {
+fn preset_size(ui: &AppWindow, mode: i32) -> slint::LogicalSize {
     // Presets include the title strip; the equalizer expands the same window.
     let (width, mut height) = match mode {
         0 => (560.0, 150.0),
@@ -1789,7 +1822,38 @@ fn resize(ui: &AppWindow, mode: i32) {
     if ui.get_eq_open() {
         height += ui.get_eq_panel_height();
     }
-    ui.window().set_size(slint::LogicalSize::new(width, height));
+    slint::LogicalSize::new(width, height)
+}
+
+fn set_window_size(ui: &AppWindow, size: slint::LogicalSize) {
+    use slint::winit_030::{winit::dpi::LogicalSize, WinitWindowAccessor};
+    // Slint publishes layout constraints after this callback. Without the new
+    // minimum first, the WM clamps a compact resize to the old large layout.
+    let minimum = LogicalSize::new(ui.get_layout_min_width(), ui.get_layout_min_height());
+    ui.window().with_winit_window(|window| window.set_min_inner_size(Some(minimum)));
+    ui.window().set_size(size);
+}
+
+fn position_in_monitor(ui: &AppWindow, target: slint::LogicalPosition, size: slint::LogicalSize) {
+    use slint::winit_030::{winit::dpi::PhysicalPosition, WinitWindowAccessor};
+    let target = target.to_physical(ui.window().scale_factor());
+    ui.window().with_winit_window(|window| {
+        let monitor = window.available_monitors().find(|m| {
+            let origin = m.position();
+            let area = m.size();
+            (origin.x..origin.x + area.width as i32).contains(&target.x)
+                && (origin.y..origin.y + area.height as i32).contains(&target.y)
+        }).or_else(|| window.current_monitor());
+        if let Some(monitor) = monitor {
+            let origin = monitor.position();
+            let area = monitor.size();
+            let size = size.to_physical(monitor.scale_factor() as f32);
+            window.set_outer_position(PhysicalPosition::new(
+                target.x.clamp(origin.x, origin.x + area.width.saturating_sub(size.width) as i32),
+                target.y.clamp(origin.y, origin.y + area.height.saturating_sub(size.height) as i32),
+            ));
+        }
+    });
 }
 
 fn set_eq_open(ui: &AppWindow, open: bool) {
@@ -1808,8 +1872,7 @@ fn set_eq_open(ui: &AppWindow, open: bool) {
         -ui.get_eq_panel_height()
     };
     let height = (size.height + delta).clamp(ui.get_layout_min_height(), 4000.0);
-    ui.window()
-        .set_size(slint::LogicalSize::new(size.width, height));
+    set_window_size(ui, slint::LogicalSize::new(size.width, height));
 }
 
 fn show_bands(ui: &AppWindow, bands: &[f32; 10]) {
@@ -2161,8 +2224,7 @@ fn apply_hub_events(
                             jump(ui, player, queue, config, status, waves, hub, true, Start::Auto);
                         } else {
                             player.borrow_mut().stop();
-                            waves.load(None, "");
-                            ui.set_wave(empty_wave());
+                            show_wave(ui, waves.load(None));
                             clear_track(ui);
                             show_queue(ui, &queue.borrow(), hub);
                         }
@@ -2952,7 +3014,7 @@ fn play_current_at(
     paused: bool,
     start: Start,
 ) -> Result<(), String> {
-    let (target, cookie, cover_id) = {
+    let (target, cover_id) = {
         let mut queue = queue.borrow_mut();
         if let Some(index) = queue.index() {
             queue.set_playback_error(index, None);
@@ -2962,20 +3024,18 @@ fn play_current_at(
             .current()
             .map(|item| item.id.clone())
             .unwrap_or_default();
-        let (target, cookie) = current_target(&queue, config, hub).unzip();
-        (target, cookie.unwrap_or_default(), cover_id)
+        (current_target(&queue, config, hub), cover_id)
     };
-    ui.set_wave(empty_wave());
     hub.listening.borrow_mut().begin(&queue.borrow(), hub, start);
-    let loaded = match target.as_deref() {
-        Some(target) => player.borrow_mut().load_cookie_at(target, &cookie, position_s, paused),
+    let loaded = match &target {
+        Some((target, cookie)) => player.borrow_mut().load_cookie_at(target, cookie, position_s, paused),
         None => {
             let message = "Нет доступного адреса трека или сессии Хаба";
             player.borrow_mut().fail_to_open(message);
             Err(message.into())
         },
     };
-    waves.load(target, &cookie);
+    load_wave(ui, waves, &queue.borrow(), hub, target.filter(|_| loaded.is_ok()));
     maybe_extend_wave(hub, &queue.borrow());
     // The previous cover must not stay on the next track when this one has none.
     show_cover(ui, hub, &cover_id);
@@ -3069,6 +3129,59 @@ fn take_queue_step(player: &mut Player, queue: &mut queue::Queue) -> bool {
     player.take_natural_end() && queue.next()
 }
 
+fn bind_queue_artwork(ui: &AppWindow, hub: &Rc<HubState>) {
+    let tiles = Rc::new(slint::VecModel::<QueueThumbnail>::default());
+    let artwork = ui.global::<QueueArtwork>();
+    artwork.set_tiles(tiles.clone().into());
+    let window = ui.as_weak();
+    let hub = hub.clone();
+    artwork.on_request(move |first, end| {
+        let Some(ui) = window.upgrade() else { return false };
+        let rows = ui.get_queue();
+        let first = first as usize;
+        let end = (end as usize).min(rows.row_count());
+        let count = end.saturating_sub(first);
+        ui.global::<QueueArtwork>().set_first(first as i32);
+        while tiles.row_count() > count {
+            tiles.remove(tiles.row_count() - 1);
+        }
+        let mut deferred = false;
+        for (slot, index) in (first..end).enumerate() {
+            let Some(row) = rows.row_data(index) else { continue };
+            let id = row.song_id.as_str();
+            let prior = tiles.row_data(slot);
+            let same = prior.as_ref().filter(|tile| tile.song_id == id);
+            if same.is_some_and(|tile| tile.cover.size().width > 0) {
+                continue;
+            }
+            // The cover worker also serves the player and library. Leave only
+            // a small batch in flight and reconsider the viewport before more.
+            let cache = hub.covers.borrow();
+            let cover = if id.is_empty() || cache.pending.contains(id) {
+                None
+            } else if let Some(image) = cache.images.get(id) {
+                image.clone()
+            } else if cache.pending.len() >= 8 {
+                deferred = true;
+                None
+            } else {
+                drop(cache);
+                request_cover(&hub, id)
+            };
+            if same.is_some() && cover.is_none() {
+                continue;
+            }
+            let tile = QueueThumbnail { song_id: row.song_id, cover: cover.unwrap_or_default() };
+            if prior.is_some() {
+                tiles.set_row_data(slot, tile);
+            } else {
+                tiles.push(tile);
+            }
+        }
+        deferred
+    });
+}
+
 fn show_queue(ui: &AppWindow, queue: &queue::Queue, hub: &HubState) {
     ui.set_queue_undo_available(queue.has_undo());
     if !queue.is_empty() {
@@ -3127,7 +3240,6 @@ fn show_queue(ui: &AppWindow, queue: &queue::Queue, hub: &HubState) {
 
 fn show_cover(ui: &AppWindow, hub: &HubState, song_id: &str) {
     let cover = request_cover(hub, song_id);
-    ui.set_has_cover(cover.is_some());
     ui.set_cover(cover.unwrap_or_default());
 }
 
@@ -3158,6 +3270,13 @@ fn apply_cover(
     id: &str,
     image: &slint::Image,
 ) {
+    let tiles = ui.global::<QueueArtwork>().get_tiles();
+    for (slot, mut tile) in tiles.iter().enumerate() {
+        if tile.song_id == id {
+            tile.cover = image.clone();
+            tiles.set_row_data(slot, tile);
+        }
+    }
     let rows = hub.rows.borrow();
     apply_home_cover(&ui.get_home_rows(), &rows, id, image);
     for section in ui.get_home_sections().iter() {
@@ -3182,7 +3301,6 @@ fn apply_cover(
     }
     if queue.current().is_some_and(|item| item.id == id) {
         ui.set_cover(image.clone());
-        ui.set_has_cover(true);
     }
 }
 
@@ -3193,7 +3311,6 @@ fn clear_track(ui: &AppWindow) {
     ui.set_track_album(String::new().into());
     ui.set_track_meta(String::new().into());
     ui.set_track_duration(0.0);
-    ui.set_has_cover(false);
     ui.set_cover(slint::Image::default());
     ui.set_queue(slint::ModelRc::from(Rc::new(slint::VecModel::from(Vec::<
         QueueItem,

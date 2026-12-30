@@ -151,11 +151,13 @@ impl State {
         let token = queue.current_token();
         let snapshot = ctx.player.borrow().snapshot();
         if self.starts_playing(token, ctx.hub.listening.borrow().attempt_token(), snapshot.phase) {
-            if let Some(ui) = ctx.ui.upgrade().filter(|ui| {
-                ui.get_visualizer_expanded() && ui.window().is_visible() && !ui.window().is_minimized()
-            }) {
-                if let Some(item) = queue.current() {
-                    ui.invoke_show_track_splash(item.title.trim().into(), item.artist.trim().into());
+            if let Some(ui) = ctx.ui.upgrade() {
+                if crate::track_notice::player_hidden(&ui) {
+                    ui.invoke_track_started();
+                } else if ui.get_visualizer_expanded() {
+                    if let Some(item) = queue.current() {
+                        ui.invoke_show_track_splash(item.title.trim().into(), item.artist.trim().into());
+                    }
                 }
             }
         }
@@ -179,11 +181,7 @@ impl State {
         ctx.hub.offline.protect_current(queue.current());
         crate::show_queue(&ui, &queue, &ctx.hub);
         let target = crate::current_target(&queue, &ctx.config, &ctx.hub);
-        ui.set_wave(crate::empty_wave());
-        match target {
-            Some((target, cookie)) => ctx.waves.load(Some(target), &cookie),
-            None => ctx.waves.load(None, ""),
-        }
+        crate::load_wave(&ui, &ctx.waves, &queue, &ctx.hub, target);
         crate::show_cover(&ui, &ctx.hub, queue.current().map(|item| item.id.as_str()).unwrap_or(""));
         ui.set_error("".into());
     }
@@ -193,12 +191,14 @@ impl State {
         if matches!(snapshot.phase, crate::player::PlaybackPhase::Idle | crate::player::PlaybackPhase::Stopped
             | crate::player::PlaybackPhase::Error | crate::player::PlaybackPhase::Ended) {
             ctx.player.borrow_mut().cancel_preload();
+            ctx.waves.prepare(None);
             self.prepared = None;
             return;
         }
         let queue = ctx.queue.borrow();
         let Some(next) = queue.peek_next_token() else {
             ctx.player.borrow_mut().cancel_preload();
+            ctx.waves.prepare(None);
             self.prepared = None;
             return;
         };
@@ -215,8 +215,14 @@ impl State {
             let Some((target, cookie)) = crate::item_target(item, &ctx.config, &ctx.hub, full_only) else {
                 self.prepared = None;
                 ctx.player.borrow_mut().cancel_preload();
+                ctx.waves.prepare(None);
                 return;
             };
+            // Warm the playing-art cache too, so a normal handoff fades directly
+            // between covers instead of flashing the missing-art icon.
+            crate::request_cover(&ctx.hub, &item.id);
+            ctx.waves.prepare(Some(crate::wave::Source::new(item, target.clone(), cookie.clone(),
+                ctx.hub.recordings.borrow().selected(item))));
             let same_album = queue.current().is_some_and(|current| !current.album.is_empty()
                 && current.album == item.album && !current.artist.is_empty() && current.artist == item.artist);
             let can_mix = beat::eligible(&queue, wave, next_index);
@@ -258,6 +264,8 @@ mod tests {
         assert!(!flow.starts_playing(b, a, PlaybackPhase::Playing));
         assert!(!flow.starts_playing(b, b, PlaybackPhase::Loading));
         assert!(flow.starts_playing(b, b, PlaybackPhase::Playing));
+        assert!(!flow.starts_playing(b, b, PlaybackPhase::Playing));
+        assert!(!flow.starts_playing(b, b, PlaybackPhase::Paused));
         assert!(!flow.starts_playing(b, b, PlaybackPhase::Playing));
         assert!(q.next());
         let c = q.current_token();

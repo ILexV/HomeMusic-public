@@ -1,4 +1,4 @@
-//! Display live audio measurements only while the artwork is visible.
+//! Share one live audio measurement between the visible artwork and playing queue row.
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -204,7 +204,12 @@ impl Meter {
     /// Called by the transport tick so a hidden window needs no animation timer.
     pub(crate) fn sync_mode(&mut self, ui: &AppWindow, player: &mut Player) -> bool {
         let mode = if !ui.get_music_mode() && ui.window().is_visible() && !ui.window().is_minimized() {
-            ui.get_visualizer_mode()
+            match ui.get_visualizer_mode() {
+                // Keep the cover on screen; only the queue consumes the spectrum.
+                VisualizationMode::Cover if ui.get_queue_visible() && ui.get_current_queue_row() >= 0
+                    && ui.global::<crate::Theme>().get_motion() > 0.0 => VisualizationMode::Spectrum,
+                mode => mode,
+            }
         } else {
             VisualizationMode::Cover
         };

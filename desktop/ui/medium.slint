@@ -9,7 +9,6 @@ export component Medium inherits Rectangle {
     in property <string> track-album;
     in property <string> track-meta;
     in property <image> cover;
-    in property <bool> has-cover;
     in-out property <VisualizationMode> visualizer-mode;
     in property <[float]> spectrum-levels;
     in property <[float]> scope-samples;
@@ -84,13 +83,11 @@ export component Medium inherits Rectangle {
     callback download-hit(int);
     callback check-source(int);
 
-    background: Theme.bg;
-
     VerticalLayout {
         Rectangle {
             height: 258px;
             vertical-stretch: 0;
-            background: Theme.panel;
+            background: Theme.player-panel;
 
             VerticalLayout {
                 padding-left: 14px;
@@ -119,7 +116,6 @@ export component Medium inherits Rectangle {
                         horizontal-stretch: 0;
                         vertical-stretch: 0;
                         cover: root.cover;
-                        has-cover: root.has-cover;
                         mark: 56px;
                     }
 
@@ -176,6 +172,7 @@ export component Medium inherits Rectangle {
 
                 SeekBar {
                     bar-height: 48px;
+                    playing: root.playing && !root.playback-busy;
                     vertical-stretch: 0;
                     position: root.position;
                     duration: root.duration;
@@ -234,6 +231,12 @@ export component Medium inherits Rectangle {
                     queue: root.queue;
                     current-row: root.current-queue-row;
                     playing: root.playing;
+                    position: root.position;
+                    duration: root.duration;
+                    wave: root.wave;
+                    visualizer-mode: root.visualizer-mode;
+                    spectrum-levels: root.spectrum-levels;
+                    levels: root.levels;
                     current-status: root.playback-busy || root.playback-error ? root.playback-message : "";
                     busy: root.queue-busy;
                     error: root.queue-error;

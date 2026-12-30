@@ -1,0 +1,168 @@
+import { CoverArt, Glyph, Theme } from "theme.slint";
+
+// A button press may straddle two tracks in this same native window.
+component NoticeAction inherits Rectangle {
+    in property <bool> heart;
+    in property <bool> liked;
+    in property <bool> enabled;
+    in-out property <bool> armed;
+    callback clicked();
+    width: root.heart ? 36px : 26px;
+    height: self.width;
+    border-radius: self.width / 2;
+    background: touch.pressed ? Theme.orange.with-alpha(24%)
+        : touch.has-hover ? Theme.raised : root.liked ? Theme.orange.with-alpha(14%) : transparent;
+    accessible-role: button;
+    accessible-label: !root.heart ? "Скрыть уведомление" : root.liked ? "Убрать лайк" : "Поставить лайк";
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    if root.heart : Glyph {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: root.liked ? 20px : 18px;
+        height: self.width;
+        animate width { duration: 130ms * Theme.motion; easing: ease-out; }
+        kind: "heart";
+        tint: root.liked || touch.has-hover ? Theme.orange : Theme.muted;
+    }
+    if !root.heart : Path {
+        x: 8px; y: 8px; width: 10px; height: 10px;
+        viewbox-width: 10; viewbox-height: 10;
+        commands: "M1 1L9 9 M1 9L9 1";
+        stroke: touch.has-hover ? Theme.text : Theme.muted;
+        stroke-width: 1.4px;
+        stroke-line-cap: round;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down { root.armed = event.button == PointerEventButton.left; }
+        }
+        clicked => { if root.armed { root.clicked(); } }
+    }
+}
+
+export component TrackNotice inherits Window {
+    title: "HomeMusic — Сейчас играет";
+    no-frame: true;
+    always-on-top: true;
+    resize-border-width: 0px;
+    width: 390px;
+    height: 106px;
+    background: transparent;
+
+    in property <image> cover;
+    in property <string> track-title;
+    in property <string> artist;
+    in property <string> album;
+    in property <string> duration-label;
+    in property <bool> can-like;
+    in property <bool> liked;
+    callback toggle-like();
+    callback refresh();
+    callback closed();
+    private property <duration> started;
+    private property <duration> fade: 180ms * Theme.motion;
+
+    public function present() {
+        leave.stop();
+        like.armed = false;
+        close.armed = false;
+        root.started = animation-tick();
+        if hold.running { hold.restart(); } else { hold.start(); }
+    }
+    public function cancel() {
+        hold.stop();
+        leave.stop();
+        root.closed();
+    }
+    function dismiss() {
+        hold.stop();
+        if root.fade > 0ms { leave.start(); } else { root.closed(); }
+    }
+    hold := Timer { running: false; interval: 4500ms; triggered => { root.dismiss(); } }
+    leave := Timer { running: false; interval: root.fade; triggered => { root.cancel(); } }
+    Timer {
+        running: hold.running || leave.running;
+        interval: 100ms;
+        triggered => { root.refresh(); }
+    }
+
+    Rectangle {
+        background: Theme.panel;
+        border-color: Theme.orange.mix(Theme.line, 28%);
+        border-width: 1px;
+        border-radius: 16px;
+        opacity: hold.running ? 1 : 0;
+        animate opacity { duration: root.fade; easing: ease-in-out; }
+        CoverArt {
+            x: 15px; y: 14px; width: 76px; height: 76px;
+            border-radius: 10px;
+            cover: root.cover;
+            has-cover: root.cover.width > 0;
+            mark: 46px;
+        }
+        Text {
+            x: 105px; y: 11px; width: 222px; height: 17px;
+            text: "СЕЙЧАС ИГРАЕТ";
+            font-size: 10px;
+            letter-spacing: 0.8px;
+            font-weight: 700;
+            color: Theme.orange;
+            vertical-alignment: center;
+        }
+        Text {
+            x: 105px; y: 29px; width: 222px; height: 24px;
+            text: root.track-title == "" ? "Без названия" : root.track-title;
+            font-size: 16px;
+            font-weight: 600;
+            color: Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            x: 105px; y: 53px; width: 222px; height: 19px;
+            text: root.artist;
+            font-size: 13px;
+            color: Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            x: 105px; y: 73px; width: 212px; height: 17px;
+            text: root.album;
+            font-size: 12px;
+            color: Theme.muted;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            x: 322px; y: 73px; width: 49px; height: 17px;
+            text: root.duration-label;
+            font-size: 12px;
+            color: Theme.muted;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+        close := NoticeAction {
+            x: 357px; y: 5px;
+            enabled: hold.running;
+            clicked => { root.dismiss(); }
+        }
+        like := NoticeAction {
+            x: 334px; y: 32px;
+            heart: true;
+            visible: root.can-like;
+            enabled: hold.running && root.can-like;
+            liked: root.liked;
+            clicked => { root.toggle-like(); }
+        }
+        if hold.running && Theme.motion > 0 : Rectangle {
+            x: 15px; y: 97px; height: 2px;
+            width: (parent.width - 30px) * max(0, 1 - (animation-tick() - root.started) / hold.interval);
+            border-radius: 1px;
+            background: Theme.orange;
+        }
+    }
+}

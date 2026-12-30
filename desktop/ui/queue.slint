@@ -1,6 +1,19 @@
 import { TrackList } from "item-menus.slint";
-import { EmptyNote, Glyph, Theme, TitleButton, TrackActions, VerticalScrollBar } from "theme.slint";
+import { CoverArt, EmptyNote, Glyph, StereoLevels, Theme, TitleButton, TrackActions, VerticalScrollBar, VisualizationMode } from "theme.slint";
 import { QueueItem } from "types.slint";
+
+// A separate viewport model keeps images out of the full queue and album models.
+export struct QueueThumbnail {
+    song-id: string,
+    cover: image,
+}
+
+export global QueueArtwork {
+    in property <int> first;
+    in property <[QueueThumbnail]> tiles;
+    in-out property <bool> enabled: true;
+    callback request(int, int) -> bool;
+}
 
 // Observe hover before dispatch to child controls, including the drag gutter outside the Flickable.
 component QueueViewport inherits TouchArea {
@@ -12,6 +25,12 @@ export component QueueView inherits Rectangle {
     // Index in the displayed (possibly filtered) model; -1 disables following.
     in property <int> current-row: -1;
     in property <bool> playing;
+    in property <float> position;
+    in property <float> duration;
+    in property <[float]> wave;
+    in property <VisualizationMode> visualizer-mode;
+    in property <[float]> spectrum-levels;
+    in property <StereoLevels> levels;
     in property <string> current-status;
     in property <bool> quiet-actions;
     private property <length> current-top: root.current-row * root.row-height + flick.content-y;
@@ -32,6 +51,17 @@ export component QueueView inherits Rectangle {
     private property <bool> dragging: false;
     private property <int> target: -1;
     private property <length> row-height: 40px;
+    private property <int> first: clamp(root.row-at(0px), 0, root.queue.length);
+    private property <int> end: QueueArtwork.enabled && flick.height > 0px
+        ? clamp(ceil((flick.height - flick.content-y) / root.row-height), root.first, root.queue.length) : root.first;
+    private property <image> no-cover;
+    private property <bool> show-state: QueueArtwork.enabled && root.has-current && !root.current-offscreen &&
+        root.drag-source != root.queue[root.current-row].source &&
+        !(root.hovered-row == root.current-row && pointer.mouse-x < 24px);
+    private property <bool> use-spectrum: (root.visualizer-mode == VisualizationMode.cover
+        || root.visualizer-mode == VisualizationMode.spectrum) && root.spectrum-levels.length >= 10;
+    private property <bool> live-bars: root.playing && root.current-status == "" && Theme.motion > 0 &&
+        (root.visualizer-mode == VisualizationMode.stereo || root.use-spectrum || (root.duration > 0 && root.wave.length > 0));
     private property <int> hovered-row: pointer.has-hover && pointer.mouse-x >= 0px &&
         pointer.mouse-x < pointer.width - 7px && pointer.mouse-y >= 0px && pointer.mouse-y < pointer.height
         ? root.row-at(pointer.mouse-y) : -1;
@@ -54,6 +84,36 @@ export component QueueView inherits Rectangle {
     pure function show-actions(index: int, source: int) -> bool {
         !root.quiet-actions || root.hovered-row == index || root.row-focused(index) || root.drag-source == source
     }
+    // Other visualizations already use the audio tap. Use the local RMS envelope
+    // there rather than attaching a second filter to the playing deck.
+    pure function bar-level(bar: int) -> float {
+        if root.use-spectrum {
+            let i = bar * 2;
+            return max(root.spectrum-levels[i], root.spectrum-levels[i + 1],
+                bar == 3 ? max(root.spectrum-levels[8], root.spectrum-levels[9]) : 0);
+        }
+        if root.visualizer-mode == VisualizationMode.stereo {
+            return bar == 0 ? root.levels.peak-left : bar == 1 ? root.levels.left
+                : bar == 2 ? root.levels.right : root.levels.peak-right;
+        }
+        if root.duration <= 0 || root.wave.length == 0 { return 0; }
+        let bin = floor(root.position / root.duration * root.wave.length);
+        return root.wave[clamp(bin + bar - 2, 0, root.wave.length - 1)];
+    }
+    function defer-artwork() {
+        if artwork.running { artwork.restart(); }
+        else { artwork.start(); }
+    }
+    // Don't fill the shared download queue with rows passed during a fling.
+    artwork := Timer {
+        interval: 120ms;
+        running: false;
+        triggered => {
+            if !QueueArtwork.request(root.first, root.end) { self.stop(); }
+        }
+    }
+    changed first => { root.defer-artwork(); }
+    changed end => { root.defer-artwork(); }
     function focus-row(index: int) {
         root.keyboard-row = clamp(index, 0, root.queue.length - 1);
         let top = root.keyboard-row * root.row-height;
@@ -70,6 +130,7 @@ export component QueueView inherits Rectangle {
     }
     changed queue => {
         root.reset-drag();
+        root.defer-artwork();
         if list-keys.has-focus && root.keyboard-row >= root.queue.length {
             if root.queue.length > 0 { root.focus-row(root.queue.length - 1); }
             else { list-keys.clear-focus(); }
@@ -82,7 +143,7 @@ export component QueueView inherits Rectangle {
                 0px, max(0px, flick.content-height - flick.height));
         }
     }
-    init => { root.reveal-current(); }
+    init => { root.reveal-current(); root.defer-artwork(); }
     changed current-row => { root.reveal-current(); }
 
     VerticalLayout {
@@ -113,14 +174,21 @@ export component QueueView inherits Rectangle {
                 for item[index] in root.queue : row := Rectangle {
                     y: index * root.row-height;
                     property <string> track-status: item.current && root.current-status != "" ? root.current-status : item.playback-error;
+                    property <bool> actions: root.show-actions(index, item.source);
                     height: root.row-height;
                     width: flick.width;
-                    background: item.current ? Theme.orange.with-alpha(19%) : ((root.quiet-actions
-                        ? root.hovered-row == index : row-touch.has-hover) ? Theme.raised : transparent);
+                    background: item.current ? Theme.orange.with-alpha(root.hovered-row == index ? 18% : 11%)
+                        : root.hovered-row == index ? Theme.raised : transparent;
                     border-width: root.row-focused(index) && root.keyboard-action == 0 ? 1px : 0px;
                     border-color: Theme.orange;
+                    if item.current : Rectangle {
+                        x: 2px; y: 6px;
+                        width: 3px; height: parent.height - 12px;
+                        border-radius: 1.5px;
+                        background: Theme.orange;
+                    }
                     HorizontalLayout {
-                        padding-left: 3px;
+                        padding-left: 44px;
                         padding-right: 2px;
                         spacing: 4px;
                         cross-axis-alignment: center;
@@ -128,17 +196,20 @@ export component QueueView inherits Rectangle {
                             horizontal-stretch: 1;
                             alignment: center;
                             spacing: 2px;
-                            Text { text: item.title; color: item.current ? Theme.orange : Theme.text; font-size: 12px; overflow: elide; }
+                            Text { text: item.title; color: Theme.text; font-size: 12px; overflow: elide; }
                             if row.track-status != "" || item.meta != "" : Text {
                                 text: row.track-status != "" ? row.track-status : item.meta;
-                                color: row.track-status != "" ? Theme.orange : Theme.dim;
+                                color: row.track-status != "" ? Theme.orange.mix(Theme.text, 50%)
+                                    : item.current ? Theme.text.with-alpha(80%) : Theme.dim;
                                 font-size: 10px;
                                 overflow: elide;
                             }
                         }
                         if item.liked : Glyph { kind: "heart"; tint: Theme.orange; width: 13px; height: 13px; accessible-role: image; accessible-label: "В понравившихся"; }
-                        Text { text: item.duration; color: Theme.muted; font-size: 10px; }
-                        Rectangle { width: 76px; }
+                        if !row.actions || row.width >= 260px : Text {
+                            text: item.duration; color: item.current ? Theme.text.with-alpha(80%) : Theme.muted; font-size: 10px;
+                        }
+                        if row.actions : Rectangle { width: 76px; }
                     }
                     row-touch := TouchArea {
                         width: parent.width - 78px;
@@ -153,7 +224,7 @@ export component QueueView inherits Rectangle {
                     }
                     TitleButton {
                         x: parent.width - 76px; y: 9px; width: 24px;
-                        visible: root.show-actions(index, item.source);
+                        visible: row.actions;
                         border-width: root.row-focused(index) && root.keyboard-action == 1 ? 1px : 0px;
                         border-color: Theme.orange;
                         icon: "play-next"; tip: "Следующим после текущего";
@@ -161,7 +232,7 @@ export component QueueView inherits Rectangle {
                     }
                     TitleButton {
                         x: parent.width - 52px; y: 9px; width: 24px;
-                        visible: root.show-actions(index, item.source);
+                        visible: row.actions;
                         border-width: root.row-focused(index) && root.keyboard-action == 2 ? 1px : 0px;
                         border-color: Theme.orange;
                         glyph: "×"; tip: "Убрать из очереди";
@@ -187,6 +258,17 @@ export component QueueView inherits Rectangle {
                         can-end: item.can-move-end;
                     }
                 }
+                for offset in root.end - root.first : CoverArt {
+                    property <int> index: root.first + offset;
+                    property <int> slot: self.index - QueueArtwork.first;
+                    x: 9px; y: self.index * root.row-height + 5px;
+                    width: 30px; height: 30px; mark: 16px;
+                    // The row may have changed underneath a pending response.
+                    has-cover: self.slot >= 0 && self.slot < QueueArtwork.tiles.length &&
+                        self.index < root.queue.length && QueueArtwork.tiles[self.slot].song-id == root.queue[self.index].song-id &&
+                        QueueArtwork.tiles[self.slot].cover.width > 0;
+                    cover: self.has-cover ? QueueArtwork.tiles[self.slot].cover : root.no-cover;
+                }
             }
             if root.queue.length > 0 : Rectangle {
                 x: 0px; y: 0px;
@@ -194,12 +276,30 @@ export component QueueView inherits Rectangle {
                 for item[index] in root.queue : Text {
                     y: index * root.row-height + flick.content-y;
                     height: root.row-height; width: 24px;
-                    property <bool> show-state: index == root.current-row && root.drag-source != item.source &&
-                        (root.quiet-actions ? !root.show-actions(index, item.source) : !(handle.has-hover && root.row-at(handle.mouse-y) == index));
-                    text: self.show-state ? (root.playing ? "▶" : "Ⅱ") : (root.show-actions(index, item.source) ? "≡" : "");
-                    color: self.show-state || root.drag-source == item.source ? Theme.orange : Theme.dim;
-                    font-size: self.show-state ? 14px : 18px;
+                    text: index == root.current-row && root.show-state ? "" : (root.show-actions(index, item.source) ? "≡" : "");
+                    color: root.drag-source == item.source ? Theme.orange : Theme.dim;
+                    font-size: 18px;
                     horizontal-alignment: center; vertical-alignment: center;
+                }
+                if root.show-state : Rectangle {
+                    x: 3px; y: root.current-top + (root.row-height - self.height) / 2;
+                    width: 18px; height: 16px;
+                    accessible-role: image;
+                    accessible-label: root.playing ? "Воспроизводится" : "Пауза";
+                    if !root.live-bars : Glyph {
+                        x: 1px; kind: root.playing ? "play" : "pause"; tint: Theme.orange;
+                    }
+                    if root.live-bars : Rectangle {
+                        for bar in 4 : Rectangle {
+                            x: bar * 5px;
+                            width: 3px;
+                            height: 3px + 13px * clamp(root.bar-level(bar), 0, 1);
+                            y: parent.height - self.height;
+                            background: Theme.orange;
+                            border-radius: 1.5px;
+                            animate height { duration: root.use-spectrum ? 0ms : 95ms * Theme.motion; easing: ease-out; }
+                        }
+                    }
                 }
                 handle := TouchArea {
                     mouse-cursor: grab;

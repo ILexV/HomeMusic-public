@@ -6,7 +6,7 @@ use std::sync::Arc;
 use slint::ComponentHandle;
 
 use crate::{
-    cancel_queue_load, clear_track, clear_wave, empty_wave, navidrome, note_wave_leave,
+    cancel_queue_load, clear_track, clear_wave, navidrome, note_wave_leave,
     play_current, player::Player, push_playback, queue, show_queue, show_status, wave,
     AppWindow, HubState,
 };
@@ -101,8 +101,7 @@ pub fn connect_queue_actions(
             if items.borrow().is_empty() {
                 clear_wave(&state);
                 state.album_id.borrow_mut().clear();
-                waves.load(None, "");
-                ui.set_wave(empty_wave());
+                crate::show_wave(&ui, waves.load(None));
                 clear_track(&ui);
                 ui.set_error(String::new().into());
             } else {

@@ -1,16 +1,18 @@
 //! The seek bar uses the same native decoders as playback, on a silent background player.
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use libmpv2::{events::Event, mpv_end_file_reason, Mpv};
 use tempfile::NamedTempFile;
 
 const BARS: usize = 4096;
-const CHUNK: usize = 256;
+// About 21 ms at 48 kHz. Avoid emitting four text records per decoder frame.
+const CHUNK: usize = 1024;
+const CACHE_SIZE: usize = 128;
 const ANALYSIS_TIMEOUT: Duration = Duration::from_secs(180);
 // Bound scratch disk usage. Never present a prefix as the complete track.
 const MAX_DOWNLOAD: u64 = 1024 * 1024 * 1024;
@@ -18,62 +20,149 @@ const MAX_DOWNLOAD: u64 = 1024 * 1024 * 1024;
 pub enum Update {
     Cleared,
     Loading,
-    Ready(Vec<f32>),
+    Ready(Arc<Vec<f32>>),
     Unavailable,
 }
 
+// The cache lives only for this player/account. Navidrome signs each new URL;
+// Hub URLs include the full/preview policy but not the selected recording.
+#[derive(PartialEq, Eq)]
+enum Key {
+    Library(String),
+    Remote(String, Option<String>),
+    File(String, Option<(u64, SystemTime)>),
+}
+
+pub struct Source {
+    key: Key,
+    target: String,
+    cookie: String,
+}
+
+impl Source {
+    pub fn new(item: &crate::queue::Item, target: String, cookie: String, selected: Option<&str>) -> Self {
+        let key = if !remote(&target) {
+            let stamp = std::fs::metadata(&target).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+            Key::File(target.clone(), stamp)
+        } else if cookie.is_empty() && !item.id.is_empty() {
+            Key::Library(item.id.clone())
+        } else {
+            Key::Remote(target.clone(), selected.map(str::to_owned))
+        };
+        Self { key, target, cookie }
+    }
+}
+
+struct Job {
+    key: Key,
+    input: Option<(String, String)>,
+    // Only the slot owns a strong reference. Moving next to current keeps the worker alive.
+    lifetime: Arc<()>,
+}
+
+impl Job {
+    fn new(source: Source) -> Self {
+        Self { key: source.key, input: Some((source.target, source.cookie)), lifetime: Arc::default() }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    current: Option<Job>,
+    next: Option<Job>,
+    workers: usize,
+    cache: VecDeque<(Key, Arc<Vec<f32>>)>,
+    pending: Option<Update>,
+}
+
+#[derive(Default)]
 pub struct WaveHub {
-    ticket: AtomicU64,
-    pending: Mutex<Option<(u64, Update)>>,
+    state: Mutex<State>,
 }
 
 impl WaveHub {
-    pub fn shared() -> Arc<Self> {
-        Arc::new(Self {
-            ticket: AtomicU64::new(0),
-            pending: Mutex::new(None),
-        })
+    pub fn shared() -> Arc<Self> { Arc::default() }
+
+    /// A prepared wave belongs to the very first frame of the new track.
+    pub fn load(self: &Arc<Self>, source: Option<Source>) -> Update {
+        let mut state = self.state.lock().unwrap();
+        state.pending = None;
+        let next = state.next.take();
+        let Some(source) = source else {
+            state.current = None;
+            return Update::Cleared;
+        };
+        if state.current.as_ref().is_some_and(|job| job.key == source.key) {
+            return Update::Loading;
+        }
+        state.current = None;
+        if let Some((_, peaks)) = state.cache.iter().find(|(key, _)| *key == source.key) {
+            return Update::Ready(peaks.clone());
+        }
+        // Promote an in-flight analysis instead of downloading the track twice.
+        state.current = Some(next.filter(|job| job.key == source.key).unwrap_or_else(|| Job::new(source)));
+        self.start(&mut state);
+        Update::Loading
     }
 
-    /// Drop any wave already queued and start a new one. An empty target clears the bar.
-    pub fn load(self: &Arc<Self>, target: Option<String>, cookie: &str) {
-        let ticket = self.ticket.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        let target = target.filter(|target| !target.is_empty());
-        if let Ok(mut slot) = self.pending.lock() {
-            *slot = Some((ticket, if target.is_some() { Update::Loading } else { Update::Cleared }));
-        }
-        let Some(target) = target else { return };
-        let hub = Arc::clone(self);
-        let cookie = cookie.to_owned();
+    pub fn prepare(self: &Arc<Self>, source: Option<Source>) {
+        let mut state = self.state.lock().unwrap();
+        let Some(source) = source else {
+            state.next = None;
+            return;
+        };
+        if state.next.as_ref().is_some_and(|job| job.key == source.key) { return; }
+        state.next = None;
+        if state.current.as_ref().is_some_and(|job| job.key == source.key)
+            || state.cache.iter().any(|(key, _)| *key == source.key) { return; }
+        state.next = Some(Job::new(source));
+        self.start(&mut state);
+    }
+
+    // Never compete with the current wave for bandwidth. Allow one cancelled
+    // HTTP read to drain without blocking a new selection, even on rapid skips.
+    fn start(self: &Arc<Self>, state: &mut State) {
+        if state.workers >= 2 { return; }
+        let Some(job) = state.current.as_mut().or(state.next.as_mut()) else { return; };
+        let Some((target, cookie)) = job.input.take() else { return; };
+        let lifetime = Arc::downgrade(&job.lifetime);
+        state.workers += 1;
+        let hub = self.clone();
         std::thread::spawn(move || {
-            let current = || hub.ticket.load(Ordering::Relaxed) == ticket;
-            let update = match analyze(&target, &cookie, current) {
-                Some(peaks) => Update::Ready(peaks),
-                None => Update::Unavailable,
-            };
-            if let Ok(mut slot) = hub.pending.lock() {
-                if hub.ticket.load(Ordering::Relaxed) == ticket {
-                    *slot = Some((ticket, update));
+            let active = || lifetime.strong_count() != 0;
+            let result = analyze(&target, &cookie, active).map(Arc::new);
+            let mut state = hub.state.lock().unwrap();
+            state.workers -= 1;
+            if active() {
+                let job = if state.current.is_some() {
+                    state.pending = Some(result.clone().map_or(Update::Unavailable, Update::Ready));
+                    state.current.take()
+                } else {
+                    state.next.take()
+                };
+                if let (Some(job), Some(peaks)) = (job, result) {
+                    if state.cache.len() == CACHE_SIZE { state.cache.pop_front(); }
+                    state.cache.push_back((job.key, peaks));
                 }
             }
+            hub.start(&mut state);
         });
     }
 
     pub fn poll(&self) -> Option<Update> {
-        let mut slot = self.pending.lock().ok()?;
-        let current = self.ticket.load(Ordering::Relaxed);
-        match slot.take() {
-            Some((ticket, update)) if ticket == current => Some(update),
-            _ => None,
-        }
+        self.state.lock().unwrap().pending.take()
     }
+}
+
+fn remote(target: &str) -> bool {
+    target.starts_with("http://") || target.starts_with("https://")
 }
 
 fn analyze(target: &str, cookie: &str, current: impl Fn() -> bool) -> Option<Vec<f32>> {
     let deadline = std::time::Instant::now() + ANALYSIS_TIMEOUT;
     let active = || current() && std::time::Instant::now() < deadline;
     if !active() { return None; }
-    if target.starts_with("http://") || target.starts_with("https://") {
+    if remote(target) {
         let mut builder = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(5))
             .timeout_read(Duration::from_secs(if cookie.is_empty() { 20 } else { 120 }));
@@ -132,10 +221,10 @@ fn analyze_file(path: &Path, active: impl Fn() -> bool) -> Option<Vec<f32>> {
     let levels = NamedTempFile::new().ok()?.into_temp_path();
     let file = av_quote(&av_quote(levels.to_str()?));
     let graph = format!(
-        "asetnsamples=n={CHUNK}:p=0,astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level,ametadata=mode=print:key=lavfi.astats.Overall.RMS_level:file={file}"
+        "asetnsamples=n={CHUNK}:p=0,astats=length=0:metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level,ametadata=mode=print:key=lavfi.astats.Overall.RMS_level:file={file}"
     );
     // Pass the graph verbatim through mpv's filter-option parser.
-    let filter = format!("lavfi=graph=%{}%{graph}", graph.len());
+    let filter = format!("lavfi=graph=%{}%{graph}:o=[threads=1]", graph.len());
     let mpv = Mpv::with_initializer(|init| {
         init.set_option("config", "no")?;
         init.set_option("load-scripts", "no")?;
@@ -211,6 +300,18 @@ mod tests {
         analyze(media.path().to_str().unwrap(), "", || true)
     }
 
+    fn local(path: &str) -> Source {
+        Source::new(&crate::queue::Item::file(path, ""), path.into(), String::new(), None)
+    }
+
+    fn wait_for_analysis(waves: &WaveHub) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while waves.state.lock().unwrap().workers != 0 {
+            assert!(std::time::Instant::now() < deadline, "analysis did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn opus_wave_reaches_the_rendered_seek_bar_in_each_layout() {
         use slint::{ComponentHandle, PhysicalSize};
@@ -218,45 +319,134 @@ mod tests {
         use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
         use std::rc::Rc;
 
-        struct Offscreen;
+        struct Offscreen(Rc<std::cell::Cell<Duration>>);
         impl Platform for Offscreen {
             fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
                 Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
             }
+            fn duration_since_start(&self) -> Duration { self.0.get() }
         }
-        platform::set_platform(Box::new(Offscreen)).unwrap();
+        let clock = Rc::new(std::cell::Cell::new(Duration::ZERO));
+        platform::set_platform(Box::new(Offscreen(clock.clone()))).unwrap();
+        let advance = |ms| {
+            clock.set(clock.get() + Duration::from_millis(ms));
+            platform::update_timers_and_animations();
+        };
         let ui = crate::AppWindow::new().unwrap();
         ui.show().unwrap();
         let waves = WaveHub::shared();
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tone.opus");
-        waves.load(Some(path.into()), "");
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let peaks = loop {
-            match waves.poll() {
-                Some(Update::Ready(peaks)) => break peaks,
-                Some(Update::Unavailable) => panic!("Opus produced no envelope"),
-                _ => {}
-            }
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(5));
-        };
+        waves.prepare(Some(local(path)));
+        wait_for_analysis(&waves);
+        assert!(waves.poll().is_none(), "preparation replaced the playing track");
+        let Update::Ready(peaks) = waves.load(Some(local(path))) else { panic!("Opus not ready on selection") };
         assert_eq!(peaks.len(), BARS);
+        ui.set_track_title("Проверка шкалы".into());
+        ui.set_track_artist("Исполнитель".into());
+        let seek = Rc::new(std::cell::Cell::new(0.0));
+        let requested = seek.clone();
+        ui.on_seek(move |ratio| requested.set(ratio));
         for (mode, width, height) in [
+            (crate::Mode::Mini, 560, 150),
             (crate::Mode::Mini, 600, 180),
             (crate::Mode::Medium, 540, 700),
             (crate::Mode::Large, 1200, 800),
         ] {
             ui.set_mode(mode);
             ui.window().set_size(PhysicalSize::new(width, height));
-            ui.set_wave(crate::empty_wave());
+            use crate::player::{PlaybackPhase, PlaybackState};
+            use platform::{PointerEventButton, WindowEvent};
+            let playback = |phase| {
+                crate::push_playback(&ui, &PlaybackState {
+                    phase, playing: phase == PlaybackPhase::Playing, resolving_source: false,
+                    seekable: true, position_s: 30.0, duration_s: 120.0, volume: 0.8,
+                });
+            };
+            playback(PlaybackPhase::Playing);
+            crate::show_wave(&ui, Update::Cleared);
+            ui.window().take_snapshot().unwrap();
+            // The initial volume change briefly displays a percentage. Let it
+            // disappear before comparing the entire unplayed region across frames.
+            advance(1000);
+            ui.window().take_snapshot().unwrap();
+            advance(500);
             let empty = ui.window().take_snapshot().unwrap();
             crate::show_wave(&ui, Update::Ready(peaks.clone()));
+            ui.window().take_snapshot().unwrap();
+            advance(75);
+            let fading = ui.window().take_snapshot().unwrap();
+            advance(500);
             let rendered = ui.window().take_snapshot().unwrap();
-            // Count newly painted unplayed waveform pixels, not a label or cursor.
-            let columns = rendered.as_slice().iter().zip(empty.as_slice()).filter(|(new, old)|
-                new != old && [new.r, new.g, new.b] == [0x7a; 3]
-            ).count();
-            assert!(columns > 100, "no waveform visible in {mode:?}: {columns} pixels");
+            // Isolate the unplayed columns from status text and transport icons.
+            let playing = rendered.as_slice().iter().zip(empty.as_slice()).enumerate()
+                .filter(|(_, (new, old))| new != old && [new.r, new.g, new.b] == [0x7a; 3])
+                .map(|(i, _)| i as u32).collect::<Vec<_>>();
+            assert!(playing.len() > 100, "no waveform visible in {mode:?}");
+            assert!(playing.iter().any(|&i| {
+                let i = i as usize;
+                let pixel = fading.as_slice()[i];
+                pixel != empty.as_slice()[i] && pixel != rendered.as_slice()[i]
+            }), "wave appeared without a fade in {mode:?}");
+
+            // Keep the same wave mounted through both changes. Compare the full
+            // unplayed region, including gaps where enlarged bars would appear.
+            let x = playing.iter().map(|i| i % width);
+            let (left, right) = (x.clone().min().unwrap(), x.max().unwrap());
+            let (top, bottom) = (playing[0] / width, playing.last().unwrap() / width);
+            for phase in [PlaybackPhase::Paused, PlaybackPhase::Playing] {
+                playback(phase);
+                advance(500);
+                let frame = ui.window().take_snapshot().unwrap();
+                for y in top..=bottom {
+                    let row = (y * width + left) as usize..=(y * width + right) as usize;
+                    assert!(frame.as_slice()[row.clone()] == rendered.as_slice()[row],
+                        "wave changed during {phase:?} in {mode:?} at y={y}, region {left}..{right} × {top}..{bottom}");
+                }
+            }
+
+            // The middle of the unplayed 75% should seek to 62.5% of the track.
+            let position = slint::LogicalPosition::new(((left + right) / 2) as f32, ((top + bottom) / 2) as f32);
+            ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+            let hover = ui.window().take_snapshot().unwrap();
+            assert!(playing.iter().any(|&i| hover.as_slice()[i as usize] != rendered.as_slice()[i as usize]),
+                "hover did not reach the wave in {mode:?}");
+            let button = PointerEventButton::Left;
+            seek.set(0.0);
+            ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+            ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+            ui.window().dispatch_event(WindowEvent::PointerExited);
+            assert!((seek.get() - 0.625).abs() < 0.02, "seek in {mode:?}: {}", seek.get());
+
+            // On a two-second track a normal 200 ms sample spans 10% of the
+            // bar. Measure the moving boundary using the same unplayed pixels.
+            let boundary = || {
+                let frame = ui.window().take_snapshot().unwrap();
+                let first = playing.iter().copied().filter(|&i| {
+                    let p = frame.as_slice()[i as usize];
+                    [p.r, p.g, p.b] == [0x7a; 3]
+                }).map(|i| i % width).min().unwrap();
+                0.25 + 0.75 * (first - left) as f32 / (right - left) as f32
+            };
+            ui.set_duration(2.0);
+            ui.set_position(0.5);
+            advance(1);
+            assert!((boundary() - 0.25).abs() < 0.02, "track switch in {mode:?}");
+            ui.set_position(0.7);
+            advance(1);
+            advance(100);
+            assert!((boundary() - 0.30).abs() < 0.02, "no intermediate frame in {mode:?}");
+            ui.set_playing(false);
+            advance(1);
+            assert!((boundary() - 0.35).abs() < 0.02, "pause lagged in {mode:?}");
+            ui.set_playing(true);
+            advance(1);
+            assert!((boundary() - 0.35).abs() < 0.02, "resume jumped in {mode:?}");
+            ui.set_position(1.5);
+            advance(1);
+            assert!((boundary() - 0.75).abs() < 0.02, "seek lagged in {mode:?}");
+            ui.set_position(0.5);
+            advance(1);
+            assert!((boundary() - 0.25).abs() < 0.02, "rewind lagged in {mode:?}");
         }
     }
 
@@ -351,74 +541,134 @@ mod tests {
         assert!(envelope[0] > envelope[envelope.len() - 1] * 2.0);
     }
 
+    fn accept_request(listener: &std::net::TcpListener) -> (std::net::TcpStream, String) {
+        use std::time::Instant;
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut socket, _) = loop {
+            match listener.accept() {
+                Ok(connection) => break connection,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("wave request was not received: {error}"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut request = Vec::new();
+        let mut byte = [0];
+        while !request.ends_with(b"\r\n\r\n") && request.len() < 8192 {
+            socket.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+        (socket, String::from_utf8(request).unwrap().to_ascii_lowercase())
+    }
+
     #[test]
     fn authenticated_stream_produces_a_wave_without_an_extra_listen() {
-        use std::io::{Read, Write};
         use std::net::TcpListener;
-        use std::time::Instant;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        listener.set_nonblocking(true).unwrap();
         let mut samples = vec![16_000i16; 8192];
         samples[4096..].fill(2_000);
         let audio = wav_pcm16(&samples, 48_000);
+        let (started, accepted) = std::sync::mpsc::channel();
+        let (resume, gate) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let (mut socket, _) = loop {
-                match listener.accept() {
-                    Ok(connection) => break connection,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(error) => panic!("wave request was not received: {error}"),
-                }
-            };
-            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-            let mut request = Vec::new();
-            let mut byte = [0];
-            while !request.ends_with(b"\r\n\r\n") && request.len() < 8192 {
-                socket.read_exact(&mut byte).unwrap();
-                request.push(byte[0]);
-            }
-            let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+            let (mut socket, request) = accept_request(&listener);
             if !request.contains("\r\ncookie: hm_session=wave-test\r\n") {
                 socket.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                 return 0;
             }
             let listens = usize::from(!request.contains("\r\nx-homemusic-prefetch: 1\r\n"));
+            started.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(5)).unwrap();
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", audio.len()).unwrap();
             socket.write_all(&audio).unwrap();
             listens
         });
         let waves = WaveHub::shared();
-        waves.load(Some(format!("http://{address}/api/listen/stream?ref=dz:test")), "wave-test");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let envelope = loop {
-            if let Some(Update::Ready(envelope)) = waves.poll() {
-                break envelope;
-            }
-            assert!(Instant::now() < deadline, "authenticated waveform did not arrive");
-            std::thread::sleep(Duration::from_millis(5));
-        };
+        let source = |selected| Source::new(&crate::queue::Item::file("", ""),
+            format!("http://{address}/api/listen/stream?ref=dz:test"), "wave-test".into(), selected);
+        waves.prepare(Some(source(None)));
+        accepted.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(waves.load(Some(source(None))), Update::Loading));
+        resume.send(()).unwrap();
+        wait_for_analysis(&waves);
+        let Some(Update::Ready(envelope)) = waves.poll() else { panic!("lost prepared download") };
         assert!(envelope[0] > envelope[envelope.len() - 1] * 2.0);
         assert_eq!(server.join().unwrap(), 0, "analysis counted as playback");
+        assert!(matches!(waves.load(Some(source(None))), Update::Ready(_)));
+        assert!(matches!(waves.load(Some(source(Some("file:other")))), Update::Loading));
+        wait_for_analysis(&waves);
+        assert!(matches!(waves.poll(), Some(Update::Unavailable)));
     }
 
     #[test]
     fn a_failed_load_does_not_leave_the_loading_message_forever() {
         let waves = WaveHub::shared();
-        waves.load(Some(std::env::temp_dir().to_string_lossy().into_owned()), "");
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        loop {
-            if let Some(Update::Unavailable) = waves.poll() {
-                break;
-            }
-            assert!(std::time::Instant::now() < deadline, "wave load never finished");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        waves.load(None, "");
-        assert!(matches!(waves.poll(), Some(Update::Cleared)));
+        let mut media = NamedTempFile::new().unwrap();
+        let path = media.path().to_str().unwrap().to_owned();
+        assert!(matches!(waves.load(Some(local(&path))), Update::Loading));
+        wait_for_analysis(&waves);
+        assert!(matches!(waves.poll(), Some(Update::Unavailable)));
+        media.write_all(include_bytes!("../testdata/tone.opus")).unwrap();
+        assert!(matches!(waves.load(Some(local(&path))), Update::Loading));
+        wait_for_analysis(&waves);
+        assert!(matches!(waves.poll(), Some(Update::Ready(_))));
+        media.as_file().set_len(0).unwrap();
+        assert!(matches!(waves.load(Some(local(&path))), Update::Loading));
+        assert!(matches!(waves.load(None), Update::Cleared));
+        wait_for_analysis(&waves);
+        assert!(waves.poll().is_none(), "a cancelled analysis updated an empty queue");
+    }
+
+    #[test]
+    fn prepared_successor_never_overwrites_the_current_wave() {
+        let waves = WaveHub::shared();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tone.opus");
+        let mut media = NamedTempFile::new().unwrap();
+        let mut samples = vec![1_000; CHUNK * 8];
+        samples[CHUNK * 4..].fill(15_000);
+        media.write_all(&wav_pcm16(&samples, 48_000)).unwrap();
+        let next = media.path().to_str().unwrap();
+        waves.load(Some(local(path)));
+        waves.prepare(Some(local(next)));
+        wait_for_analysis(&waves);
+        let Some(Update::Ready(first)) = waves.poll() else { panic!("lost current wave") };
+        let Update::Ready(second) = waves.load(Some(local(next))) else { panic!("not prepared") };
+        assert!(first != second, "successor was published as the current track");
+        assert!(second[0] < second[BARS - 1] * 0.1);
+        assert!(waves.poll().is_none());
+        let Update::Ready(replay) = waves.load(Some(local(path))) else { panic!("replay not cached") };
+        assert_eq!(first, replay);
+    }
+
+    #[test]
+    fn a_new_navidrome_signature_reuses_only_the_same_song() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let source = |id: &str, salt: &str| {
+            let mut item = crate::queue::Item::file("", "");
+            item.id = id.into();
+            Source::new(&item, format!("http://{address}/rest/stream.view?s={salt}&id={id}"),
+                String::new(), None)
+        };
+        let waves = WaveHub::shared();
+        waves.prepare(Some(source("one", "a")));
+        let (mut socket, _) = accept_request(&listener);
+        let audio = include_bytes!("../testdata/tone.opus");
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", audio.len()).unwrap();
+        socket.write_all(audio).unwrap();
+        drop(listener);
+        wait_for_analysis(&waves);
+        assert!(matches!(waves.load(Some(source("one", "b"))), Update::Ready(_)));
+        assert!(matches!(waves.load(Some(source("two", "b"))), Update::Loading));
+        wait_for_analysis(&waves);
+        assert!(matches!(waves.poll(), Some(Update::Unavailable)));
     }
 
     fn wav_pcm16(samples: &[i16], rate: u32) -> Vec<u8> {

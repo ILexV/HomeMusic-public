@@ -2,18 +2,41 @@ import { ComboBox, LineEdit } from "std-widgets.slint";
 import { TrackList, TrackMenu } from "item-menus.slint";
 import { CatalogHit, QueueItem } from "types.slint";
 
+export struct Appearance {
+    preset: int = 2,
+    adaptive: bool = true,
+    accent: color = #e8872a,
+    opacity: int = 68,
+    blur: int = 50,
+    wave-width: int = 3,
+    wave-gap: int = 1,
+    round-bars: bool = true,
+    speed: int = 2,
+    notice-corner: int = 1,
+}
+
 export global Theme {
-    in-out property <bool> adaptive: true;
-    in property <color> art-color: transparent;
-    private property <bool> tinted: adaptive && art-color != transparent;
-    out property <color> bg: tinted ? art-color.mix(#111111, 6%) : #1b1b1b;
-    out property <color> panel: tinted ? art-color.mix(#161616, 9%) : #242424;
-    out property <color> raised: tinted ? art-color.mix(#202020, 10%) : #2c2c2c;
-    out property <color> line: tinted ? art-color.mix(#252525, 15%) : #333333;
-    out property <color> orange: tinted ? art-color : #e8872a;
-    out property <color> text: #f3f3f3;
-    out property <color> muted: #a3a3a3;
-    out property <color> dim: #8a8a8a;
+    in-out property <Appearance> look;
+    out property <bool> adaptive: look.adaptive;
+    out property <bool> glass: look.preset == 2;
+    out property <bool> light: look.preset == 3;
+    private property <bool> oled: look.preset == 1;
+    out property <float> motion: look.speed == 0 ? 0 : look.speed == 1 ? 0.60 : look.speed == 2 ? 1 : 1.5;
+    out property <int> wave-width: look.wave-width;
+    out property <int> wave-gap: look.wave-gap;
+    out property <bool> round-bars: look.round-bars;
+    out property <int> notice-corner: look.notice-corner;
+    in property <color> orange: #e8872a;
+    in property <float> tint;
+    out property <color> on-accent: light ? white : #151515;
+    out property <color> bg: light ? #f0f2f6 : oled ? #000000 : orange.mix(#111111, 6%).mix(#1b1b1b, tint);
+    out property <color> panel: light ? #ffffff : oled ? #090909 : orange.mix(#161616, 9%).mix(#242424, tint);
+    out property <color> raised: light ? #e0e5eb : oled ? #181818 : orange.mix(#202020, 10%).mix(#2c2c2c, tint);
+    out property <color> line: light ? #c4cbd4 : oled ? #2a2a2a : orange.mix(#252525, 15%).mix(#333333, tint);
+    out property <color> player-panel: glass ? panel.with-alpha(53%) : panel;
+    out property <color> text: light ? #191c23 : #f3f3f3;
+    out property <color> muted: light ? #485362 : #b2b2b2;
+    out property <color> dim: light ? #586370 : #9a9a9a;
 }
 
 export enum VisualizationMode { cover, stereo, spectrum, scope, waterfall, vectorscope, chroma }
@@ -36,48 +59,40 @@ export component Glyph inherits Rectangle {
         stroke: root.tint;
         stroke-width: 1.6px;
     }
-    if root.kind == "play" : Path {
+    if root.kind == "play" || root.kind == "pause" : symbol := Path {
+        // Split the triangle at its midpoint and unfold each half into a pause bar.
+        property <float> split: root.kind == "pause" ? 1 : 0;
+        animate split { duration: 170ms * Theme.motion; easing: ease-in-out; }
         width: 100%;
         height: 100%;
         viewbox-width: 16;
         viewbox-height: 16;
-        commands: "M 5 2 L 14 8 L 5 14 Z";
         fill: root.tint;
+        MoveTo { x: 5 - 2 * symbol.split; y: 2; }
+        LineTo { x: 9.5 - 3.5 * symbol.split; y: 5 - 3 * symbol.split; }
+        LineTo { x: 9.5 - 3.5 * symbol.split; y: 11 + 3 * symbol.split; }
+        LineTo { x: 5 - 2 * symbol.split; y: 14; }
+        Close {}
+        MoveTo { x: 9.5 + 0.5 * symbol.split; y: 5 - 3 * symbol.split; }
+        LineTo { x: 14 - symbol.split; y: 8 - 6 * symbol.split; }
+        LineTo { x: 14 - symbol.split; y: 8 + 6 * symbol.split; }
+        LineTo { x: 9.5 + 0.5 * symbol.split; y: 11 + 3 * symbol.split; }
+        Close {}
     }
-    if root.kind == "pause" : Rectangle {
-        x: 3px;
-        y: 2px;
-        width: 3px;
-        height: 12px;
-        background: root.tint;
-    }
-    if root.kind == "pause" : Rectangle {
-        x: 10px;
-        y: 2px;
-        width: 3px;
-        height: 12px;
-        background: root.tint;
-    }
-    if root.kind == "stop" : Rectangle {
-        x: 3px;
-        y: 3px;
-        width: 10px;
-        height: 10px;
-        background: root.tint;
-    }
-    if root.kind == "prev" : Rectangle {
-        x: 2px;
-        y: 2px;
-        width: 2px;
-        height: 12px;
-        background: root.tint;
+    if root.kind == "stop" : Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: "M3 3 H13 V13 H3 Z";
+        fill: root.tint;
     }
     if root.kind == "prev" : Path {
         width: 100%;
         height: 100%;
         viewbox-width: 16;
         viewbox-height: 16;
-        commands: "M 14 2 L 6 8 L 14 14 Z";
+        commands: "M2 2 H4 V14 H2 Z M14 2 L6 8 L14 14 Z";
         fill: root.tint;
     }
     if root.kind == "next" : Path {
@@ -85,15 +100,8 @@ export component Glyph inherits Rectangle {
         height: 100%;
         viewbox-width: 16;
         viewbox-height: 16;
-        commands: "M 2 2 L 10 8 L 2 14 Z";
+        commands: "M2 2 L10 8 L2 14 Z M12 2 H14 V14 H12 Z";
         fill: root.tint;
-    }
-    if root.kind == "next" : Rectangle {
-        x: 12px;
-        y: 2px;
-        width: 2px;
-        height: 12px;
-        background: root.tint;
     }
     if root.kind == "play-next" : Path {
         width: 100%;
@@ -226,6 +234,43 @@ export component Glyph inherits Rectangle {
     }
 }
 
+// Grow only the painted surface, never the hit area or layout constraints.
+component ControlFace inherits Rectangle {
+    in property <string> icon;
+    in property <color> tint;
+    in property <color> surface;
+    in property <length> radius;
+    in property <bool> hovered;
+    in property <bool> pressed;
+    in property <bool> focused;
+    in property <bool> pulse;
+    private property <length> grow: root.pressed ? -1.5px : root.hovered ? 1px : 0px;
+    private property <float> beat: root.pulse ? 1 : 0;
+    animate grow { duration: (root.pressed ? 65ms : 135ms) * Theme.motion; easing: ease-out; }
+    animate beat { duration: root.pulse ? 290ms * Theme.motion : 0ms; }
+
+    Rectangle {
+        x: -root.grow;
+        y: -root.grow;
+        width: root.width + root.grow * 2;
+        height: root.height + root.grow * 2;
+        border-radius: root.radius + root.grow;
+        border-width: root.focused ? 1px : 0px;
+        border-color: Theme.orange;
+        background: root.surface;
+        animate background { duration: (root.pressed ? 65ms : 135ms) * Theme.motion; easing: ease-out; }
+    }
+    Glyph {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 16px + 2 * root.grow + 5px * sin(root.beat * 180deg);
+        height: self.width;
+        kind: root.icon;
+        tint: root.tint;
+        animate tint { duration: 120ms * Theme.motion; easing: ease-out; }
+    }
+}
+
 component ActionButton inherits Rectangle {
     in property <string> icon;
     in property <string> tip;
@@ -236,15 +281,10 @@ component ActionButton inherits Rectangle {
     callback clicked();
     width: 32px;
     height: 30px;
-    border-radius: 8px;
-    background: touch.pressed ? #ffffff24 : root.active ? Theme.orange.with-alpha(18%)
-        : touch.has-hover ? Theme.raised : root.surface;
     accessible-role: button;
     accessible-label: root.tip;
     accessible-action-default => { root.clicked(); }
     forward-focus: keys;
-    border-width: keys.has-focus ? 1px : 0px;
-    border-color: Theme.orange;
     keys := FocusScope {
         focus-on-click: false;
         key-pressed(event) => {
@@ -260,10 +300,15 @@ component ActionButton inherits Rectangle {
             return reject;
         }
     }
-    Glyph {
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        kind: root.icon;
+    ControlFace {
+        icon: root.icon;
+        hovered: touch.has-hover;
+        pressed: touch.pressed;
+        focused: keys.has-focus;
+        pulse: root.icon == "heart" && root.active;
+        radius: 8px;
+        surface: touch.pressed ? Theme.text.with-alpha(15%) : root.active ? Theme.orange.with-alpha(18%)
+            : touch.has-hover ? Theme.raised : root.surface;
         tint: root.active ? Theme.orange : touch.has-hover ? Theme.text : Theme.muted;
     }
     touch := TouchArea {
@@ -435,10 +480,6 @@ export component TransportButton inherits Rectangle {
     height: root.primary ? 40px : 32px;
     horizontal-stretch: 0;
     vertical-stretch: 0;
-    border-radius: root.primary ? 20px : 4px;
-    background: root.primary
-        ? (touch.pressed ? #dedede : touch.has-hover ? #ffffff : #f4f4f4)
-        : (touch.pressed ? #ffffff24 : touch.has-hover ? #ffffff18 : transparent);
 
     pure function name-for(kind: string) -> string {
         if kind == "play" { "Воспроизведение" }
@@ -449,11 +490,15 @@ export component TransportButton inherits Rectangle {
         else { "" }
     }
 
-    Glyph {
-        kind: root.kind;
+    ControlFace {
+        icon: root.kind;
         tint: root.primary ? Theme.bg : Theme.text;
-        x: (parent.width - self.width) / 2 + (root.kind == "play" ? 1px : 0px);
-        y: (parent.height - self.height) / 2;
+        radius: root.primary ? 20px : 4px;
+        hovered: touch.has-hover;
+        pressed: touch.pressed;
+        surface: root.primary
+            ? (touch.pressed ? Theme.text.with-alpha(84%) : touch.has-hover ? (Theme.light ? black : white) : Theme.text)
+            : Theme.text.with-alpha(touch.pressed ? 15% : touch.has-hover ? 10% : 0%);
     }
 
     touch := TouchArea {
@@ -474,7 +519,7 @@ export component TitleButton inherits Rectangle {
     width: 26px;
     height: 22px;
     border-radius: 3px;
-    background: touch.pressed ? Theme.raised : touch.has-hover ? #353535 : transparent;
+    background: touch.pressed ? Theme.line : touch.has-hover ? Theme.raised : transparent;
 
     if root.icon == "" : Text {
         width: 100%;
@@ -510,10 +555,10 @@ export component SearchField inherits Rectangle {
     preferred-height: 30px;
     horizontal-stretch: 1;
     vertical-stretch: 0;
-    background: #161616;
+    background: Theme.light ? white : Theme.bg;
     border-radius: 4px;
     border-width: 1px;
-    border-color: input.has-focus ? Theme.orange : #3c3c3c;
+    border-color: input.has-focus ? Theme.orange : Theme.line;
     clip: true;
 
     if root.text == "" : Text {
@@ -536,7 +581,7 @@ export component SearchField inherits Rectangle {
         vertical-alignment: center;
         single-line: true;
         selection-background-color: Theme.orange;
-        selection-foreground-color: #1b1b1b;
+        selection-foreground-color: Theme.on-accent;
         edited => { root.edited(input.text); }
     }
     if root.text != "" : TitleButton {
@@ -548,7 +593,41 @@ export component SearchField inherits Rectangle {
     }
 }
 
+component WaveBars inherits Rectangle {
+    in property <[float]> wave;
+    in property <float> progress;
+    in property <float> start: 0;
+    in property <float> span: 1;
+    private property <length> pitch: (Theme.wave-width + Theme.wave-gap) * 1px;
+    private property <int> columns: max(1, min(root.wave.length, floor(root.width / root.pitch)));
+    private property <float> stride: root.span / root.columns;
+    private property <color> highlight: Theme.orange.mix(Theme.light ? black : white, 64%);
+
+    // Keep the sampling density of the narrow bars, combining RMS levels
+    // without squaring away the detail in quiet passages.
+    pure function sample(column: float) -> float {
+        return root.wave[clamp(floor((root.start + column * root.stride) * root.wave.length), 0, root.wave.length - 1)];
+    }
+    pure function rms(a: float, b: float, c: float, d: float) -> float {
+        return sqrt((a * a + b * b + c * c + d * d) / 4);
+    }
+
+    for column in root.columns : Rectangle {
+        property <float> at: root.start + (column + 0.5) * root.stride;
+        property <float> level: root.rms(root.sample(column + 0.125), root.sample(column + 0.375),
+            root.sample(column + 0.625), root.sample(column + 0.875));
+        x: column * root.width / root.columns;
+        width: max(1px, root.width / root.columns - Theme.wave-gap * 1px);
+        height: min(root.height, 2px + max(0px, root.height - 2px) * level);
+        y: (root.height - self.height) / 2;
+        border-radius: Theme.round-bars ? min(self.width, self.height) / 2 : 0px;
+        background: root.progress > 0 && at <= root.progress
+            ? root.highlight.mix(Theme.orange, clamp(at / root.progress, 0, 1)) : #7a7a7a;
+    }
+}
+
 export component SeekBar inherits Rectangle {
+    in property <bool> playing;
     in property <float> position;
     in property <float> duration;
     in property <[float]> wave;
@@ -560,15 +639,33 @@ export component SeekBar inherits Rectangle {
     horizontal-stretch: 1;
     min-width: 48px;
     property <bool> dragging: false;
-    property <float> progress: root.duration > 0 ? max(0, min(1, root.position / root.duration)) : 0;
     property <float> pointer-ratio: max(0, min(1, area.mouse-x / max(1px, area.width)));
-    property <length> track-height: root.wave.length > 0 ? root.bar-height - 2px : 6px;
-    property <int> columns: max(1, min(root.wave.length, ceil(root.width / 1px)));
-    property <color> played: Theme.orange;
-    property <color> idle: #7a7a7a;
-    property <color> track: Theme.line;
+    private property <float> last-position;
+    private property <float> playhead;
+    private property <bool> glide;
+    private property <float> progress: root.duration > 0
+        ? clamp((root.playing && !root.dragging && Theme.motion > 0 ? root.playhead : root.position) / root.duration, 0, 1) : 0;
 
-    if root.wave.length == 0 && root.wave-message != "" : Text {
+    // Follow the 200 ms player samples in real time, never predict beyond the last
+    // confirmed position. Effect speed must not change the playback clock.
+    animate playhead { duration: root.glide && Theme.motion > 0 ? 200ms : 0ms; easing: linear; }
+    function follow(tick: bool) {
+        root.glide = tick && root.playing && !root.dragging && root.duration > 0
+            && root.position > root.last-position && root.position - root.last-position <= 0.4;
+        root.last-position = root.position;
+        root.playhead = root.position;
+    }
+    init => { root.follow(false); }
+    changed playing => { root.follow(false); }
+    changed duration => { root.follow(false); }
+    changed position => { root.follow(true); }
+    changed seek-enabled => { if !root.seek-enabled { root.dragging = false; } }
+
+    private property <bool> has-wave: root.wave.length > 0;
+    private property <float> wave-opacity: root.has-wave ? 1 : 0;
+    animate wave-opacity { duration: root.has-wave ? 180ms * Theme.motion : 0ms; easing: ease-out; }
+
+    if !root.has-wave && root.wave-message != "" : Text {
         y: 0px;
         width: 100%;
         height: 11px;
@@ -579,50 +676,55 @@ export component SeekBar inherits Rectangle {
         overflow: elide;
     }
 
-    Rectangle {
-        y: root.wave.length == 0 && root.wave-message != "" ? parent.height - self.height - 1px : (parent.height - self.height) / 2;
+    if root.wave-opacity < 1 : Rectangle {
+        y: root.wave-message != "" ? parent.height - self.height - 1px : (parent.height - self.height) / 2;
         width: 100%;
-        height: root.track-height;
-        background: root.wave.length > 0 ? transparent : root.track;
-        border-radius: root.wave.length > 0 ? 0px : 3px;
-        clip: true;
+        height: min(6px, parent.height);
+        background: Theme.line;
+        border-radius: 3px;
+        opacity: 1 - root.wave-opacity;
 
-        if root.wave.length == 0 : Rectangle {
+        Rectangle {
             x: 0px;
             width: parent.width * root.progress;
             height: 100%;
-            background: root.played;
+            background: Theme.orange;
             border-radius: 3px;
-        }
-
-        if root.wave.length > 0 : Rectangle {
-            width: 100%;
-            height: 100%;
-
-            for column in root.columns : Rectangle {
-                property <float> at: (column + 0.5) / root.columns;
-                property <float> source-at: at * root.wave.length - 0.5;
-                property <int> left: max(0, min(root.wave.length - 1, floor(source-at)));
-                property <int> right: min(root.wave.length - 1, left + 1);
-                property <float> blend: max(0, min(1, source-at - left));
-                property <float> sample: root.wave[left] * (1 - blend) + root.wave[right] * blend;
-                property <float> level: max(0, min(1, sample * sample));
-                x: column * parent.width / root.columns;
-                width: parent.width / root.columns;
-                height: max(1px, (parent.height - 4px) * level);
-                y: (parent.height - self.height) / 2;
-                background: at <= root.progress ? root.played : root.idle;
-            }
-            Rectangle {
-                x: min(parent.width - 1px, parent.width * root.progress);
-                width: 1px;
-                height: 100%;
-                background: root.played;
-            }
         }
     }
 
-    if area.has-hover && root.seek-enabled && root.duration > 0 : Rectangle {
+    if root.has-wave : Rectangle {
+        property <length> head: root.progress * self.width;
+        width: 100%;
+        height: max(1px, parent.height - 2px);
+        y: (parent.height - self.height) / 2;
+        clip: true;
+        opacity: root.wave-opacity;
+
+        Rectangle {
+            x: parent.head - self.width / 2;
+            width: 22px;
+            height: 100%;
+            background: @linear-gradient(90deg, Theme.orange.with-alpha(0%),
+                Theme.orange.with-alpha(28%), Theme.orange.with-alpha(0%));
+        }
+        WaveBars {
+            y: (parent.height - self.height) / 2;
+            height: max(1px, parent.height - 4px);
+            width: 100%;
+            wave: root.wave;
+            progress: root.progress;
+        }
+        Rectangle {
+            width: 2px;
+            height: 100%;
+            x: clamp(parent.head - self.width / 2, 0px, parent.width - self.width);
+            background: Theme.orange.mix(Theme.light ? black : white, 54%);
+            border-radius: 1px;
+        }
+    }
+
+    if area.has-hover && root.seek-enabled && root.duration > 0 : hover := Rectangle {
         property <length> cursor-x: min(self.width - 1px, root.pointer-ratio * self.width);
 
         Rectangle {
@@ -632,18 +734,44 @@ export component SeekBar inherits Rectangle {
             background: Theme.text;
         }
         Rectangle {
-            x: clamp(parent.cursor-x - self.width / 2, 0px, parent.width - self.width);
-            y: 0px;
-            width: min(parent.width, stamp.preferred-width + 12px);
-            height: 17px;
-            border-radius: 4px;
-            background: Theme.raised;
+            property <length> mark-x: clamp(hover.cursor-x - self.x, 4px, self.width - 4px);
+            x: clamp(hover.cursor-x - self.width / 2, 0px, parent.width - self.width);
+            y: min(0px, parent.height - self.height);
+            width: min(parent.width, root.has-wave ? 132px : stamp.preferred-width + 12px);
+            height: root.has-wave ? max(40px, parent.height) : 18px;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Theme.orange.with-alpha(58%);
+            background: Theme.panel;
+
+            // Zoom time 4x around the pointer even when the lens hits an edge.
+            if root.has-wave : WaveBars {
+                x: 4px;
+                y: 20px;
+                width: parent.width - 8px;
+                height: parent.height - 24px;
+                wave: root.wave;
+                progress: root.progress;
+                span: self.width / (4 * root.width);
+                start: root.pointer-ratio - (parent.mark-x - self.x) / (4 * root.width);
+            }
+            if root.has-wave : Rectangle {
+                x: parent.mark-x;
+                y: 18px;
+                width: 1px;
+                height: parent.height - 20px;
+                background: Theme.text;
+            }
             stamp := Text {
+                y: 0px;
+                width: 100%;
+                height: 18px;
                 property <int> total: floor(root.pointer-ratio * root.duration);
                 property <int> seconds: mod(self.total, 60);
                 text: "\{floor(self.total / 60)}:\{self.seconds < 10 ? "0" : ""}\{self.seconds}";
                 color: Theme.text;
                 font-size: 11px;
+                font-weight: 600;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
@@ -659,6 +787,7 @@ export component SeekBar inherits Rectangle {
             if (root.seek-enabled && (event.kind == PointerEventKind.down || (event.kind == PointerEventKind.move && root.dragging))) {
                 root.dragging = true;
                 root.seek(root.pointer-ratio);
+                root.follow(false);
             }
             if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
                 root.dragging = false;
@@ -676,28 +805,65 @@ export component VolumeBar inherits Rectangle {
     preferred-width: 96px;
     height: 22px;
     property <bool> dragging: false;
+    private property <float> level: clamp(root.volume, 0, 1);
+    private property <float> shown: root.level;
+    private property <length> thumb: root.dragging ? 15px : area.has-hover ? 13px : 10px;
+    private property <length> thumb-x: root.thumb / 2 + (root.width - root.thumb) * root.shown;
+    private property <float> feedback: root.dragging || area.has-hover || hold.running ? 1 : 0;
+    animate shown { duration: root.dragging ? 0ms : 100ms * Theme.motion; easing: ease-out; }
+    animate thumb { duration: 105ms * Theme.motion; easing: ease-out; }
+    animate feedback { duration: (root.dragging ? 55ms : 130ms) * Theme.motion; easing: ease-out; }
+
+    // Wheel, keyboard and remote volume changes arrive through the same binding.
+    changed volume => {
+        if hold.running { hold.restart(); } else { hold.start(); }
+    }
+    hold := Timer {
+        running: false;
+        interval: 950ms;
+        triggered => { self.stop(); }
+    }
 
     Rectangle {
-        y: (parent.height - 4px) / 2;
+        y: (parent.height - self.height) / 2;
         width: 100%;
-        height: 4px;
-        background: #3a3a3a;
-        border-radius: 2px;
+        height: root.dragging || area.has-hover ? 6px : 4px;
+        animate height { duration: 105ms * Theme.motion; easing: ease-out; }
+        background: Theme.light ? #b9bdc4 : #3a3a3a;
+        border-radius: self.height / 2;
 
         Rectangle {
             x: 0px;
-            width: parent.width * max(0, min(1, root.volume));
+            width: parent.width * root.shown;
             height: 100%;
             background: Theme.orange;
-            border-radius: 2px;
+            border-radius: self.height / 2;
         }
         Rectangle {
-            width: 10px;
-            height: 10px;
-            border-radius: 5px;
+            width: root.thumb;
+            height: self.width;
+            border-radius: self.width / 2;
             background: Theme.orange;
-            x: (parent.width - self.width) * max(0, min(1, root.volume));
+            x: root.thumb-x - self.width / 2;
             y: (parent.height - self.height) / 2;
+        }
+    }
+
+    if root.feedback > 0 : Rectangle {
+        width: 46px;
+        height: 16px;
+        x: clamp(root.thumb-x - self.width / 2, 0px, parent.width - self.width);
+        y: -11px;
+        border-radius: 6px;
+        background: Theme.orange;
+        opacity: root.feedback;
+        Text {
+            text: "\{round(root.level * 100)}%";
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            font-weight: 600;
+            font-size: 11px;
+            color: Theme.on-accent;
         }
     }
 
@@ -725,7 +891,7 @@ component ModeChip inherits Rectangle {
     width: 18px;
     height: 18px;
     border-radius: 3px;
-    background: root.active ? (touch.has-hover ? Theme.orange.mix(white, 80%) : Theme.orange) : (touch.has-hover ? #3a3a3a : Theme.raised);
+    background: root.active ? (touch.has-hover ? Theme.orange.mix(Theme.text, 80%) : Theme.orange) : (touch.has-hover ? Theme.line : Theme.raised);
 
     Path {
         width: 18px;
@@ -736,7 +902,7 @@ component ModeChip inherits Rectangle {
             : root.glyph == "☰" ? "M 5 4 L 13 4 L 13 14 L 5 14 Z M 5 8 L 13 8"
             : "M 4 4 L 14 4 L 14 14 L 4 14 Z M 7 4 L 7 14 M 11 4 L 11 14 M 4 11 L 14 11";
         fill: transparent;
-        stroke: root.active ? #1b1b1b : (touch.has-hover ? Theme.text : Theme.muted);
+        stroke: root.active ? Theme.on-accent : (touch.has-hover ? Theme.text : Theme.muted);
         stroke-width: 1px;
     }
 
@@ -764,7 +930,7 @@ export component EqButton inherits Rectangle {
     border-radius: 3px;
     opacity: root.enabled ? 1 : 0.4;
     background: root.active
-        ? (touch.has-hover ? #333333 : #1b1b1b)
+        ? (touch.has-hover ? Theme.line : Theme.bg)
         : (touch.has-hover ? Theme.raised : transparent);
     border-width: 1px;
     border-color: root.active || touch.has-hover ? Theme.orange : Theme.dim;
@@ -1079,7 +1245,16 @@ export component QueueRow inherits Rectangle {
     in property <TrackList> list;
     callback clicked();
     height: 32px;
-    background: root.item.current ? Theme.orange : (touch.has-hover ? Theme.raised : transparent);
+    background: root.item.current ? Theme.orange.with-alpha(touch.has-hover ? 18% : 11%)
+        : touch.has-hover ? Theme.raised : transparent;
+    private property <color> secondary: root.item.current ? Theme.text.with-alpha(80%) : Theme.muted;
+
+    if root.item.current : Rectangle {
+        x: 2px; y: 6px;
+        width: 3px; height: parent.height - 12px;
+        border-radius: 1.5px;
+        background: Theme.orange;
+    }
 
     HorizontalLayout {
         padding-left: 8px;
@@ -1089,7 +1264,7 @@ export component QueueRow inherits Rectangle {
 
         if root.item.number != "" : Text {
             text: root.item.number;
-            color: root.item.current ? #1b1b1b : Theme.muted;
+            color: root.secondary;
             font-size: 12px;
             min-width: 18px;
             horizontal-alignment: right;
@@ -1098,8 +1273,8 @@ export component QueueRow inherits Rectangle {
         VerticalLayout {
             horizontal-stretch: 1;
             alignment: center;
-            Text { text: root.item.title; color: root.item.current ? #1b1b1b : Theme.text; font-size: 13px; overflow: elide; }
-            if root.item.meta != "" : Text { text: root.item.meta; color: Theme.muted; font-size: 10px; overflow: elide; }
+            Text { text: root.item.title; color: Theme.text; font-size: 13px; overflow: elide; }
+            if root.item.meta != "" : Text { text: root.item.meta; color: root.secondary; font-size: 10px; overflow: elide; }
         }
         if root.item.liked : Glyph {
             kind: "heart"; tint: Theme.orange;
@@ -1108,7 +1283,7 @@ export component QueueRow inherits Rectangle {
         }
         Text {
             text: root.item.duration;
-            color: root.item.current ? #3a240f : Theme.muted;
+            color: root.secondary;
             font-size: 12px;
             vertical-alignment: center;
         }
@@ -1300,6 +1475,57 @@ export component CoverArt inherits Rectangle {
     }
 }
 
+// Only the playing image and its thumbnail backdrop crossfade. Library tiles
+// stay static. Reuse the less visible layer if tracks change mid-transition.
+component ArtLayer inherits Rectangle {
+    in property <image> picture;
+    in property <length> mark;
+    if root.mark > 0px : CoverArt {
+        cover: root.picture;
+        has-cover: root.picture.width > 0;
+        mark: root.mark;
+    }
+    if root.mark == 0px && root.picture.width > 0 : Image {
+        source: root.picture;
+        width: 100%;
+        height: 100%;
+        image-fit: cover;
+    }
+}
+
+export component ArtFade inherits Rectangle {
+    in property <image> source;
+    in property <length> mark;
+    private property <image> first;
+    private property <image> second;
+    private property <bool> use-second;
+    private property <float> mix: root.use-second ? 1 : 0;
+    animate mix { duration: 340ms * Theme.motion; easing: ease-in-out; }
+    init => { root.first = root.source; }
+    changed source => {
+        if root.mix < 0.5 {
+            root.second = root.source;
+            root.use-second = true;
+        } else {
+            root.first = root.source;
+            root.use-second = false;
+        }
+    }
+    // A direct selection can clear the cover briefly while its request is in
+    // flight. Bring the fallback icon in only near the end of a missing-cover fade.
+    pure function layer-opacity(picture: image, amount: float) -> float {
+        return root.mark > 0px && picture.width == 0 ? max(0, 4 * amount - 3) : amount;
+    }
+    ArtLayer {
+        picture: root.first; mark: root.mark;
+        opacity: root.layer-opacity(root.first, 1 - root.mix); visible: self.opacity > 0;
+    }
+    ArtLayer {
+        picture: root.second; mark: root.mark;
+        opacity: root.layer-opacity(root.second, root.mix); visible: self.opacity > 0;
+    }
+}
+
 export struct StereoLevels {
     left: float,
     right: float,
@@ -1425,12 +1651,10 @@ export component NowPlayingArt inherits Rectangle {
     callback report-vectorscope-edge(length);
     in property <StereoLevels> levels;
     in property <image> cover;
-    in property <bool> has-cover;
     in property <length> mark: 56px;
 
-    if root.visualizer-mode == VisualizationMode.cover : CoverArt {
-        cover: root.cover;
-        has-cover: root.has-cover;
+    if root.visualizer-mode == VisualizationMode.cover : ArtFade {
+        source: root.cover;
         mark: root.mark;
     }
     if root.draw-visualizer && root.visualizer-mode != VisualizationMode.cover : Rectangle {

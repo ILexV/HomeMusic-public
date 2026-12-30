@@ -4,7 +4,6 @@ export component Mini inherits Rectangle {
     in property <string> track-title;
     in property <string> track-artist;
     in property <image> cover;
-    in property <bool> has-cover;
     in-out property <VisualizationMode> visualizer-mode;
     in property <[float]> spectrum-levels;
     in property <[float]> scope-samples;
@@ -38,8 +37,6 @@ export component Mini inherits Rectangle {
     callback toggle-like();
     callback toggle-dislike();
 
-    background: Theme.bg;
-
     VerticalLayout {
         padding-left: 14px;
         padding-right: 14px;
@@ -64,7 +61,6 @@ export component Mini inherits Rectangle {
                 height: self.width;
                 mark: 24px;
                 cover: root.cover;
-                has-cover: root.has-cover;
             }
             VerticalLayout {
                 horizontal-stretch: 1;
@@ -82,13 +78,19 @@ export component Mini inherits Rectangle {
                         vertical-alignment: center;
                         horizontal-stretch: 1;
                     }
-                    if root.track-artist != "" : Text {
+                    if root.track-artist != "" && !root.playback-busy && !root.playback-error : Text {
                         text: root.track-artist;
                         color: Theme.muted;
                         font-size: 12px;
                         overflow: elide;
                         vertical-alignment: center;
                         max-width: 120px;
+                    }
+                    if root.playback-message != "" : PlaybackStatus {
+                        message: root.playback-message;
+                        busy: root.playback-busy;
+                        error: root.playback-error;
+                        max-width: root.playback-busy || root.playback-error ? 190px : 92px;
                     }
                     Text {
                         text: root.time-label + " / " + root.duration-label;
@@ -98,17 +100,13 @@ export component Mini inherits Rectangle {
                         horizontal-stretch: 0;
                     }
                 }
-                if root.playback-message != "" : PlaybackStatus {
-                    message: root.playback-message;
-                    busy: root.playback-busy;
-                    error: root.playback-error;
-                }
                 Rectangle {
                     min-height: 24px;
                     vertical-stretch: 1;
                     SeekBar {
                         width: 100%;
                         bar-height: parent.height;
+                        playing: root.playing && !root.playback-busy;
                         position: root.position;
                         duration: root.duration;
                         wave: root.wave;
