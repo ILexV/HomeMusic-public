@@ -11,7 +11,8 @@ import pytest
 from app.config import get_settings
 from app.mixes import build, embedder, taste_select, wave
 from app.mixes.taste import Profile, TasteTrack, artist_key
-from app.mixes.taste_math import V2Profile, saturation
+from app.mixes.taste_math import V2Profile, calculate_profile, saturation
+from app.mixes.taste_snapshot import TasteEvent, TasteSnapshot
 from app.models import PlayEvent
 from tests.test_embedder_geometry import DIAGNOSTICS, SPACE, profile_body
 from tests.test_mix_build import NOW, cand, profile, tr
@@ -325,6 +326,26 @@ async def test_wave_rebuilds_session_coordinates_and_drops_cached_raw_vectors(mo
     assert wave._weighted_center(rt.state.positive_weights, vectors) == [0, 1]
 
 
+async def test_v2_session_uses_profile_return_and_fatigue_evidence_after_restart(monkeypatch):
+    monkeypatch.setattr(wave, "_download", AsyncMock())
+    monkeypatch.setattr(wave, "_gather", AsyncMock())
+    prior = signal("prior", "finish", "dz:2")
+    batch = [signal("passive", "finish", play_trigger="auto"), signal("tired", "skip", position=2),
+             signal("chosen", "finish", "dz:2", play_trigger="manual")]
+    history = [prior, *batch]
+    for i, e in enumerate(history):
+        e.ts = NOW - timedelta(minutes=15 - 5 * i)
+    snapshot = TasteSnapshot(1, tuple(TasteEvent.from_row(e) for e in history))
+    p = calculate_profile(snapshot, now=NOW, timezone="UTC")
+    rt = wave.Runtime(1, "normal", wave.State(taste_model="v2"), profile=p)
+    rt.state.out = {"dz:1": cand(1), "dz:2": cand(2)}
+    await wave.learn("s", rt, batch)
+    rt.state = wave.State.load(rt.state.dump())
+    await wave.learn("s", rt, batch)
+    assert rt.state.positive_weights == {"dz:1": 1, "dz:2": pytest.approx(saturation(3))}
+    assert not rt.state.neg and not rt.state.skips
+
+
 async def test_v2_session_weights_like_unlike_late_skip_and_restart_idempotence(monkeypatch):
     async def no_io(*a, **kw):
         return None
@@ -337,7 +358,7 @@ async def test_v2_session_weights_like_unlike_late_skip_and_restart_idempotence(
     for i, e in enumerate(rows):
         e.ts = NOW + timedelta(seconds=i)
     await wave.learn("s", rt, rows)
-    assert rt.state.positive_weights["dz:1"] == pytest.approx(saturation(3))
+    assert rt.state.positive_weights["dz:1"] == pytest.approx(saturation(5))
     rt.state = wave.State.load(rt.state.dump())
     before = rt.state.dump()
     await wave.learn("s", rt, rows)
@@ -371,7 +392,7 @@ async def test_wave_retracts_only_failed_attempt_after_restart(model, monkeypatc
     assert rt.state.pos == ["dz:1"] and not rt.state.neg and not rt.state.skips
     assert rt.state.played[0].kind == "error"
     if model == "v2":
-        assert rt.state.positive_weights == {"dz:1": 1}
+        assert rt.state.positive_weights == {"dz:1": pytest.approx(saturation(3))}
     await wave.learn("s", rt, batch)
     assert not rt.state.neg and rt.state.started == 1
     # A terminal and a failure already in the same batch trigger neither radio nor download.
@@ -426,7 +447,7 @@ async def test_v2_compensation_chains_and_other_users_do_not_add_session_weight(
     await wave.learn("s", rt, [cancel, original, signal("other", "like", user_id=2)])
     assert not rt.state.positive_weights
     await wave.learn("s", rt, [restore])
-    assert rt.state.positive_weights == {"dz:1": 1} and "other" not in rt.state.seen
+    assert rt.state.positive_weights == {"dz:1": pytest.approx(saturation(3))} and "other" not in rt.state.seen
 
 
 async def test_external_unlike_removes_session_like_only_preserving_finish(monkeypatch):

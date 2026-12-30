@@ -1,4 +1,5 @@
 """Recommendation quality: real attempts, conservative learning, frozen explanations."""
+import asyncio
 from datetime import datetime, timedelta
 from itertools import count
 
@@ -150,6 +151,55 @@ def test_threshold_uses_effective_outcomes_and_winner_only_comparison_is_observe
     assert at["tags"]["winner_only_multiplier"] == 1 and at["tags"]["learning_samples"] == 0
 
 
+@pytest.mark.parametrize("finishes,skips,expected", [(19, 21, 1.), (20, 19, 1.), (20, 20, 1.05)])
+def test_direction_adjustment_requires_both_local_and_global_fractional_samples(finishes, skips, expected):
+    from dataclasses import replace
+
+    def split(ref, direction):
+        return replace(decision(ref, generator="radio"), decision_json={"score_parts": {
+            "direction": direction, "generator_contributions": {"radio": 1, "tags": 1, "unused": 0}}})
+
+    rows = [event("finish", attempt=f"f{i}") for i in range(finishes)]
+    rows.extend(event("skip", attempt=f"s{i}", ref="dz:2", listened_ms=1000) for i in range(skips))
+    rows.extend([event("error", attempt="error"), event("finish", attempt="other", user=2),
+                 event("finish", attempt="unverified", context="wave:unknown")])
+    out = report(rows, [split("dz:1", "north"), split("dz:2", "south")], days=90)
+    north = {r["id"]: r for r in out["directions"] if r["direction"] == "north"}
+    assert set(north) == {"radio", "tags"}
+    for row in north.values():
+        assert row["effective_learning_samples"] == row["effective_completed"] == finishes / 2
+        assert row["effective_early_skips"] == 0
+        assert row["multiplier"] == pytest.approx(expected)
+    south = {r["id"]: r for r in out["directions"] if r["direction"] == "south"}
+    assert set(south) == {"radio", "tags"}
+    for row in south.values():
+        assert row["effective_early_skips"] == skips / 2
+        if finishes + skips < 40:
+            assert row["multiplier"] == 1.
+        else:
+            assert .85 <= row["multiplier"] < 1.
+
+
+def test_direction_adjustment_is_relative_to_global_including_legacy_outcomes_and_bounded():
+    from dataclasses import replace
+
+    local = replace(decision(), decision_json={"score_parts": {"direction": "north"}})
+    rows = [event("finish", attempt=f"f{i}") for i in range(50)]
+    out = report(rows, [local], days=90)
+    assert out["sources"][0]["multiplier"] > 1
+    assert out["directions"][0]["multiplier"] == 1  # no double reward for the same evidence
+
+    decisions = [local]
+    for i, invalid in enumerate([None, "  ", 1, [], {}]):
+        ref = f"dz:legacy{i}"
+        decisions.append(replace(decision(ref), decision_json={"score_parts": {"direction": invalid}}))
+        rows.extend(event("skip", ref=ref, attempt=f"s{i}-{j}", listened_ms=500) for j in range(30))
+    out = report(rows, decisions, days=90)
+    assert out["sources"][0]["effective_learning_samples"] == 200
+    assert out["directions"] == [{"direction": "north", "id": "ytm_radio", "effective_learning_samples": 50,
+                                  "effective_completed": 50, "effective_early_skips": 0, "multiplier": 1.15}]
+
+
 def test_explanation_uses_actual_weights_and_known_sound_only():
     from app.mixes import build
     from tests.test_mix_build import tr
@@ -168,6 +218,11 @@ def test_explanation_uses_actual_weights_and_known_sound_only():
     c.explanation[:] = rec.explain_candidate(c)
     assert tuple(rec.stored_reasons(saved)) == original_reasons
     assert rec.stored_reasons({"score_parts": c.parts}) == []  # old decisions aren't reinterpreted
+    c.parts.update(inspiration="Артист — Песня", fatigue=.2)
+    reasons = rec.explain_candidate(c)
+    assert any("Артист — Песня" in reason for reason in reasons)
+    assert any("повторял" in reason for reason in reasons)
+    assert tuple(rec.stored_reasons(saved)) == original_reasons
 
 
 @pytest.fixture
@@ -260,8 +315,8 @@ async def test_recorded_credit_is_the_same_in_live_weights_api_window_and_offlin
     offered = NOW - timedelta(days=75)
     recent = NOW - timedelta(days=1)
 
-    def snapshot(weights):
-        return {"novelty": "new_artist", "score_parts": {"generator_contributions": weights}}
+    def snapshot(direction, weights):
+        return {"novelty": "new_artist", "score_parts": {"direction": direction, "generator_contributions": weights}}
 
     async with session_scope() as s:
         s.add_all([Mix(id=42, user_id=uid, created_at=offered - timedelta(days=2), title="mix", mode="normal"),
@@ -270,15 +325,16 @@ async def test_recorded_credit_is_the_same_in_live_weights_api_window_and_offlin
         await s.flush()
         s.add_all([
             MixItem(mix_id=42, position=0, ref="dz:1", generator="radio", offered_at=offered,
-                    features_json=snapshot({"radio": 3, "charts": 1})),
+                    features_json=snapshot("north", {"radio": 3, "charts": 1})),
             MixItem(mix_id=42, position=1, ref="dz:failed", generator="not-offered", state="failed"),
             WaveItem(session_id="w42", user_id=uid, position=0, ref="dz:2", key="dz:2", first_handed_at=offered,
-                     last_handed_at=NOW, handed_count=2, generator="tags", decision_json=snapshot({"charts": 1, "tags": 3})),
+                     last_handed_at=NOW, handed_count=2, generator="tags",
+                     decision_json=snapshot("south", {"charts": 1, "tags": 3})),
             # Old waves overwrote their snapshot on repeat: no credit before its last known handout.
             WaveItem(session_id="w42", user_id=uid, position=1, ref="dz:5", key="dz:5", first_handed_at=offered,
                      last_handed_at=recent, handed_count=2, generator="too-late", decision_json={}),
             SmartItem(session_id="s42", user_id=uid, position=0, slot=0, ref="dz:3", handed_at=offered,
-                      generator="charts", decision_json=snapshot({"charts": 2, "tags": 2})),
+                      generator="charts", decision_json=snapshot("south", {"charts": 2, "tags": 2})),
             SmartItem(session_id="s42", user_id=uid, position=1, slot=1, ref="dz:4", handed_at=offered,
                       generator="old", decision_json={"generators": {"wrong": 0}})])
         s.add_all([event("finish", user=uid, context="mix:42", attempt=f"past{i}",
@@ -301,7 +357,16 @@ async def test_recorded_credit_is_the_same_in_live_weights_api_window_and_offlin
         live = await rec.quality(s, uid, days=7, now=NOW)
     with readonly_db(db_file) as c:
         replay = observed_quality(c, user_id=uid, until=NOW, days=7)
-        assert not observed_quality(c, user_id=other, until=NOW, days=7)["sources"]
+        foreign = observed_quality(c, user_id=other, until=NOW, days=7)
+        assert not foreign["sources"] and not foreign["directions"]
+    assert live["directions"] == replay["directions"]
+    pairs = {(r["direction"], r["id"]): r for r in live["directions"]}
+    assert {key: row["effective_learning_samples"] for key, row in pairs.items()} == {
+        ("north", "radio"): 60.75, ("north", "charts"): 20.25, ("south", "charts"): 1.25, ("south", "tags"): 1.75}
+    assert pairs["south", "tags"]["effective_early_skips"] == .75
+    assert pairs["south", "charts"]["effective_completed"] == 1.
+    factor = pairs["north", "charts"]["multiplier"]
+    assert factor == pytest.approx(1 + .15 * (1 - 21 / 21.5) * 20.25 / 40.25)
     assert live["discovery_adoption"] == replay["discovery_adoption"]
     assert live["discovery_adoption"]["mature"] == live["discovery_adoption"]["adopted"] == 1
     assert {r["id"]: r["adopted"] for r in live["discovery_adoption"]["sources"]} == {"charts": .5, "tags": .5}
@@ -322,6 +387,13 @@ async def test_recorded_credit_is_the_same_in_live_weights_api_window_and_offlin
     assert await rec.adapted_weights(uid, base) == {
         name: weight * active[name]["multiplier"] for name, weight in base.items()}
     assert await rec.adapted_weights(other, base) == base
+    directions = {"north", "south", "unknown"}
+    learned = await rec.directional_weights(uid, directions)
+    assert learned == {"north": {"charts": factor}}
+    learned["north"]["charts"] = 0.
+    assert await rec.directional_weights(uid, {"north"}) == {"north": {"charts": factor}}
+    assert await rec.directional_weights(uid, {"south"}) == {}
+    assert await rec.directional_weights(other, directions) == {}
 
 
 async def test_mix_and_smart_apply_blocked_and_soft_penalized_candidates(quality_db, monkeypatch):
@@ -366,6 +438,7 @@ async def test_mix_and_smart_apply_blocked_and_soft_penalized_candidates(quality
     assert selected[0][1].track.ref == "dz:3"
     assert calls == {"weights": 2, "policy": 2}
     from sqlalchemy import select
+
     from app.db import session_scope
     from app.models import SmartItem, SmartSession
 
@@ -386,6 +459,7 @@ async def test_adaptation_cache_is_bounded_scoped_and_keeps_callers_base_weights
 
     async def load(s, user_id, now, days):
         calls.append(user_id)
+        await asyncio.sleep(0)  # allow a simultaneous ranking path to join the read
         return [], []
 
     rec.clear_adaptation_cache()
@@ -393,12 +467,16 @@ async def test_adaptation_cache_is_bounded_scoped_and_keeps_callers_base_weights
     monkeypatch.setattr(rec, "monotonic", lambda: clock[0])
     monkeypatch.setattr(rec, "ADAPTATION_CACHE_MAX", 2)
     try:
-        assert await rec.adapted_weights(1, {"a": 1.}) == {"a": 1.}
+        assert await rec.directional_weights(1, set()) == {}
+        assert not calls
+        assert await asyncio.gather(rec.directional_weights(1, {"north"}), rec.adapted_weights(1, {"a": 1.})) == [
+            {}, {"a": 1.}]
         assert await rec.adapted_weights(1, {"a": 2., "b": .1}) == {"a": 2., "b": .1}
         assert calls == [1]
         await rec.adapted_weights(2, {"a": 1.})
         assert calls == [1, 2]
         clock[0] = 61.
+        await rec.directional_weights(1, {"south"})
         await rec.adapted_weights(1, {"a": 1.})
         assert calls == [1, 2, 1]
         await rec.adapted_weights(3, {"a": 1.})

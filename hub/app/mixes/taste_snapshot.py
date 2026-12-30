@@ -40,6 +40,7 @@ class TasteEvent:
     playback_id: str | None = None
     device_id: str | None = None
     listened_ms: int | None = None
+    play_trigger: str | None = None
 
     @classmethod
     def from_row(cls, row) -> TasteEvent:
@@ -79,6 +80,8 @@ def playback_attempts(events: Iterable[TasteEvent], track_key: Callable[[TasteEv
     Modern retries share a device/attempt id. Without that identity a start may pair with a terminal on
     the same stream, but distinct standalone scrobbles/terminals aren't evidence of a single play.
     """
+    from app.plays import attempt_trigger
+
     groups = []
     identified, legacy = {}, {}
     seen = set()
@@ -121,7 +124,14 @@ def playback_attempts(events: Iterable[TasteEvent], track_key: Callable[[TasteEv
         if terminal:
             measured = max((e.listened_ms for e in rows if e.listened_ms is not None), default=None)
             duration = terminal.duration_s or next((e.duration_s for e in rows if e.duration_s), None)
-            terminal = replace(terminal, listened_ms=measured, duration_s=duration, context=context)
+            trigger = attempt_trigger(rows)
+            if trigger == "manual" and len(rows) > 1:
+                # An inconsistent attempt id can't transfer a manual choice to another track.
+                key = track_key(terminal)
+                if any(track_key(e) != key for e in rows):
+                    trigger = None
+            terminal = replace(terminal, listened_ms=measured, duration_s=duration, context=context,
+                               play_trigger=trigger)
         attempts.append(PlaybackAttempt(rows[0], by_kind.get("start"), terminal, context, rows))
     return attempts
 

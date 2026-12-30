@@ -66,7 +66,7 @@ export function WaveHero() {
       </div>
     </div>
     <WavePreviewButton seed={choice.seed} origin="home_card" />
-    <WavePreferenceControls />
+    <WavePreferenceControls seed={choice.seed} origin="home_card" />
     </>
   );
 }

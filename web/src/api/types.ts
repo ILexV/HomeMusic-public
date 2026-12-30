@@ -964,7 +964,22 @@ export interface DislikeOut {
 
 // --- «Микс дня» and the taste (MIXES.md 6) ----------------------------------------------------------
 
-export type MixMode = 'normal' | 'favorites' | 'discover';
+export type MixMode = 'normal' | 'favorites' | 'discover' | 'exact';
+export type LikedDiscoveryMode = Extract<MixMode, 'normal' | 'exact'>;
+
+export interface DiscoveryTrackOut extends TrackOut {
+  explanation?: string[];
+  inspiration?: string | null;
+  similarity?: {
+    /** Cosine similarity, not a probability. */
+    sound: number | null;
+    tempo_bpm: number | null;
+    seed_tempo_bpm: number | null;
+    sources: string[];
+    familiar: boolean;
+    liked: boolean;
+  } | null;
+}
 
 export interface MixTrackOut extends TrackOut {
   explanation: string[];

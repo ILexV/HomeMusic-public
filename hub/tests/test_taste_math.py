@@ -6,7 +6,14 @@ import pytest
 
 from app.favorites import effective_decisions, fold
 from app.mixes.taste import artist_key
-from app.mixes.taste_math import ActiveClock, calculate_offline, calculate_profile, saturation
+from app.mixes.taste_math import (
+    ActiveClock,
+    Trace,
+    calculate_baseline,
+    calculate_offline,
+    calculate_profile,
+    saturation,
+)
 from app.mixes.taste_snapshot import (
     DislikedTarget,
     SavedDownload,
@@ -99,6 +106,7 @@ def test_three_calendar_year_boundary_and_old_permanent_like():
     p = profile(old, event("edge", at=cutoff, ref="dz:edge"),
                 event("too_old", at=cutoff - timedelta(microseconds=1), ref="dz:outside"))
     assert p.tracks["dz:old"].liked and p.tracks["dz:old"].score == 0
+    assert p.positive_weights()["dz:old"] == 1
     assert p.tracks["dz:edge"].score == 2
     assert "dz:outside" not in p.tracks
     assert calendar_cutoff(datetime(2024, 2, 29)) == datetime(2021, 2, 28)
@@ -118,7 +126,7 @@ def test_weight_cutoff_is_inclusive_and_activity_is_not_cut_by_weight(monkeypatc
 
 def test_saturation_and_negative_weights_are_separate():
     assert saturation(60) == pytest.approx(8.8023947633)
-    p = profile(*(event(str(i)) for i in range(30)), event("skip", "skip", position_s=10))
+    p = profile(event("skip", "skip", NOW - timedelta(minutes=1), position_s=10), *(event(str(i)) for i in range(30)))
     t = p.tracks["dz:1"]
     assert t.positive_raw == 60 and t.negative == 1
     assert t.score == pytest.approx(saturation(60) - 1)
@@ -127,7 +135,7 @@ def test_saturation_and_negative_weights_are_separate():
 
 def test_current_like_is_one_contribution_and_unlike_is_neutral():
     p = profile(event("finish"), event("like", "like"), event("duplicate", "like"))
-    assert p.tracks["dz:1"].positive_raw == 3
+    assert p.tracks["dz:1"].positive_raw == 5
     p = profile(event("finish"), event("like", "like"),
                 event("unlike", "unlike", at=NOW + timedelta(seconds=1)), now=NOW + timedelta(seconds=1))
     assert p.tracks["dz:1"].score == 2 and not p.tracks["dz:1"].liked
@@ -138,7 +146,7 @@ def test_playback_alias_pair_also_unifies_favorite_state_and_current_vector_key(
     p = profile(event("finish", nd_song_id="song"),
                 event("like-ref", "like", at=NOW - timedelta(seconds=2)),
                 event("like-nd", "like", ref=None, nd_song_id="song", at=NOW - timedelta(seconds=1)))
-    assert len(p.tracks) == 1 and p.tracks["nd:song"].positive_raw == 3
+    assert len(p.tracks) == 1 and p.tracks["nd:song"].positive_raw == 5
 
 
 @pytest.mark.parametrize("hypothesis,rows,P,N", [
@@ -154,7 +162,7 @@ def test_offline_hypotheses_have_explicit_weights(hypothesis, rows, P, N):
 
 
 def test_offline_p3_threshold_uses_pre_decision_score_including_own_like():
-    rows = (*(event(str(i), at=NOW - timedelta(seconds=2)) for i in range(3)),
+    rows = (*(event(str(i), at=NOW - timedelta(days=8)) for i in range(2)),
         event("like", "like", NOW - timedelta(seconds=1)), event("skip", "skip", position_s=5))
     p = calculate_offline(TasteSnapshot(1, rows), now=NOW, timezone="UTC", experiment="P3")
     assert p.tracks["dz:1"].negative == .5
@@ -188,10 +196,11 @@ def test_audio_profile_keeps_saved_likes_and_a_dislike_overrides_past_finishes()
             event("removed", "unlike", ref="dz:unsaved"), event("reject", "dislike")]
     rows.extend(event(str(i), at=NOW - timedelta(seconds=i + 1)) for i in range(20))
     p = profile(*rows)
-    assert p.tracks["dz:saved"].score < 1 and p.tracks["dz:1"].score > 0
-    assert p.positive_weights() == {"dz:saved": 1}
+    saved = p.tracks["dz:saved"].score
+    assert saved == pytest.approx(saturation(3 * p.clock.weight(old))) and p.tracks["dz:1"].score > 0
+    assert p.positive_weights() == {"dz:saved": saved}
     assert p.vector_profile()["dz:1"] < 0 and p.negative_keys() == {"dz:1"}
-    assert p.evidence == 1 and p.maturity > 0  # the saved favorite still influences audio ranking
+    assert p.evidence == saved and p.maturity > 0  # the saved favorite still influences audio ranking
 
 
 def test_old_dislike_journal_recovers_track_and_artist_names_without_double_counting():
@@ -263,7 +272,7 @@ def test_effective_decisions_share_compensation_chain_and_redundancy_with_fold()
     st = next(iter(fold(rows).values()))
     assert st.liked and st.since == a.ts
     p = profile(*rows, now=r.ts)
-    assert p.tracks["dz:1"].positive_raw == 1
+    assert p.tracks["dz:1"].positive_raw == 3
     assert p.clock.units == (.2,)  # restored original day, not retry/compensation days
 
 
@@ -277,6 +286,144 @@ def test_offline_hypotheses_do_not_change_online_m4(hypothesis):
     calculate_offline(snap, now=NOW, timezone="UTC", experiment=hypothesis)
     after = calculate_profile(snap, now=NOW, timezone="UTC")
     assert before.vector_profile() == after.vector_profile() == {"dz:1": -2, "dz:2": 2}
+
+
+def test_manual_return_uses_resolved_attempt_not_context_and_has_one_traced_weight():
+    start = NOW - timedelta(minutes=3)
+    rows = (event("first", at=start - timedelta(minutes=3), nd_song_id="song", play_trigger="manual",
+                  target_data={"artist": "A"}),
+            event("begin", "start", start, playback_id="one", play_trigger="manual"),
+            event("end", ref=None, nd_song_id="song", playback_id="one", listened_ms=180000),
+            event("retry", playback_id="one", listened_ms=180000),
+            event("auto", context="search", play_trigger="auto"),
+            event("loop", play_trigger="repeat"), event("old", context="library"),
+            event("like", "like"), event("duplicate", "like", id=1))
+    trace = Trace()
+    p = calculate_profile(TasteSnapshot(1, rows), now=NOW, timezone="UTC", trace=trace)
+    t = p.find(nd_song_id="song")
+    assert t.manual_returns == 1 and p.manual_return_events == {"end"}
+    weights = {c.event_id: c.value for c in trace.tracks[t.key]}
+    assert weights == {"first": 2, "begin": 0, "end": 3, "auto": 1, "loop": 1, "old": 2, "like": 3}
+    assert t.positive_raw == sum(weights.values())
+    assert p.artist_listens == {artist_key("A"): 5}
+
+
+@pytest.mark.parametrize("playback_id,last_trigger", [(None, None), ("same", "auto"), ("same", "repeat")])
+def test_ambiguous_attempt_cannot_claim_a_manual_return(playback_id, last_trigger):
+    p = profile(event("first", at=NOW - timedelta(hours=1)),
+                event("start", "start", NOW - timedelta(minutes=1), play_trigger="manual", playback_id=playback_id),
+                event("end", play_trigger=last_trigger, playback_id=playback_id))
+    t = p.find(ref="dz:1")
+    assert t.manual_returns == 0 and t.positive_raw == 4
+
+
+def test_a_manual_start_cannot_transfer_to_a_different_song_under_the_same_attempt_id():
+    p = profile(event("heard", at=NOW - timedelta(hours=1)),
+                event("start", "start", NOW - timedelta(minutes=3), ref="dz:other", playback_id="bad",
+                      play_trigger="manual"),
+                event("end", playback_id="bad", listened_ms=180000))
+    assert not p.manual_return_events and p.tracks["dz:1"].positive_raw == 4
+
+
+@pytest.mark.parametrize("trigger,value", [("auto", .2), ("repeat", .2), ("manual", .6), (None, .4)])
+def test_late_skip_scales_the_curve_instead_of_adding_another_play(trigger, value):
+    p = profile(event("heard", at=NOW - timedelta(hours=1)),
+                event("skip", "skip", playback_id="play", listened_ms=115000, duration_s=200, play_trigger=trigger))
+    t = p.tracks["dz:1"]
+    assert t.positive_raw == pytest.approx(2 + value)
+    assert t.manual_returns == int(trigger == "manual")
+
+
+def test_incomplete_imported_failed_or_unavailable_plays_cannot_supply_manual_returns():
+    then = NOW - timedelta(hours=1)
+    later = NOW + timedelta(days=1)
+    rows = (event("first", at=then),
+            event("short", play_trigger="manual", position_s=5, duration_s=180),
+            event("import", play_trigger="manual", target_data={"provenance": "import"}),
+            event("failed", play_trigger="manual", playback_id="x"),
+            event("error", "error", playback_id="x"),
+            event("late", play_trigger="manual", received_at=later),
+            replace(event("other", play_trigger="manual"), user_id=2),
+            event("pending", "like", received_at=later))
+    trace = Trace()
+    p = calculate_profile(TasteSnapshot(1, rows), now=NOW, timezone="UTC", trace=trace)
+    assert not p.manual_return_events and not p.tracks["dz:1"].liked
+    assert {c.event_id for c in trace.tracks["dz:1"]} == {"first", "short"}
+    assert profile(*rows, now=later).manual_return_events == {"late"}
+
+
+def test_fatigue_is_track_only_recovers_in_wall_time_and_never_becomes_negative():
+    start = NOW - timedelta(hours=2)
+    rows = (event("liked", "like", start, target_data={"artist": "A"}),
+            event("heard", at=start + timedelta(minutes=1), nd_song_id="song"),
+            event("skip1", "skip", NOW - timedelta(minutes=5), position_s=4),
+            event("skip2", "skip", ref=None, nd_song_id="song", playback_id="skipped",
+                  listened_ms=2000, position_s=170, id=4),
+            event("retry", "skip", playback_id="skipped", listened_ms=2000, id=5))
+    initial = profile(*rows[:2])
+    one = profile(*rows[:3]).find(ref="dz:1")
+    trace = Trace()
+    p = calculate_profile(TasteSnapshot(1, rows), now=NOW, timezone="UTC", trace=trace)
+    t = p.find(ref="dz:1")
+    assert 0 < one.fatigue < t.fatigue <= 1
+    assert t.liked and not t.negative and not p.negative_keys()
+    assert p.fatigue_skips == {"skip1", "skip2"}
+    assert p.artists == initial.artists and p.vector_profile() == initial.vector_profile()
+    skips = [c for c in trace.tracks[t.key] if c.kind == "skip"]
+    assert len(skips) == 2 and all(c.side == "0" and c.value == 0 and "без штрафа" in c.note for c in skips)
+    later = profile(*rows, now=NOW + timedelta(days=3))
+    assert 0 < later.tracks[t.key].fatigue < t.fatigue
+    rested = profile(*rows, now=NOW + timedelta(days=30))
+    assert rested.tracks[t.key].fatigue == 0 and rested.negative_keys() == set()
+    assert rested.fatigue_skips == p.fatigue_skips and rested.artists == initial.artists
+
+
+def test_only_a_deliberate_replay_lifts_rest_and_explicit_rejection_still_wins():
+    at = NOW - timedelta(minutes=5)
+    rows = (event("one", at=NOW - timedelta(days=4)), event("two", at=NOW - timedelta(days=2)),
+            event("skip", "skip", at, position_s=3))
+    for trigger in (None, "auto", "repeat"):
+        assert profile(*rows, event("replay", play_trigger=trigger)).tracks["dz:1"].fatigue > 0
+    manual = event("return", play_trigger="manual")
+    p = profile(*rows, manual)
+    assert p.tracks["dz:1"].fatigue == 0 and p.tracks["dz:1"].manual_returns == 1
+    assert not p.negative_keys() and p.fatigue_skips == {"skip"}
+    ban = event("ban", "dislike", at + timedelta(seconds=1))
+    rejected = profile(*rows, ban, manual)
+    assert rejected.negative_keys() == {"dz:1"} and rejected.tracks["dz:1"].negative == 5
+    assert not rejected.positive_weights() and not rejected.active_seed_pool()
+
+
+def test_like_at_the_skip_not_the_later_cut_controls_rest():
+    heard = event("heard", at=NOW - timedelta(days=3))
+    skip = event("skip", "skip", NOW - timedelta(hours=1), position_s=5)
+    liked_then = profile(heard, event("like", "like", NOW - timedelta(days=2)), skip, event("undo", "unlike"))
+    liked_later = profile(heard, skip, event("like", "like"))
+    assert liked_then.fatigue_skips == {"skip"} and liked_then.tracks["dz:1"].negative == 0
+    assert not liked_later.fatigue_skips and liked_later.tracks["dz:1"].negative > 0
+
+
+def test_a_fresh_like_alone_or_old_hearing_does_not_excuse_skips_or_renew_rest():
+    older = NOW - timedelta(days=8)
+    p = profile(event("liked", "like", older),
+                event("before", "skip", older, position_s=4),
+                event("heard", at=older + timedelta(minutes=1)),
+                event("tired", "skip", older + timedelta(minutes=3), position_s=2),
+                event("now", "skip", position_s=3))
+    t = p.find(ref="dz:1")
+    assert p.fatigue_skips == {"tired"} and t.fatigue == 0
+    assert t.negative == 2 and "dz:1" in p.negative_keys()
+
+
+def test_v1_rollback_retains_calendar_weights_and_ordinary_skip_after_repetition():
+    rows = (event("like", "like", NOW - timedelta(minutes=3)),
+            event("auto", at=NOW - timedelta(minutes=2), play_trigger="auto"),
+            event("manual", at=NOW - timedelta(minutes=1), play_trigger="manual"),
+            event("skip", "skip", position_s=3))
+    p = calculate_baseline(TasteSnapshot(1, rows), now=NOW, timezone="UTC")
+    t = p.tracks["dz:1"]
+    assert t.score == pytest.approx(4, abs=.001) and t.negative == 1
+    assert not t.fatigue and not t.manual_returns
 
 
 def test_timezone_aware_input_is_normalized_to_utc():

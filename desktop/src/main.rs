@@ -137,6 +137,7 @@ enum HubEvent {
     },
     Lists(Vec<hub::PlaylistLine>),
     Liked(hub::LikedPage),
+    LikesChanged,
     Cover { id: String, pixels: Option<CoverPixels> },
 }
 
@@ -411,7 +412,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let result = navidrome::load_catalog(&catalog_config);
         push_event(&catalog_events, HubEvent::CatalogLoaded(result));
     });
-    let config_status = Rc::new("Библиотека Navidrome".to_string());
+    let config_status = Rc::new(String::new());
     let tools = ToolsWindow::new()?;
     let feature_context = feature_context::Context {
         ui: ui.as_weak(),
@@ -942,6 +943,8 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Err(message) = client.star_song(&id, was) {
                 push_event(&events, HubEvent::SongStar { id, starred: was });
                 push_event(&events, HubEvent::Note(message));
+            } else {
+                push_event(&events, HubEvent::LikesChanged);
             }
         });
     });
@@ -2361,9 +2364,13 @@ fn apply_hub_events(
                 }
                 refresh_marks = true;
             }
+            HubEvent::LikesChanged => ui.global::<ItemActions>().invoke_likes_changed(),
             HubEvent::ReferenceStar { reference, starred, result } => {
                 hub.pending_reference_stars.borrow_mut().remove(&reference);
-                let effective = if result.is_ok() { starred } else { !starred };
+                let effective = if result.is_ok() {
+                    ui.global::<ItemActions>().invoke_likes_changed();
+                    starred
+                } else { !starred };
                 let mut marks = hub.marks.borrow_mut();
                 if effective {
                     marks.refs.insert(reference);

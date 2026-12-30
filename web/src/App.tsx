@@ -35,7 +35,7 @@ import { ImportItemsPage, ImportPage, ImportsPage } from './pages/Import';
 import { LibraryPage } from './pages/Library';
 import { LibraryAlbumPage } from './pages/LibraryAlbum';
 import { LoginPage } from './pages/Login';
-import { ArtistsPage, LikedPage, NdAlbumPage, NdAlbumsPage, NdArtistPage, PlaylistPage } from './pages/MediaLibrary';
+import { ArtistsPage, LikedDiscoveryPage, LikedPage, NdAlbumPage, NdAlbumsPage, NdArtistPage, PlaylistPage } from './pages/MediaLibrary';
 import { MixPage, TastePage } from './pages/Mix';
 import { MorePage } from './pages/More';
 import { PlayerPage } from './pages/Player';
@@ -54,6 +54,8 @@ const STANDALONE_ROUTES: RouteDef[] = [
   ['/home', 'home', () => <HomePage />],
   ['/player', null, () => <PlayerPage />],
   ['/liked', 'library', () => <LikedPage />],
+  ['/discovery/liked', 'library', () => <LikedDiscoveryPage key="normal" mode="normal" />],
+  ['/discovery/exact', 'library', () => <LikedDiscoveryPage key="exact" mode="exact" />],
   ['/artists', 'library', () => <ArtistsPage />],
   ['/playlist/:id', 'library', (p) => <PlaylistPage key={p.id} id={p.id} />],
   ['/lib/albums', 'library', () => <NdAlbumsPage />],

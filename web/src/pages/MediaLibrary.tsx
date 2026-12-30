@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { api } from '../api/client';
-import type { NdAlbumOut, NdArtistOut, NdSongOut } from '../api/types';
-import { playAll, TrackRow } from '../components/catalog';
+import { ApiError, api } from '../api/client';
+import type { LikedDiscoveryMode, NdAlbumOut, NdArtistOut, NdSongOut } from '../api/types';
+import { fullListenTrack, playAll, TrackRow } from '../components/catalog';
+import { DiscoveryList } from '../components/Discovery';
 import { Icon } from '../components/Icon';
 import { LikeButton } from '../components/LikeButton';
 import { SmoothMix } from '../components/SmoothMix';
@@ -10,8 +11,9 @@ import { Button, Cover, Empty, ErrorState, IconButton, PageHeader, SectionTitle,
 import { fmtLength, tracksWord } from '../lib/format';
 import { useHubEvent } from '../lib/events';
 import { useAsync, useRememberScrollX } from '../lib/hooks';
+import { addToQueue, listenAll, useListen } from '../lib/listen';
 import { Link, enc, navigate } from '../lib/router';
-import { attempt, confirmDialog } from '../lib/ui';
+import { attempt, confirmDialog, toast } from '../lib/ui';
 import { useSmartForPage, useSmartPage } from '../lib/smartShuffle';
 import { canWave, seedKey, startWave, useWave } from '../lib/wave';
 
@@ -130,6 +132,58 @@ function Hero({ cover, round, title, sub, right }: { cover?: string | null; roun
 
 // --- pages -------------------------------------------------------------------------------------------------
 
+const feeds = {
+  normal: { title: 'На основе понравившихся', path: '/discovery/liked', icon: 'heart' },
+  exact: { title: 'Точно в мой вкус', path: '/discovery/exact', icon: 'sparkle' },
+} as const;
+
+export function LikedDiscoveryPage({ mode }: { mode: LikedDiscoveryMode }) {
+  const { title } = feeds[mode];
+  const hasQueue = useListen(s => !!s.track);
+  const res = useAsync(async signal => {
+    try {
+      return await api.likedDiscovery(mode, signal);
+    } catch (e) {
+      if (e instanceof ApiError && (e.status === 404 || e.status === 405 || e.status === 422)) return null;
+      throw e;
+    }
+  }, [mode]);
+  useHubEvent('recommendation_blocks', () => res.reload(true));
+  useHubEvent('library', e => {
+    if (e.kind === 'starred' || e.kind === 'unstarred') res.reload(true);
+  });
+  useHubEvent('reconnect', () => res.reload(true));
+  useEffect(() => {
+    const refresh = () => res.reload(true);
+    window.addEventListener('hm:hub-favorite', refresh);
+    return () => window.removeEventListener('hm:hub-favorite', refresh);
+  }, [res.reload]);
+
+  const tracks = res.data;
+  return (
+    <div>
+      <PageHeader title={<span className="whitespace-normal">{title}</span>} back="/liked"
+        right={<IconButton icon="refresh" label="Обновить подборку" onClick={() => res.reload()} />} />
+      <p className="px-4 pb-3 text-sm text-muted">{mode === 'exact'
+        ? 'Похожи на ваши любимые, но вы их ещё не слушали.'
+        : 'Песни, похожие на те, которые вы отметили сердечком.'}</p>
+      {res.loading ? <SkeletonRows /> : res.error ? <ErrorState text={res.error} onRetry={() => res.reload()} /> :
+        !tracks ? <Empty title="Подборка недоступна" text="Обновите Хаб, чтобы слушать эту подборку." /> :
+        !tracks.length ? <Empty icon="heart" title="Пока нет рекомендаций" text="Отметьте ещё несколько любимых треков и попробуйте снова." /> :
+        <>
+          <div className="flex flex-wrap gap-2 px-4 pb-3">
+            <Button icon="play" variant="primary" onClick={() => listenAll(tracks.map(fullListenTrack), { shuffle: false })}>Слушать всё</Button>
+            {hasQueue && <Button icon="queue" onClick={() => {
+              addToQueue(tracks.map(fullListenTrack));
+              toast(`Добавлено в очередь: ${tracksWord(tracks.length)}`, 'success');
+            }}>Добавить в очередь</Button>}
+          </div>
+          <DiscoveryList tracks={tracks} />
+        </>}
+    </div>
+  );
+}
+
 export function LikedPage() {
   const res = useAsync((s) => api.ndLiked(s), []);
   useSmartPage('liked', null);
@@ -159,6 +213,15 @@ export function LikedPage() {
   return (
     <div>
       <PageHeader title="Понравившиеся" back="/library" sub={res.data ? tracksWord(songs.length) : undefined} right={<IconButton icon="refresh" label="Обновить" onClick={() => res.reload(true)} />} />
+      <nav aria-label="Подборки по вашим отметкам" className="grid gap-2 px-4 pb-3 sm:grid-cols-2">
+        {Object.values(feeds).map(feed => (
+          <Link key={feed.path} to={feed.path} className="flex min-h-12 items-center gap-2 rounded-xl bg-accent/10 px-3 py-2 text-sm font-semibold transition hover:bg-accent/20">
+            <Icon name={feed.icon} size={18} className="shrink-0 text-accent" />
+            {feed.title}
+            <Icon name="chevron" size={18} className="ml-auto shrink-0 text-muted" />
+          </Link>
+        ))}
+      </nav>
       {res.loading ? (
         <SkeletonRows />
       ) : res.error ? (

@@ -65,12 +65,12 @@ function PartsBar({ item, max }: { item: MixItem; max: number }) {
   if (!p) return <span className="text-xs text-dim">{item.score == null ? '—' : fmtDec(item.score)}</span>;
   const parts = [
     { v: p.generators, c: 'var(--color-facet-1)', t: 'генераторы' },
-    { v: p.sound, c: 'var(--color-facet-3)', t: 'звук' },
+    { v: p.sound + (p.like_sound ?? 0), c: 'var(--color-facet-3)', t: 'звук' },
     { v: p.popularity, c: 'var(--color-facet-4)', t: 'популярность' },
   ];
-  const pen = -(p.track_penalty + p.artist_penalty);
+  const pen = (p.fatigue ?? 0) - p.track_penalty - p.artist_penalty;
   return (
-    <span className="flex items-center gap-1.5" title={`генераторы ${fmtDec(p.generators)} · звук ${fmtDec(p.sound)} · популярность ${fmtDec(p.popularity)} · штрафы ${fmtDec(-pen)}`}>
+    <span className="flex items-center gap-1.5" title={`генераторы ${fmtDec(p.generators)} · звук ${fmtDec(p.sound)} · сходство с любимыми ${fmtDec(p.like_sound ?? 0)} · популярность ${fmtDec(p.popularity)} · штрафы ${fmtDec(-pen)}`}>
       <span className="flex h-2 w-20 overflow-hidden rounded-full bg-raised">
         {parts.map((x) => (
           <span key={x.t} style={{ width: `${(Math.max(0, x.v) / max) * 100}%`, background: x.c }} />
@@ -100,7 +100,8 @@ function MixBody({ m }: { m: MixOut }) {
   const facetRank = new Map((m.facets ?? []).map((x, i) => [x.id, i]));
   const active = m.items.filter((i) => i.state === 'active');
   const rest = m.items.filter((i) => i.state !== 'active');
-  const max = Math.max(1e-9, ...m.items.map((i) => (i.score_parts ? i.score_parts.generators + i.score_parts.sound + i.score_parts.popularity - i.score_parts.track_penalty - i.score_parts.artist_penalty : 0)));
+  const max = Math.max(1e-9, ...m.items.map(({ score_parts: p }) => p
+    ? p.generators + Math.max(0, p.sound + (p.like_sound ?? 0)) + p.popularity + (p.fatigue ?? 0) - p.track_penalty - p.artist_penalty : 0));
   const cleaned = m.items.filter((i) => i.cleanup);
   const trashed = cleaned.filter((i) => i.cleanup === 'trashed').length;
   return (

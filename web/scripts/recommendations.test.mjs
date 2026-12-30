@@ -183,6 +183,30 @@ test('preference changes replace only upcoming and persist within the active wav
   assert.equal(await wave.startWave(null, 'home_card'), true);
 });
 
+test('switching to exact never continues a pending ordinary wave with the same seed', async () => {
+  const { wave, h } = tab();
+  const seed = { genre: 'rock' };
+  h.start = async ({ mode }) => mode === 'exact'
+    ? { ...response('strict', ['dz:2']), mode }
+    : { ...response('ordinary', []), mode: 'normal', pending: true };
+  h.next = async () => response('ordinary', ['dz:1']);
+  assert.equal(await wave.startWave(seed, 'home_card'), false);
+  assert.equal(await wave.startWave(seed, 'home_card', 'exact'), true);
+  assert.equal(h.state.track.ref, 'dz:2');
+  assert.equal(wave.useWave().mode, 'exact');
+});
+
+test('a Hub ignoring the exact mode cannot replace the playing queue with an ordinary wave', async () => {
+  const { wave, h } = tab();
+  await wave.startWave(null, 'home_card');
+  const before = h.state;
+  h.start = async () => ({ ...response('fallback', ['dz:3']), mode: 'normal' });
+  assert.equal(await wave.startWave(null, 'home_card', 'exact'), false);
+  assert.equal(h.state, before);
+  assert.equal(wave.useWave().id, 'first');
+  assert.match(h.errors[0], /Точно в мой вкус/);
+});
+
 test('late start after account switch cannot start music or paint another account', async () => {
   const { wave, h } = tab();
   const request = deferred(); h.start = () => request.promise;

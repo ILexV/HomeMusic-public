@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { ApiError, api, errorMessage, request } from '../api/client';
-import type { PlayEventIn, WaveOrigin, WaveOut, WavePreferences, WaveSeedIn, WaveTrackOut } from '../api/types';
+import type { MixMode, PlayEventIn, WaveOrigin, WaveOut, WavePreferences, WaveSeedIn, WaveTrackOut } from '../api/types';
 import { readWaveGenreSeed, waveGenreIds, waveGenreTitle, type WaveGenreSeed } from '../api/waveGenres';
 import { EMBEDDED } from './embedded';
 import { hubEvents } from './events';
@@ -32,6 +32,7 @@ const RETRY_MS = 4000;
 
 interface Session {
   id: string;
+  mode?: MixMode;
   preferences: WavePreferences;
   requestedPreferences?: WavePreferences;
   preferencesStatus: string | null;
@@ -74,13 +75,14 @@ let generation = 0;
 let policyRevision = 0;
 let startStatus: string | null = null;
 let startPreparation: WaveOut['preparation'] | null = null;
-let pendingStart: { id: string; seed: string; track: ListenTrack | null; context: string } | null = null;
+let pendingStart: { id: string; seed: string; mode?: MixMode; track: ListenTrack | null; context: string } | null = null;
 let starting: string | null = null; // the seed being started ('' — the user's own wave)
 const subscribers = new Set<() => void>();
 let snapshot = waveSnapshot();
 
 function waveSnapshot() {
   return { id: session?.id ?? null, title: session?.title ?? null, genreSeed: session?.genreSeed ?? null, starting, preview,
+    mode: session?.mode,
     preferences: session?.preferences ?? startPreferences,
     startPreferences,
     preferencesStatus: session?.preferencesStatus ?? startStatus,
@@ -126,6 +128,7 @@ function persistWave() {
     const key = SESSION_KEY + sessionAccount;
     if (!session) localStorage.removeItem(key);
     else localStorage.setItem(key, JSON.stringify({ id: session.id, title: session.title, genreSeed: session.genreSeed,
+      mode: session.mode,
       preferences: session.preferences, preferencesStatus: session.preferencesStatus,
       preparation: session.preparation, refs: [...session.refs], songs: [...session.songs],
       pending: [...session.inFlight, ...session.pending] }));
@@ -149,7 +152,7 @@ export function restoreWave(account: number | null) {
   if (account !== null && !canPlayAll() && st.track && st.context.startsWith('wave:')) {
     const id = st.context.slice('wave:'.length);
     let saved: { id?: string; title?: string; genreSeed?: WaveGenreSeed | null; refs?: string[]; songs?: string[]; pending?: PlayEventIn[];
-      preferences?: WavePreferences; preferencesStatus?: string | null; preparation?: WaveOut['preparation'] | null } | null = null;
+      mode?: MixMode; preferences?: WavePreferences; preferencesStatus?: string | null; preparation?: WaveOut['preparation'] | null } | null = null;
     try { saved = JSON.parse(localStorage.getItem(SESSION_KEY + account) ?? 'null'); } catch { /* rebuild from the queue */ }
     if (saved?.id !== id) saved = null;
     let genreSeed = readWaveGenreSeed(saved?.genreSeed);
@@ -159,6 +162,7 @@ export function restoreWave(account: number | null) {
       if (genre) genreSeed = { genre };
     }
     session = { id, title: typeof saved?.title === 'string' ? saved.title : 'Моя волна', genreSeed, context: st.context,
+      mode: saved?.mode,
       preferences: saved?.preferences ?? { ...DEFAULT_WAVE_PREFERENCES },
       preferencesStatus: saved?.preferencesStatus ?? null, preparation: saved?.preparation ?? null, error: null,
       refs: new Set([...(Array.isArray(saved?.refs) ? saved.refs.filter((r) => typeof r === 'string') : []), ...st.queue.map((t) => t.ref)]),
@@ -220,6 +224,7 @@ const listenTrack = (t: WaveTrackOut): ListenTrack => ({
 });
 
 function remember(s: Session, w: WaveOut) {
+  s.mode = w.mode;
   s.preferences = w.preferences ?? { ...DEFAULT_WAVE_PREFERENCES };
   s.preferencesStatus = w.preferences_status;
   s.preparation = w.preparation;
@@ -345,7 +350,7 @@ export async function acceptWavePreview() {
 
 /** Starts the user's own wave, or one from a genre, track or artist. `origin` — where it was started
  * (INSIGHTS.md 6.3: analytics only, the Hub keeps it with the session). */
-export async function startWave(seed: WaveSeedIn | null | undefined, origin: WaveOrigin): Promise<boolean> {
+export async function startWave(seed: WaveSeedIn | null | undefined, origin: WaveOrigin, mode?: MixMode): Promise<boolean> {
   if (starting !== null || preview?.accepting) return false;
   discardWavePreview();
   const epoch = ++generation;
@@ -358,18 +363,22 @@ export async function startWave(seed: WaveSeedIn | null | undefined, origin: Wav
   try {
     const pending = pendingStart;
     let revision = policyRevision;
-    let w = pending && pending.seed === seedKey(seed) && pending.track === before.track && pending.context === before.context
+    let w = pending && pending.mode === mode && pending.seed === seedKey(seed) && pending.track === before.track && pending.context === before.context
       ? await api.waveNext(pending.id, { played: [], queued: [], preferences: startPreferences })
-      : await api.waveStart({ seed: seed ?? null, origin, client: EMBEDDED ? 'pwa-app' : 'pwa', preferences: startPreferences });
+      : await api.waveStart({ seed: seed ?? null, mode, origin, client: EMBEDDED ? 'pwa-app' : 'pwa', preferences: startPreferences });
     while (revision !== policyRevision && generation === epoch) {
       revision = policyRevision;
       w = await api.waveNext(w.session_id, { played: [], queued: [], preferences: startPreferences });
     }
     if (generation !== epoch || sessionAccount !== account || getListenState().track !== before.track || getListenState().context !== before.context) return false;
+    if (mode === 'exact' && w.mode !== 'exact') {
+      pendingStart = null;
+      throw new Error('Хаб не подтвердил режим «Точно в мой вкус». Текущая очередь не изменена.');
+    }
     startPreparation = w.preparation;
     startStatus = w.preferences_status;
     if (!w.tracks.length) {
-      pendingStart = w.pending ? { id: w.session_id, seed: seedKey(seed), track: before.track, context: before.context } : null;
+      pendingStart = w.pending ? { id: w.session_id, seed: seedKey(seed), mode, track: before.track, context: before.context } : null;
       startStatus = w.pending ? 'Полные записи ещё готовятся. Попробуйте запустить волну позже.' : 'Нет доступных полных записей для этой волны.';
       toastError(startStatus);
       return false;
@@ -379,7 +388,8 @@ export async function startWave(seed: WaveSeedIn | null | undefined, origin: Wav
   } catch (e) {
     if (generation === epoch && sessionAccount === account) {
       if (e instanceof ApiError && e.status === 404) pendingStart = null;
-      startStatus = errorMessage(e);
+      startStatus = mode === 'exact' && e instanceof ApiError && e.status === 422
+        ? 'Хаб не принял режим «Точно в мой вкус». Проверьте версию Хаба.' : errorMessage(e);
       toastError(startStatus);
     }
     return false;

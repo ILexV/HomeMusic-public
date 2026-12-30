@@ -35,7 +35,7 @@ export function WaveCard() {
       {!busy && <Icon name={on ? 'refresh' : 'play'} size={22} className="shrink-0 text-accent" />}
     </button>
     <WavePreviewButton seed={choice.seed} origin={path.startsWith('/home') ? 'home_card' : 'catalog_card'} />
-    <WavePreferenceControls />
+    <WavePreferenceControls seed={choice.seed} origin={path.startsWith('/home') ? 'home_card' : 'catalog_card'} />
     </>
   );
 }

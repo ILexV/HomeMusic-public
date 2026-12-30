@@ -1,6 +1,7 @@
 import { Button } from "std-widgets.slint";
 import { GenreWavePicker } from "genre-wave.slint";
-import { AlbumMenu, TrackList } from "item-menus.slint";
+import { AlbumMenu, ItemActions, TrackList } from "item-menus.slint";
+import { DiscoveryLinks } from "similar.slint";
 import { CatalogRow, CoverArt, NowPlayingArt, StereoLevels, VisualizationMode, EmptyNote, EqButton, Glyph, PlaybackActions, PlaybackStatus, ScrollPort, SearchField, SeekBar, Theme, TrackActions, TransportButton, VolumeBar } from "theme.slint";
 import { NowPlayingAudio, QualityBadge, TrackTitle } from "theme.slint";
 import { AlbumDetail } from "album.slint";
@@ -15,6 +16,20 @@ component NavigationItem inherits Rectangle {
     height: 36px;
     background: root.active ? Theme.orange.with-alpha(12%) : (touch.has-hover ? Theme.raised : transparent);
     border-radius: 4px;
+    border-color: Theme.orange;
+    border-width: keys.has-focus ? 1px : 0px;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                if !event.repeat { root.clicked(); }
+                return accept;
+            }
+            reject
+        }
+    }
     if root.active : Rectangle { x: 0px; width: 3px; height: 18px; y: (parent.height - self.height) / 2; background: Theme.orange; }
     Glyph {
         x: 12px; y: (parent.height - self.height) / 2;
@@ -504,6 +519,9 @@ export component Large inherits Rectangle {
                     overflow: elide;
                     vertical-alignment: center;
                 }
+                if !root.album-open && root.home-open && root.home-page == "liked" && !root.catalog-open : DiscoveryLinks {
+                    select(exact) => { ItemActions.liked-tracks(exact); }
+                }
                 if root.album-open : AlbumDetail {
                     album-title: root.album-title;
                     album-artist: root.album-artist;
@@ -614,12 +632,33 @@ export component Large inherits Rectangle {
                             pick(index) => { root.pick-home(index); }
                         }
                     }
-                    if root.home-rows.length > 0 && !page.collection : ScrollPort {
+                    if root.home-rows.length > 0 && !page.collection : home-list := ScrollPort {
                         if root.home-notice != "" : Text { text: root.home-notice; color: Theme.orange; font-size: 12px; wrap: word-wrap; }
-                        for row in root.home-rows : Rectangle {
+                        for row in root.home-rows : entry := Rectangle {
                             height: row.kind == "section" ? 36px : (row.kind == "note" ? max(32px, detail-text.preferred-height + 16px) : (row.kind == "mode" || row.kind == "taste" || row.detail != "" ? 48px : 36px));
                             background: row.accent ? Theme.orange.with-alpha(9%) : (home-touch.has-hover && home-touch.enabled ? Theme.raised : transparent);
                             border-radius: 4px;
+                            border-width: row-keys.has-focus ? 1px : 0px;
+                            border-color: Theme.orange;
+                            row-keys := FocusScope {
+                                enabled: home-touch.enabled;
+                                accessible-role: button;
+                                accessible-label: row.title + " " + row.detail;
+                                accessible-action-default => { if self.enabled { root.pick-home(row.source); } }
+                                focus-gained => {
+                                    if entry.y + home-list.scroll-y < 0px { home-list.scroll-y = -entry.y; }
+                                    else if entry.y + entry.height + home-list.scroll-y > home-list.height {
+                                        home-list.scroll-y = home-list.height - entry.y - entry.height;
+                                    }
+                                }
+                                key-pressed(event) => {
+                                    if event.text == Key.Return || event.text == " " {
+                                        if !event.repeat { root.pick-home(row.source); }
+                                        return accept;
+                                    }
+                                    reject
+                                }
+                            }
                             HorizontalLayout {
                                 padding: 10px;
                                 padding-right: row.kind == "track" ? 34px : 10px;

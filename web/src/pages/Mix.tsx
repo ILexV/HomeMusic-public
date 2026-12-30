@@ -23,6 +23,7 @@ const MODES: Array<{ value: MixMode; label: string; hint: string }> = [
   { value: 'normal', label: 'Обычный', hint: '40 % знакомого и 60 % нового' },
   { value: 'favorites', label: 'Любимое', hint: 'В основном то, что вы любите: 80 % знакомого' },
   { value: 'discover', label: 'Незнакомое', hint: 'Почти всё новое: 90 % песен, которых вы не слышали' },
+  { value: 'exact', label: 'Точно в мой вкус', hint: 'Только незнакомые песни, близкие к вашим любимым' },
 ];
 
 const POLL_MS = 8000;
@@ -170,7 +171,14 @@ export function MixPage({ id }: { id: number }) {
   const setMode = async (mode: MixMode) => {
     if (mode === settings.mode) return;
     setModeBusy(true);
-    const st = await attempt(() => api.mixSettings({ mode }));
+    const st = await attempt(async () => {
+      try {
+        return await api.mixSettings({ mode });
+      } catch (e) {
+        if (mode === 'exact' && e instanceof ApiError && e.status === 422) throw new Error('Обновите Хаб, чтобы выбрать «Точно в мой вкус».');
+        throw e;
+      }
+    });
     setModeBusy(false);
     if (!st) return;
     res.setData((prev) => (prev ? [prev[0], { ...prev[1], settings: st }] : prev));
@@ -261,7 +269,7 @@ function MixModes({
         <h2 className="font-bold">Режим микса</h2>
         {busy && <Spinner size={16} className="text-muted" />}
       </div>
-      <Segmented<MixMode> label="Режим микса" value={settings.mode} onChange={onMode} options={MODES} />
+      <Segmented<MixMode> label="Режим микса" value={settings.mode} onChange={onMode} options={MODES} wrap disabled={busy} />
       <p className="mt-2 text-[13px] text-muted">
         {hint}. Новый микс — каждый день в {settings.mix_hour}:00.
       </p>

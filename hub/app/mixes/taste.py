@@ -1,6 +1,6 @@
 """The taste profile of a user (MIXES.md 5): what they listen to, like, download and dislike.
 
-- Weights (M4, 2026-10-23): own ♥ +1, played to the end +2, skipped before 30 s −1, «Не нравится» −5; a skip after
+- V1 weights (v2 uses `taste_math`): own ♥ +1, played to the end +2, skipped before 30 s −1, «Не нравится» −5; a skip after
   30 s — up to +2 by how much of the rest was heard, rising slowly at first and steeply near the end (`skip_weight`);
   each × `0.5 ^ (days / 30)`. A download of the user's own weighs nothing: such a track is in the profile (`downloaded`,
   the stash, fallback seeds) with the score of its other events, 0 without them. ♥ that an import of another service
@@ -87,6 +87,8 @@ class TasteTrack:
     heard30: bool = False
     album_liked: bool = False
     positive_age: float | None = None
+    manual_returns: int = 0
+    fatigue: float = 0.0  # temporary track-only ranking penalty, never a negative taste signal
 
     @property
     def familiar(self) -> bool:

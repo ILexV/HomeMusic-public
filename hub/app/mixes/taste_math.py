@@ -11,15 +11,35 @@ from zoneinfo import ZoneInfo
 
 from app.favorites import AliasIndex, State, fold
 from app.mixes.embedder import GeometryProfile
-from app.mixes.taste import Profile, TasteTrack, artist_key, skip_weight
-from app.mixes.taste_snapshot import Subject, TasteEvent, TasteSnapshot, calendar_cutoff, playback_attempts, playback_evidence, utc
+from app.mixes.taste import W_LIKE, Profile, TasteTrack, artist_key, skip_weight
+from app.mixes.taste_snapshot import (
+    Subject,
+    TasteEvent,
+    TasteSnapshot,
+    calendar_cutoff,
+    playback_attempts,
+    playback_evidence,
+    utc,
+)
 
 MIN_WEIGHT = .01
+V2_LIKE = 3.0
+RECENT_HEARING = timedelta(days=1)
+OVERPLAY_WINDOW = timedelta(days=7)
+REST_STEP = timedelta(days=4)
+MAX_REST = timedelta(days=7)
 EXPERIMENTS = ("P1", "P2", "P3", "P4", "P5")
 
 
 def saturation(value: float) -> float:
     return value if value <= 2 else 2 + 2 * math.log1p((value - 2) / 2)
+
+
+def playback_multiplier(trigger: str | None, manual_return: bool) -> float:
+    """Scale one positive outcome, not starts/checkpoints. Legacy unknowns keep their old weight."""
+    if trigger in ("auto", "repeat"):
+        return .5
+    return 1.5 if trigger == "manual" and manual_return else 1.0
 
 
 def recommended(context: str | None) -> bool:
@@ -59,7 +79,7 @@ class Contribution:
     ts: datetime | None
     event_id: str | None
     side: Literal["P", "N", "0"]
-    base: float  # the M4 weight before decay: +2, −1, skip_weight(...), +1, −5, 0
+    base: float  # actual signed contribution before decay, including any playback multiplier
     age: float | None  # A — active units after the event's day
     w: float  # the decay multiplier (0 below MIN_WEIGHT or older than three years)
     value: float
@@ -118,6 +138,9 @@ class V2Profile(Profile):
     explicit_negative_keys: set[str] = field(default_factory=set)
     geometry: GeometryProfile | None = None
     limitations: tuple[str, ...] = ()
+    # The same folded terminal ids drive session learning, even after a temporary rest has ended.
+    fatigue_skips: set[str] = field(default_factory=set)
+    manual_return_events: set[str] = field(default_factory=set)
 
     @property
     def empty(self) -> bool:
@@ -162,7 +185,19 @@ def _heard(e: TasteEvent, duration: float | None) -> bool:
     return e.kind == "skip" and seconds is not None and seconds >= 30
 
 
-def _real_actions(events, subjects, index):
+def _fatigue_skip(at: datetime, last: datetime | None, previous: datetime | None,
+                  rest_until: datetime | None, like_changes: list[datetime] | None) -> bool:
+    """Classify at skip time, not at the profile cut: expired rests must not turn into dislikes."""
+    if last is None or at - last >= OVERPLAY_WINDOW:
+        return False  # skips alone can't confer familiarity or keep extending immunity
+    return (at - last < RECENT_HEARING or
+            (previous is not None and at - previous < OVERPLAY_WINDOW) or
+            (rest_until is not None and rest_until > at) or
+            # Only transitions are recorded, starting with a like. A later unlike can't undo a rest.
+            (like_changes is not None and bisect.bisect_right(like_changes, at) % 2 == 1))
+
+
+def _action_changes(events, subjects, index):
     # Reuse B's causal resolution; activity must never implement a second rollback engine.
     from app.favorites import effective_decisions
 
@@ -175,7 +210,7 @@ def _real_actions(events, subjects, index):
         value = e.kind in ("like", "dislike")
         previous = states.get(key, False)
         states[key] = value
-        if previous != value and e.context not in ("favorite:bootstrap", "favorite:reconcile"):
+        if previous != value:
             yield e
 
 
@@ -277,6 +312,10 @@ def _calculate(snapshot, *, now, timezone, mode, experiment, version="v2", trace
     heard_by_day, actions_by_day = defaultdict(set), defaultdict(set)
     attempts = playback_attempts(events, index.key)
     playback = playback_evidence(a for a in attempts if version == "v2" or a.outcome)
+    manual_starts = {a.outcome.event_id: a.first.ts for a in attempts
+                     if a.outcome and a.outcome.play_trigger == "manual"} if version == "v2" else {}
+    first_heard: dict[str, datetime] = {}
+    like_changes: dict[tuple[str, str], list[datetime]] = defaultdict(list)
     prediction_at = {a.outcome.event_id: a.first.ts - timedelta(microseconds=1)
                      for a in attempts if a.outcome} if experiment == "P3" else {}
     for e in playback:
@@ -285,8 +324,12 @@ def _calculate(snapshot, *, now, timezone, mode, experiment, version="v2", trace
         t = get_track(e.ref, e.nd_song_id)
         if t and _heard(e, e.duration_s or t.duration_s):
             heard_by_day[e.ts.replace(tzinfo=UTC).astimezone(zone).date()].add(t.key)
-    for e in _real_actions(events, subjects, index):
-        if e.ts >= cutoff:
+            if manual_starts:
+                first_heard.setdefault(t.key, e.ts)
+    for e in _action_changes(events, subjects, index):
+        if version == "v2" and e.target_type == "track" and e.kind in ("like", "unlike"):
+            like_changes[index.key(e)].append(e.ts)
+        if e.ts >= cutoff and e.context not in ("favorite:bootstrap", "favorite:reconcile"):
             # Keep the object of an explicit action even after an unlike/undislike removes its weight.
             if e.target_type == "track":
                 get_track(e.ref, e.nd_song_id)
@@ -305,6 +348,8 @@ def _calculate(snapshot, *, now, timezone, mode, experiment, version="v2", trace
         if amount > 0 and (t.last_positive is None or t.last_positive < at):
             t.last_positive, t.positive_age = at, clock.age(at)
 
+    previous_heard: dict[str, datetime] = {}
+    rest_until: dict[str, datetime] = {}
     previous_skip = None
     for e in playback:
         if e.ts < cutoff:
@@ -314,7 +359,16 @@ def _calculate(snapshot, *, now, timezone, mode, experiment, version="v2", trace
             continue
         t.last_event = max(t.last_event or e.ts, e.ts)
         t.last_played = max(t.last_played or e.ts, e.ts)
+        manual_return = False
         if _heard(e, e.duration_s or t.duration_s):
+            if version == "v2" and t.last_heard is not None:
+                previous_heard[t.key] = t.last_heard
+                # A second device can finish another play while a deliberate return is in progress.
+                if e.play_trigger == "manual" and first_heard[t.key] < manual_starts[e.event_id]:
+                    manual_return = True
+                    t.manual_returns += 1
+                    p.manual_return_events.add(e.event_id)
+                    rest_until.pop(t.key, None)
             t.heard30 = True
             t.last_heard = max(t.last_heard or e.ts, e.ts)
             if t.artist:
@@ -325,7 +379,14 @@ def _calculate(snapshot, *, now, timezone, mode, experiment, version="v2", trace
         if e.kind == "start":
             base = 0.0
         early = e.early_skip
-        if early:
+        fatigue = early and version == "v2" and _fatigue_skip(
+            e.ts, t.last_heard, previous_heard.get(t.key), rest_until.get(t.key), like_changes.get(index.key(e)))
+        if fatigue:
+            base = 0.0
+            p.fatigue_skips.add(e.event_id)
+            start = max(e.ts, rest_until.get(t.key, e.ts))
+            rest_until[t.key] = min(start + REST_STEP, e.ts + MAX_REST)
+        elif early:
             base = -1.0
             if experiment == "P1" and seconds < 3 and self_selected(e.context) and previous_skip and \
                     self_selected(previous_skip.context) and e.context == previous_skip.context and \
@@ -344,6 +405,8 @@ def _calculate(snapshot, *, now, timezone, mode, experiment, version="v2", trace
                     base = -.5
             elif experiment == "P4":
                 base = -max(0.0, min(1.0, (30 - seconds) / 20))
+        if version == "v2" and base > 0:
+            base *= playback_multiplier(e.play_trigger, manual_return)
         if e.kind == "finish" and experiment == "P5" and recommended(e.context):
             base *= .75
         if e.kind in ("skip", "finish"):
@@ -354,15 +417,24 @@ def _calculate(snapshot, *, now, timezone, mode, experiment, version="v2", trace
         elif base < 0:
             t.negative += -base * w
         if trace is not None:
-            if not base:
+            if fatigue:
+                note = "недавно звучала — временная пауза без штрафа"
+            elif not base:
                 note = "start — вес 0" if e.kind == "start" else \
                     "длина неизвестна — вес 0" if not (e.duration_s or t.duration_s) else "пропуск в самом начале — вес 0"
+            elif not w:
+                note = "w < 0.01"
+            elif manual_return:
+                note = "повторный выбор вручную"
+            elif version == "v2" and base > 0 and e.play_trigger in ("auto", "repeat"):
+                note = "автоматическое воспроизведение"
             else:
-                note = None if w else "w < 0.01"
+                note = None
             trace.add(t.key, Contribution(e.kind, e.ts, e.event_id, "P" if base > 0 else "N" if base < 0 else "0",
                                           base, clock.age(e.ts), w, abs(base) * w, e.context, e.client,
                                           e.position_s, e.duration_s or t.duration_s, note, seconds))
 
+    like_base = V2_LIKE if version == "v2" else W_LIKE
     for st in state.values():
         if not st.liked or st.target_type != "track":
             continue
@@ -371,13 +443,13 @@ def _calculate(snapshot, *, now, timezone, mode, experiment, version="v2", trace
             t.liked = True
             t.last_event = max(filter(None, (t.last_event, st.since)), default=None)
             counted = bool(st.since and st.since >= cutoff)
+            w = weight(st.since) if counted else 0.0
             if counted:
-                positive(t, weight(st.since), st.since)
+                positive(t, like_base * w, st.since)
             if trace is not None:
-                w = weight(st.since) if counted else 0.0
                 trace.add(t.key, Contribution(
-                    "like", st.since, st.event.event_id, "P" if counted else "0", 1.0,
-                    clock.age(st.since) if st.since else None, w, w, st.event.context, st.event.client,
+                    "like", st.since, st.event.event_id, "P" if counted else "0", like_base,
+                    clock.age(st.since) if st.since else None, w, like_base * w, st.event.context, st.event.client,
                     note=None if counted and w else "w < 0.01" if counted else "старше 3 лет"))
     for saved in snapshot.downloads:
         if utc(saved.at) <= now and (t := get_track(saved.ref, saved.nd_song_id)):
@@ -464,6 +536,8 @@ def _calculate(snapshot, *, now, timezone, mode, experiment, version="v2", trace
     artist_pos, artist_neg = defaultdict(float), defaultdict(float)
     for t in p.tracks.values():
         t.score = (saturation(t.positive_raw) if version == "v2" else t.positive_raw) - t.negative
+        if t.key in rest_until and t.key not in p.explicit_negative_keys:
+            t.fatigue = max(0.0, (rest_until[t.key] - now) / MAX_REST)
         if t.artist:
             a = artist_key(t.artist)
             p.artist_names[a] = t.artist
@@ -483,7 +557,7 @@ def _calculate(snapshot, *, now, timezone, mode, experiment, version="v2", trace
             p.artist_names[a] = name
             p.artists[a] = p.artists.get(a, 0) + (1 if st.target_type == "artist" else .5) * weight(st.since)
     if trace is not None:
-        _ignored(trace, snapshot, p, now)
+        _ignored(trace, snapshot, p, now, mode, like_base)
     p.evidence = sum(max(p.audio_weight(t), 0) for t in p.tracks.values())
     p.maturity = min(1.0, p.evidence / 20)
     p.picked_artists = list(snapshot.picked_artists)
@@ -496,10 +570,12 @@ def _album_like(trace: Trace, t: TasteTrack, st: State) -> None:
                                       st.event.context, st.event.client, note="♥ альбома — вклад в исполнителя"))
 
 
-def _ignored(trace: Trace, snapshot: TasteSnapshot, p: V2Profile, now: datetime) -> None:
+def _ignored(trace: Trace, snapshot: TasteSnapshot, p: V2Profile, now: datetime, mode: str, like_base: float) -> None:
     """What the profile saw and counted for nothing: imported or test ♥, and own ♥ taken back since."""
     for e in snapshot.events:
         if e.user_id != snapshot.user_id or e.kind != "like" or e.target_type != "track":
+            continue
+        if utc(e.ts) > now or (mode == "available-at" and e.received_at and utc(e.received_at) > now):
             continue
         t = p.find(ref=e.ref, nd_song_id=e.nd_song_id)
         if t is None:
@@ -508,9 +584,9 @@ def _ignored(trace: Trace, snapshot: TasteSnapshot, p: V2Profile, now: datetime)
             note = "импорт — не свой"
         elif e.client == "qa" or e.client.lower().endswith("-debug"):
             note = "тестовый клиент — не учтён"
-        elif not t.liked and utc(e.ts) <= now and not e.reverts_event_id:
+        elif not t.liked and not e.reverts_event_id:
             note = "♥ снят — вклад 0"
         else:
             continue
-        trace.add(t.key, Contribution("like", utc(e.ts), e.event_id, "0", 1.0, None, 0.0, 0.0, e.context, e.client,
+        trace.add(t.key, Contribution("like", utc(e.ts), e.event_id, "0", like_base, None, 0.0, 0.0, e.context, e.client,
                                       note=note))

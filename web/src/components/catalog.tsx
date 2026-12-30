@@ -62,6 +62,12 @@ export function listenTrack(t: TrackOut & { explanation?: string[] }): ListenTra
   };
 }
 
+export function fullListenTrack(t: TrackOut): ListenTrack {
+  const item = listenTrack(t);
+  item.fullOnly = true;
+  return item;
+}
+
 /** «Слушать» / «Перемешать» of a whole list (an album, a playlist, «Понравившиеся»): in the app's player when it
  * plays catalog tracks (1.2.0+), otherwise in the page's own one. */
 export function playAll(list: readonly TrackOut[], opts: { shuffle?: boolean; context?: string } = {}) {
@@ -125,8 +131,9 @@ export function TrackRow({
   const waiting = phase === 'resolving' || phase === 'loading';
   const playing = phase === 'playing' || waiting;
   const rowRef = useRef<HTMLDivElement>(null);
-  // on screen: the Hub picks the file in the background, so a tap starts at once
-  useEffect(() => (rowRef.current && !track.owned && !albumDetail ? watchOnScreen(rowRef.current, track.ref) : undefined), [track.ref, track.owned, albumDetail]);
+  // Browsing full-only results is metadata-only. Prefetch has no full-recording constraint.
+  const prefetch = !track.owned && !albumDetail && !fullOnly;
+  useEffect(() => (rowRef.current && prefetch ? watchOnScreen(rowRef.current, track.ref) : undefined), [track.ref, prefetch]);
   const download = async () => {
     setBusy(true);
     await downloadRef(track.ref);
@@ -134,11 +141,7 @@ export function TrackRow({
   };
   // The native playQueue bridge has no full-only switch. Keep strict queues in the page player.
   const all = canPlayAll() && !fullOnly;
-  const forPlayer = (t: TrackOut) => {
-    const item = listenTrack(t);
-    if (fullOnly) item.fullOnly = true;
-    return item;
-  };
+  const forPlayer = fullOnly ? fullListenTrack : listenTrack;
   const listenHere = all
     ? () => playTracks(queue?.includes(track) ? queue : [track], track)
     : () => listen(forPlayer(track), queue?.map(forPlayer));
@@ -179,9 +182,9 @@ export function TrackRow({
   );
   const rowClass = cx('flex min-w-0 flex-1 items-center gap-3 py-2 text-left', rowPlays && 'cursor-pointer');
   return (
-    <div ref={rowRef} className={cx('flex min-h-16 items-center gap-3 pl-4 pr-1', rowPlays && 'group/track transition-colors hover:bg-fg/5 focus-within:bg-fg/5')}>
+    <div ref={rowRef} className={cx('flex min-h-16 items-center gap-3 pl-4 pr-1', fullOnly && 'max-[480px]:flex-wrap max-[480px]:gap-y-0', rowPlays && 'group/track transition-colors hover:bg-fg/5 focus-within:bg-fg/5')}>
       {!track.owned ? (
-        <button type="button" onClick={listenHere} onPointerDown={() => touchTrack(track.ref)} className={rowClass} aria-label={rowPlays ? playLabel : `Послушать «${track.title}»`}>
+        <button type="button" onClick={listenHere} onPointerDown={prefetch ? () => touchTrack(track.ref) : undefined} className={rowClass} aria-label={rowPlays ? playLabel : `Послушать «${track.title}»`}>
           {body}
         </button>
       ) : link && track.album_ref ? (
@@ -195,7 +198,7 @@ export function TrackRow({
       ) : (
         <div className={rowClass}>{body}</div>
       )}
-      <div className="-ml-2 flex shrink-0 items-center">
+      <div className={cx('-ml-2 flex shrink-0 items-center', fullOnly && 'max-[480px]:w-full max-[480px]:justify-end')}>
         <LikeButton songId={track.owned ? track.nd_song_id : null} refId={track.ref} pending={track.star_pending} title={track.title} data={{ ...track }} className="w-10" />
         {track.owned ? (
           // a plain browser: the row itself plays it, a second ▷ would only take the title's room

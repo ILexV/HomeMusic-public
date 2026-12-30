@@ -251,6 +251,76 @@ test('embedded genre wave sends both genres and their balance without restarting
   expect(starts).toHaveLength(1);
 });
 
+test('liked discovery browses without audio, plays full recordings and adds exact results without interrupting', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  const audio = [];
+  page.on('request', req => {
+    const url = new URL(req.url());
+    if (url.pathname.startsWith('/api/listen') || (url.pathname === '/api/downloads' && req.method() === 'POST')) audio.push(url);
+  });
+  await page.route('**/api/wave/liked?mode=normal', route => route.fulfill({ json: [
+    { ref: 'nd:browser-rock', id: 'browser-rock', nd_song_id: 'browser-rock', source: 'nd', artist: 'Browser band', title: 'Browser rock',
+      owned: true, downloading: false, explanation: ['Тот же исполнитель'], inspiration: 'Browser band — Browser single',
+      similarity: { sound: null, tempo_bpm: null, seed_tempo_bpm: 119, sources: ['Last.fm'], familiar: true, liked: false } },
+  ] }));
+  await page.route('**/api/wave/liked?mode=exact', route => route.fulfill({ json: [
+    { ref: 'dz:710', id: '710', source: 'dz', artist: 'Browser band', title: 'Browser single', owned: false, downloading: false,
+      inspiration: 'Browser band — Browser rock', explanation: ['Близкий темп'],
+      similarity: { sound: 0.852, tempo_bpm: 118, seed_tempo_bpm: 119, sources: ['Last.fm', 'YouTube Music'], familiar: false, liked: false } },
+  ] }));
+  await login(page, 'genre', '/liked');
+  await page.getByRole('link', { name: 'Точно в мой вкус' }).click();
+  await expect(page.getByText('Browser band — Browser rock')).toBeVisible();
+  await expect(page.getByText(/Сходство звучания: 0,852/)).toBeVisible();
+  await expect(page.getByText('Темп: 118 BPM · у исходного трека 119 BPM')).toBeVisible();
+  await expect(page.getByText('Источники: Last.fm, YouTube Music')).toBeVisible();
+  await expect(page.getByRole('button', { name: '«Browser single» — в понравившиеся' })).toBeVisible();
+  await page.getByRole('button', { name: 'Назад', exact: true }).click();
+  await page.getByRole('link', { name: 'На основе понравившихся' }).click();
+  await expect(page.getByText('Тот же исполнитель')).toBeVisible();
+  await expect(page.getByText(/Сходство звучания:|BPM/)).toHaveCount(0);
+  expect(audio).toEqual([]);
+  const stream = page.waitForRequest(r => new URL(r.url()).pathname === '/api/listen/stream');
+  await page.getByRole('button', { name: 'Слушать всё' }).click();
+  expect(new URL((await stream).url()).searchParams.get('full')).toBe('1');
+  const player = page.getByRole('region', { name: 'Прослушивание' });
+  await expect(player.getByText('Browser rock', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Назад', exact: true }).click();
+  await page.getByRole('link', { name: 'Точно в мой вкус' }).click();
+  await page.getByRole('button', { name: 'Добавить в очередь', exact: true }).click();
+  await expect(player.getByText('Browser rock', { exact: true })).toBeVisible();
+  await openPlayer(page);
+  const rows = page.getByRole('region', { name: 'Очередь', exact: true }).getByRole('listitem');
+  await expect(rows).toHaveText([/Browser rock/, /Browser single/]);
+  await expect(rows.first()).toHaveAttribute('aria-current', 'true');
+});
+
+test('exact mix mode stays unselected when an older Hub rejects the change', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  const mix = { id: 410, title: 'Вечер', mode: 'normal', mode_title: 'Обычный', description: 'На сегодня',
+    tracks: [], ready: 0, total: 0, playlist_status: 'published' };
+  await page.route('**/api/mixes/410', route => route.fulfill({ json: mix }));
+  await page.route('**/api/mixes/today', route => route.fulfill({ json: { mix, settings: { mode: 'normal', mix_hour: 5 } } }));
+  await page.route('**/api/mixes/settings', route => route.fulfill({ status: 422, json: { detail: 'Unknown mode' } }));
+  await login(page, 'alice', '/mix/410');
+  const exact = page.getByRole('tab', { name: 'Точно в мой вкус' });
+  await expect(exact).toBeInViewport();
+  await exact.click();
+  await expect(page.getByText('Обновите Хаб, чтобы выбрать «Точно в мой вкус».')).toBeVisible();
+  await expect(page.getByRole('tab', { name: 'Обычный' })).toHaveAttribute('aria-selected', 'true');
+  await expect(exact).toBeEnabled();
+});
+
+test('liked discovery on an older Hub leaves liked tracks available instead of substituting familiar music', async ({ page }) => {
+  await page.route('**/api/wave/liked?mode=exact', route => route.fulfill({ status: 404, json: { detail: 'Not Found' } }));
+  await login(page, 'alice', '/liked');
+  await page.getByRole('link', { name: 'Точно в мой вкус' }).click();
+  await expect(page.getByText('Подборка недоступна')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Слушать всё' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Назад', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Слушать', exact: true })).toBeVisible();
+});
+
 test('assistant search results play, like and download separately, including after reopening the chat', async ({ page }) => {
   await login(page, 'assistant-search', '/assistant');
   await page.getByRole('textbox', { name: 'Сообщение ассистенту' }).fill('Найди песни Browser');
@@ -265,11 +335,19 @@ test('assistant search results play, like and download separately, including aft
   // Browse recommendations for the selected recording without interrupting the queue.
   await page.route('**/api/wave/similar?ref=dz%3A710', route => route.fulfill({ json: [
     { ref: 'dz:712', id: '712', source: 'dz', artist: 'Browser band', title: 'Similar single', owned: false, downloading: false },
+    { ref: 'dz:713', id: '713', source: 'dz', artist: 'Another band', title: 'Related song', owned: false, downloading: false,
+      explanation: ['Оба сервиса предложили эту песню'], inspiration: 'Browser band — Browser single',
+      similarity: { sound: -0.12, tempo_bpm: 102, seed_tempo_bpm: 104, sources: ['Last.fm', 'YouTube Music'], familiar: false, liked: false } },
   ] }));
   await list.getByRole('button', { name: 'Ещё: «Browser single»' }).click();
   await page.getByRole('button', { name: 'Найти похожие треки' }).click();
   const similar = list.getByRole('region', { name: 'Похожие на «Browser single»' });
   await expect(similar.getByRole('button', { name: 'Слушать «Similar single»', exact: true })).toBeVisible();
+  await expect(similar.getByText('Оба сервиса предложили эту песню')).toBeVisible();
+  await expect(similar.getByText('Browser band — Browser single')).toBeVisible();
+  await expect(similar.getByText(/Сходство звучания: -0,12/)).toBeVisible();
+  await expect(similar.getByText('Темп: 102 BPM · у исходного трека 104 BPM')).toBeVisible();
+  await expect(similar.getByText('Источники: Last.fm, YouTube Music')).toBeVisible();
   await expect(player.getByText('Browser rock', { exact: true })).toBeVisible();
   await similar.getByRole('button', { name: 'Скрыть похожие треки' }).click();
 

@@ -47,11 +47,11 @@ from app.db import session_scope
 from app.jobs.queue import enqueue, notify
 from app.library.owned import ACTIVE_STATUSES
 from app.matching.normalize import fingerprint
-from app.mixes import build, embedder, recent_offers, sources
+from app.mixes import affinity, build, embedder, recent_offers, sources
 from app.mixes.genre_wave import GENRE_TITLES, genre_tracks
 from app.mixes.resolve import catalog_track, library_track
 from app.mixes.taste import Profile, TasteTrack, artist_key, build_profile, skip_weight
-from app.mixes.taste_math import V2Profile, saturation
+from app.mixes.taste_math import V2_LIKE, V2Profile, playback_multiplier, saturation
 from app.mixes.taste_select import seeds as select_seeds
 from app.mixes.taste_snapshot import Subject, TasteEvent, playback_attempts
 from app.models import DownloadBatch, DownloadItem, PlayEvent, Track, User, WaveItem, WaveReoffer, WaveSession, utcnow
@@ -487,7 +487,7 @@ async def _late(sid: str, rt: Runtime, task: asyncio.Task) -> None:
 
 def _refill(sid: str, rt: Runtime) -> None:
     """Fetch radios of the next profile seeds in the background."""
-    if rt.refilling or rt.profile is None or rt.profile.empty or rt.state.refills_since_play >= REFILL_SEEDS:
+    if rt.refilling or rt.profile is None or (rt.profile.empty and rt.mode != "exact") or rt.state.refills_since_play >= REFILL_SEEDS:
         return
     profile = rt.profile
     rt.state.refills_since_play += 1
@@ -495,7 +495,18 @@ def _refill(sid: str, rt: Runtime) -> None:
 
     async def run() -> None:
         try:
-            gens = await refill_generators(profile, rt.state)
+            if rt.mode == "exact":
+                from app.mixes.neighbors import neighbors
+                used = set(rt.state.seeds_used)
+                likes = await affinity.exact_likes(profile)
+                seeds = [t for t in likes if t.key not in used][:REFILL_SEEDS]
+                if not seeds:
+                    return
+                rt.state.seeds_used.extend(t.key for t in seeds)
+                gens = {**build.track_generators(seeds),
+                        "audio_neighbors": lambda: neighbors(seeds, unheard_for=profile, likes=likes)}
+            else:
+                gens = await refill_generators(profile, rt.state)
             if not gens:
                 return
             results = await build.run_generators(gens)
@@ -567,15 +578,17 @@ def _signals(st: State, profile: Profile | None) -> _Signals:
         if not (e := attempt.outcome):
             continue
         key, artist = by_id[e.event_id]
+        weight = playback_multiplier(e.play_trigger, e.event_id in profile.manual_return_events) if v2 else 1.
         if e.kind == "finish":
-            result.positive[key] = result.positive.get(key, 0) + 2
+            result.positive[key] = result.positive.get(key, 0) + 2 * weight
             result.seeds[e.event_id] = e.kind
         elif e.early_skip:
-            result.negative.append(key)
-            result.skips[artist] += 1
+            if not v2 or e.event_id not in profile.fatigue_skips:
+                result.negative.append(key)
+                result.skips[artist] += 1
         elif v2 and e.seconds is not None:
             duration = e.duration_s or st.signals[e.event_id].get("length")
-            result.positive[key] = result.positive.get(key, 0) + skip_weight(e.seconds, duration)
+            result.positive[key] = result.positive.get(key, 0) + weight * skip_weight(e.seconds, duration)
     subjects = [Subject(x.target_type, tuple(x.aliases), x.ref, x.nd_id, x.data or {})
                 for x in profile.favorite_states.values()] if v2 else []
     for state in fold(events, subjects).values():
@@ -588,7 +601,7 @@ def _signals(st: State, profile: Profile | None) -> _Signals:
                          ((state.ref and x.ref == state.ref) or (state.nd_id and x.nd_id == state.nd_id))
                          for x in profile.favorite_states.values())
         if not journalled or (current and current.liked):
-            result.positive[key] = result.positive.get(key, 0) + 1
+            result.positive[key] = result.positive.get(key, 0) + (V2_LIKE if v2 else 1)
             result.seeds[state.event.event_id] = "like"
     explicit = {}
     for e in events:
@@ -630,6 +643,8 @@ def value(c: build.Cand, st: State, vectors: dict[str, list[float]], pos: list[f
 
 
 def _familiar_share(st: State, mode: str) -> float:
+    if mode == "exact":
+        return 0.
     preference = st.preferences.get("discovery")
     return {"familiar": build.MODES["favorites"], "new": build.MODES["discover"]}.get(
         preference, build.MODES.get(mode, build.MODES["normal"]))
@@ -682,13 +697,14 @@ def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: i
     pos = _weighted_center(st.positive_weights, vectors) if st.taste_model == "v2" else _center(st.pos, vectors)
     neg = None if st.taste_model == "v2" else _center(st.neg, vectors)
     pool = [c for c in [*st.out.values(), *st.pool.values()] if c is not first and not build.disliked_candidate(c, p)
+            and (mode != "exact" or (not c.familiar and c.likeness is not None))
             and (eligible is None or c.track.ref in eligible)]
     vals = {id(c): value(c, st, vectors, pos, neg, c.track.ref in queued) for c in pool}
     if values is not None:
         values.update((c.track.ref, vals[id(c)]) for c in pool)
     ranked = sorted(pool, key=lambda c: -vals[id(c)])
     share = _familiar_share(st, mode)
-    adjust_spread = st.preferences.get("diversity", "balanced") != "balanced"
+    adjust_spread = mode != "exact" and st.preferences.get("diversity", "balanced") != "balanced"
     out: list[build.Cand] = [first] if first is not None else []
     recent = [x.artist for x in st.played]
     while len(out) < n and ranked:
@@ -757,11 +773,17 @@ def _tilt_discover(st: State, out: list[build.Cand], unused: list[build.Cand], r
                 break
 
 
-async def _vectors(rt: Runtime) -> dict[str, list[float]]:
+async def _vectors(rt: Runtime, exact_likes: list[TasteTrack] | None = None) -> dict[str, list[float]]:
     """Vectors of the best candidates and of the session's likes and skips (asked once, missing ones again a minute
     later)."""
     st = rt.state
     spread = st.preferences.get("diversity", "balanced") != "balanced"
+    if exact_likes is not None:
+        assert rt.profile is not None
+        candidates = [*st.out.values(), *st.pool.values()]
+        rt.vectors = await affinity.measure(rt.profile, candidates, exact_likes, [*st.pos, *st.neg])
+        await affinity.attach(rt.profile, candidates, rt.vectors, exact_likes, exact=True)
+        return rt.vectors
     if st.taste_model != "v2" and (not embedder.configured() or not (st.pos or st.neg or spread)):
         return rt.vectors
     anchors = [*st.pos, *st.neg]
@@ -773,7 +795,10 @@ async def _vectors(rt: Runtime) -> dict[str, list[float]]:
         p = rt.profile
         assert isinstance(p, V2Profile)
         candidates = [*st.out.values(), *st.pool.values()]
+        likes = affinity.personal(p)
+        anchors.extend(t.key for t in likes)
         rt.vectors = await geometry_scores(p, candidates, anchors)
+        await affinity.attach(p, candidates, rt.vectors, likes)
         st.space = {"model": p.geometry.model, "space_id": p.geometry.space_id,
                     "dim": p.geometry.dim} if p.geometry else None
         for c in candidates:
@@ -889,15 +914,17 @@ async def learn(sid: str, rt: Runtime, events: list[PlayEvent]) -> None:
     for e in events:
         if e.user_id != rt.user_id or not e.event_id or (e.target_type or "track") != "track" or \
                 e.ts > now or (e.received_at and e.received_at > now) or \
-                e.client in ("qa", "import") or (e.client or "").lower().endswith("-debug"):
+                e.client in ("qa", "import") or (e.client or "").lower().endswith("-debug") or \
+                (e.target_data or {}).get("provenance") == "import":
             continue
         seen = e.event_id in st.seen
         saved = st.signals.get(e.event_id)
-        if saved is not None and "listened_ms" in saved:
+        if saved is not None and "listened_ms" in saved and "play_trigger" in saved:
             continue
         # Enrich old v2 signals from the journal on first read; until then their seconds remain legacy.
         if saved is not None:
-            saved.update(playback_id=e.playback_id, device_id=e.device_id, listened_ms=e.listened_ms)
+            saved.update(playback_id=e.playback_id, device_id=e.device_id, listened_ms=e.listened_ms,
+                         play_trigger=e.play_trigger)
             changed = True
             continue
         match = _match(st, e.ref, e.nd_song_id)
@@ -1174,28 +1201,6 @@ async def track_seed(ref: str, user: User | None, *, playback: bool = False) -> 
     raise WaveError(404, "Трек не найден в каталоге")
 
 
-async def similar_tracks(user: User, ref: str) -> list[CatalogTrack]:
-    """Only seed-based metadata. Do not create a wave, hand out offers, or prepare audio."""
-    seed = await track_seed(ref, user)
-    limit = 12
-    gens = build.track_generators([taste_of(seed)], limit=limit)
-    results = await build.run_generators({
-        name: (lambda fn=fn: asyncio.wait_for(fn(), timeout=15)) for name, fn in gens.items()
-    })
-    if all(r.error for r in results):
-        raise WaveError(503, "Источники похожих песен сейчас недоступны")
-    from app.recommendation_policy import read_policy
-
-    async with session_scope() as s:
-        policy = await read_policy(s, user.id, permanent_only=True)
-    seed_fp = fingerprint(seed.artist, seed.title)
-    cands = [c for c in build.merge(results).values()
-             if c.track.ref != seed.ref and fp_of(c) != seed_fp and not policy.blocked(c)]
-    # Prefer agreement among sources, then the closest provider rank.
-    cands.sort(key=lambda c: (-len(c.gens), min(c.gens.values())))
-    return [c.track for c in cands[:limit]]
-
-
 async def _seed(seed: dict[str, Any], user: User | None = None) -> tuple[CatalogTrack | None, dict[str, Any] | None]:
     """The track or the artist a wave starts from."""
     if seed.get("by_artist"):
@@ -1354,8 +1359,14 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
         await prepare(profile)
     seeds: list[TasteTrack] = []
     if genre is None and seed_track is None and seed_artist is None:
-        seeds = await select_seeds(profile, cfg.seeds)
-        if profile.empty or not seeds:
+        if mode == "exact":
+            likes = await affinity.exact_likes(profile)
+            seeds = likes[:min(cfg.seeds, 8)]
+            if not seeds:
+                raise WaveError(409, "Для подбора по звучанию отметьте любимые песни")
+        else:
+            seeds = await select_seeds(profile, cfg.seeds)
+        if not seeds or (mode != "exact" and profile.empty):
             raise WaveError(409, "Волне не от чего оттолкнуться: послушайте что-нибудь или выберите исполнителей")
     sid = uuid.uuid4().hex[:16]
     genre_seed = ({k: seed[k] for k in (GENRE, SECOND_GENRE, "first_percent") if k in seed}
@@ -1397,8 +1408,13 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
             first.score = build.score(first, weights(), profile)
         if seed_track is not None:
             rt.state.heard.add(fingerprint(seed_track.artist, seed_track.title))  # keep radio copies out
-        gens = (_genre_generators(rt, set(rt.state.genre_pages)) if genre_seed else
-                generators(profile, seed_track, seed_artist, seeds))
+        if mode == "exact" and seeds:
+            from app.mixes.neighbors import neighbors
+            gens = {**build.track_generators(seeds),
+                    "audio_neighbors": lambda: neighbors(seeds, unheard_for=profile, likes=likes)}
+        else:
+            gens = (_genre_generators(rt, set(rt.state.genre_pages)) if genre_seed else
+                    generators(profile, seed_track, seed_artist, seeds))
         await _gather(sid, rt, list(gens.items()),
                       lambda: not rt.genre_pending and len(rt.state.pool) >= 4 * BATCH)
         if source and len(rt.state.pool) < PREPARE_POOL:
@@ -1471,6 +1487,10 @@ async def accept_preview(user: User, sid: str) -> Batch:
             policy = await read_policy(s, user.id)
             if any(policy.blocked(c) or build.disliked_candidate(c, profile) for c in batch.tracks):
                 raise WaveError(409, "Вариант содержит исключённые треки. Подберите другой.")
+            if rt.mode == "exact":
+                unheard = await affinity.unplayed(profile, batch.tracks, await affinity.exact_likes(profile))
+                if any(c.track.ref not in unheard for c in batch.tracks):
+                    raise WaveError(409, "Вариант уже содержит знакомые треки. Подберите другой.")
             _preview(user, sid)
             request = draft.request
             s.add(WaveSession(id=sid, user_id=user.id, mode=rt.mode, seed_json=draft.seed, state_json=rt.state.dump(),
@@ -1518,6 +1538,29 @@ async def next_batch(user: User, sid: str, played: list[Any], queued: list[str],
                  st.preferences, st.preferences_status, st.preparation)
 
 
+async def audio_contrasts(keys: list[str], axes: list[str]) -> tuple[str, dict[str, dict[str, float]]]:
+    """Signed high-minus-low prompt evidence; missing or conflicting models never imply a label."""
+    async with embedder.EmbedderClient() as client:
+        responses = await asyncio.gather(*(client._post("/text", {
+            "text": text, "keys": keys, "limit": len(keys)}) for axis in axes for text in PREFERENCE_PROMPTS[axis]))
+    if any(not isinstance(r, dict) or not isinstance(r.get("model"), str) or
+           not isinstance(r.get("results"), list) for r in responses):
+        raise embedder.EmbedderDown("invalid prompt scores")
+    models = {r["model"] for r in responses}
+    if len(models) != 1 or not next(iter(models)) or next(iter(models)) == "fake":
+        raise embedder.EmbedderDown("no consistent real text/audio model")
+    scores = []
+    for response in responses:
+        scores.append({r["key"]: float(r["sim"]) for r in response.get("results", [])
+                       if isinstance(r, dict) and r.get("key") in keys and type(r.get("sim")) in (float, int)
+                       and math.isfinite(r["sim"]) and -1.0001 <= r["sim"] <= 1.0001})
+    contrasts = {}
+    for i, axis in enumerate(axes):
+        low, high = scores[2 * i:2 * i + 2]
+        contrasts[axis] = {k: high[k] - low[k] for k in low.keys() & high.keys()}
+    return next(iter(models)), contrasts
+
+
 async def _preferences(rt: Runtime, candidates: list[build.Cand]) -> None:
     """Contrast text prompts against actual MuQ audio vectors, never inferred genre/tag labels."""
     st = rt.state
@@ -1539,30 +1582,18 @@ async def _preferences(rt: Runtime, candidates: list[build.Cand]) -> None:
         return
     try:
         # MuQ loads lazily (about 9 s on the CPU server); leave headroom within the desktop's 25 s read deadline.
-        async with asyncio.timeout(20.0), embedder.EmbedderClient() as client:
-            prompts = [(axis, text) for axis in active for text in PREFERENCE_PROMPTS[axis]]
-            responses = await asyncio.gather(*(client._post("/text", {
-                "text": text, "keys": keys, "limit": len(keys)}) for _, text in prompts))
-        models = {r.get("model") for r in responses}
-        if len(models) != 1 or not next(iter(models)) or next(iter(models)) == "fake":
-            raise embedder.EmbedderDown("no consistent real text/audio model")
-        model = next(iter(models))
-        scores = []
-        for response in responses:
-            scores.append({r["key"]: float(r["sim"]) for r in response.get("results", [])
-                           if r.get("key") in keys and isinstance(r.get("sim"), (float, int))
-                           and math.isfinite(r["sim"]) and -1.0001 <= r["sim"] <= 1.0001})
+        async with asyncio.timeout(20.0):
+            model, contrasts = await audio_contrasts(keys, list(active))
         complete = set(keys)
-        for i, (axis, preference) in enumerate(active.items()):
-            low, high = scores[2 * i:2 * i + 2]
-            available = low.keys() & high.keys()
+        for axis, preference in active.items():
+            available = contrasts[axis]
             complete.intersection_update(available)
             sign = 1 if preference in ("energetic", "vocal") else -1
             for c in best:
                 if c.key not in available:
                     continue
                 evidence = c.parts.setdefault("session_preferences", {"model": model, "contribution": 0.0})
-                contrast = sign * (high[c.key] - low[c.key])
+                contrast = sign * available[c.key]
                 evidence[axis] = {"preference": preference, "contrast": contrast}
                 evidence["contribution"] += PREFERENCE_WEIGHT * contrast
         if len(complete) < len({c.key for c in candidates}):
@@ -1597,7 +1628,8 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
                 if c is not first and not build.keep(c, rt.profile, cfg):
                     del pool[ref]
         _session_weights(st, rt.profile)
-    vectors = await _vectors(rt)
+    likes = await affinity.exact_likes(rt.profile) if rt.mode == "exact" else None
+    vectors = await _vectors(rt, likes) if likes is not None else await _vectors(rt)
     source_weights = await recommendations.adapted_weights(rt.user_id, weights())
     candidates = [*st.out.values(), *st.pool.values()]
     offered = await recent_offers.load(rt.user_id, now=utcnow(), exclude_wave=sid)
@@ -1613,6 +1645,17 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
     await _preferences(rt, candidates)
     eligible = {c.track.ref for c in candidates if not policy.blocked(c) and not build.disliked_candidate(c, rt.profile)
                 and not (rt.blocked and rt.blocked(c))}
+    if likes is not None:
+        unheard = await affinity.unplayed(rt.profile, candidates, likes)
+        eligible.intersection_update(c.track.ref for c in candidates if c.likeness is not None and c.track.ref in unheard)
+        if first is not None:
+            eligible.add(first.track.ref)
+        # Unmeasured or heard rows must not keep the pool artificially full and prevent a refill.
+        for ref in list(st.pool):
+            if ref not in eligible:
+                del st.pool[ref]
+        if not eligible:
+            st.preferences_status = "Пока нет новых песен с подтверждённым сходством звучания"
     values: dict[str, float] = {}
     share = (await recommendations.discovery_share(rt.user_id)
              if _familiar_share(st, rt.mode) == build.MODES["discover"] else None)

@@ -210,7 +210,7 @@ export function PlayerPage() {
         </div>
       )}
       <div className="px-6 pt-3">
-        {(onWave || track.rec || context.startsWith('mix:')) && (
+        {(onWave || track.rec || context.startsWith('mix:') || !!track.explanation?.length) && (
           <RecommendationExplanation key={`${context}:${track.ref}:${track.rec?.session ?? ''}`}
             context={track.rec ? `smart:${track.rec.session}` : context} refId={track.ref}
             songId={info?.nd_song_id ?? track.nd_song_id} reasons={track.explanation} />

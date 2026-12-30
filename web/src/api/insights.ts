@@ -359,6 +359,8 @@ export interface MixRow {
 export interface ScoreParts {
   generators: number;
   sound: number;
+  like_sound?: number;
+  fatigue?: number;
   popularity: number;
   track_penalty: number;
   artist_penalty: number;

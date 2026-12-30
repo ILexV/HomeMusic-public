@@ -277,20 +277,25 @@ export function Segmented<T extends string>({
   options,
   onChange,
   label,
+  wrap,
+  disabled,
 }: {
   value: T;
   options: Array<{ value: T; label: string }>;
   onChange: (v: T) => void;
   label: string;
+  wrap?: boolean;
+  disabled?: boolean;
 }) {
   return (
-    <div role="tablist" aria-label={label} className="flex gap-2 overflow-x-auto no-scrollbar">
+    <div role="tablist" aria-label={label} className={cx('flex gap-2', wrap ? 'flex-wrap' : 'overflow-x-auto no-scrollbar')}>
       {options.map((o) => (
         <button
           key={o.value}
           type="button"
           role="tab"
           aria-selected={value === o.value}
+          disabled={disabled}
           onClick={() => onChange(o.value)}
           className={cx(
             'min-h-9 shrink-0 rounded-full px-4 text-sm transition',

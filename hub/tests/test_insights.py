@@ -67,7 +67,7 @@ def test_trace_observes_without_changing_the_profile_and_adds_up():
     assert (one["s1"].side, one["s1"].base, one["s1"].value) == ("N", -1.0, pytest.approx(one["s1"].w))
     assert one["s2"].side == "P" and 0 < one["s2"].base < 2
     assert (one["st"].side, one["st"].note) == ("0", "start — вес 0")
-    assert (one["lk"].side, one["lk"].base) == ("P", 1.0)
+    assert (one["lk"].side, one["lk"].base) == ("P", 3.0)
     assert {c.kind: c.side for c in trace.tracks["dz:2"]}["dislike"] == "N"
     assert [(c.side, c.note) for c in trace.tracks["dz:3"] if c.kind == "like"] == [("0", "старше 3 лет")]
     assert [(c.side, c.note) for c in trace.tracks["dz:4"] if c.kind == "like"] == [("0", "импорт — не свой")]

@@ -2,7 +2,7 @@
 // In-memory state, fake download progress and assistant pipeline, SSE on /api/events.
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Plugin } from 'vite';
-import type { FavoriteSubject, FavoriteTarget } from '../src/api/types.ts';
+import type { FavoriteSubject, FavoriteTarget, TrackOut } from '../src/api/types.ts';
 import { readWaveGenreSeed, waveGenreTitle } from '../src/api/waveGenres.ts';
 import { insightsMock } from './insights.ts';
 
@@ -80,7 +80,7 @@ function trackOut(albumIdx: number, n: number) {
   const owned = r.owned === 'full' || (r.owned === 'partial' && n <= Math.ceil(r.n / 2));
   return {
     ref,
-    source: 'dz',
+    source: 'dz' as const,
     id: ref.slice(3),
     title: r.n === 1 ? r.title : TITLES[(n - 1 + albumIdx) % TITLES.length],
     artist: a.artist,
@@ -279,6 +279,7 @@ const tasks: Task[] = [
 interface ChatMsg {
   role: string;
   content: string;
+  tracks?: TrackOut[];
   images?: number;
   cost?: number;
   done?: string[];
@@ -295,8 +296,18 @@ const chats: Array<{ id: number; title: string; messages: ChatMsg[]; created_at:
     created_at: new Date(Date.now() - 26 * 3600e3).toISOString(),
     updated_at: new Date(Date.now() - 26 * 3600e3).toISOString(),
   },
+  {
+    id: 2,
+    title: 'Найди песню «Демоны»',
+    messages: [
+      { role: 'user', content: 'Найди песню «Демоны»' },
+      { role: 'assistant', content: 'Вот эта запись.', tracks: [trackOut(0, 1)] },
+    ],
+    created_at: now(),
+    updated_at: now(),
+  },
 ];
-let chatSeq = 1;
+let chatSeq = 2;
 
 function assistantRows() {
   const t = (albumIdx: number, n: number, extra: Json = {}) => ({ ...trackOut(albumIdx, n), ...extra });
@@ -594,7 +605,7 @@ const listenAudio = new Map<string, Buffer>();
 
 // «Моя волна»: the catalog's tracks (they play like any) under many artists
 const WAVE_ARTISTS = ['Три дня дождя', 'Земфира', 'Кино', 'Сплин', 'Мураками', 'Pyrokinesis', 'Монеточка', 'Буерак', 'Пошлая Молли', 'Кис-кис', 'Ночные Снайперы', 'Дайте танк (!)'];
-const waves = new Map<string, { played: string[]; skipped: Set<string>; title: string; seed: Json | null }>();
+const waves = new Map<string, { played: string[]; skipped: Set<string>; title: string; seed: Json | null; mode: string }>();
 
 function waveTrack(ref: string) {
   const file = shownFiles.get(ref);
@@ -811,7 +822,7 @@ function adminUsers() {
 // The mock user starts with no history: «Что вы слушаете?» first; a pick (or «Собрать заново») builds a mix in ~4 s.
 // Its songs that are not in the library "download" one every 3 s.
 
-const MIX_MODES: Record<string, string> = { normal: 'Обычный', favorites: 'Любимое', discover: 'Незнакомое' };
+const MIX_MODES: Record<string, string> = { normal: 'Обычный', favorites: 'Любимое', discover: 'Незнакомое', exact: 'Точно в мой вкус' };
 const MIX_GENERATORS: Array<[string, string]> = [
   ['favorites', 'Любимое'],
   ['ytm_radio', 'Похожее: радио YouTube Music'],
@@ -873,7 +884,7 @@ function makeMix() {
     .sort((a, b) => a.k - b.k)
     .map(({ t }, i) => {
       const [generator, generator_title] = MIX_GENERATORS[(i * 3) % MIX_GENERATORS.length];
-      return { ...t, position: i, generator, generator_title, generators: [generator], familiar: i % 5 < 2, score: Math.round((3 - i * 0.04) * 100) / 100, sim: i % 4 ? 0.3 - i * 0.004 : null };
+      return { ...t, position: i, generator, generator_title, generators: [generator], familiar: mixSettings.mode !== 'exact' && i % 5 < 2, score: Math.round((3 - i * 0.04) * 100) / 100, sim: i % 4 ? 0.3 - i * 0.004 : null };
     });
   if (curMix) pastMixes.push(curMix);
   curMix = { id: ++mixSeq, created_at: now(), started: Date.now(), mode: mixSettings.mode, tracks };
@@ -1383,6 +1394,18 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<boolea
     console.log('[mock] play events:', events.map((e) => `${e.kind} ${e.ref ?? e.nd_song_id} ${e.position_s ?? ''}/${e.duration_s ?? ''} ${e.context ?? ''} ${e.launch_origin ?? ''}`).join(' | '));
     return send(res, 200, { accepted: events.length - duplicates, duplicates, rejected: [] }), true;
   }
+  // Fixed response examples for /#/liked and /#/assistant?chat=2, not a local recommender.
+  if (p === '/api/wave/liked' || (p === '/api/wave/similar' && url.searchParams.get('ref') === 'dz:1001')) {
+    const example = {
+      ...trackOut(0, 6), inspiration: 'Три дня дождя — Демоны', explanation: ['Близкий темп', 'Совпали рекомендации двух сервисов'],
+      similarity: { sound: 0.863, tempo_bpm: 114, seed_tempo_bpm: 116, sources: ['Last.fm', 'YouTube Music'], familiar: false, liked: false },
+    };
+    const noAudio = {
+      ...trackOut(3, 7), inspiration: 'Три дня дождя — Демоны', explanation: ['Тот же исполнитель'],
+      similarity: { sound: null, tempo_bpm: null, seed_tempo_bpm: null, sources: ['Яндекс Музыка'], familiar: true, liked: false },
+    };
+    return send(res, 200, url.searchParams.get('mode') === 'exact' ? [example] : [example, noAudio]), true;
+  }
   // «Моя волна»: 5 tracks at a time from a pool of catalog tracks by many artists; an early skip drops the artist,
   // an artist at most once in 8 tracks, the queued tracks come back first
   if (p === '/api/wave/start' && m === 'POST') {
@@ -1391,7 +1414,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<boolea
     console.log('[mock] wave start:', b.origin ?? '-', b.client ?? '-');
     await delay(1200);
     const id = `w${waves.size + 1}`;
-    const w = { played: [] as string[], skipped: new Set<string>(), title: 'Моя волна', seed: null as Json | null };
+    const w = { played: [] as string[], skipped: new Set<string>(), title: 'Моя волна', seed: null as Json | null, mode: String(b.mode ?? mixSettings.mode) };
     const ndId = String(seed?.nd_song_id ?? (String(seed?.ref ?? '').startsWith('nd:') ? String(seed?.ref).slice(3) : ''));
     const library = libTracks.find((t) => `nd${t.id}` === ndId);
     const catalog = searchTracks().find((t) => t.ref === seed?.ref || (ndId && t.nd_song_id === ndId));
@@ -1419,7 +1442,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<boolea
     } else if (seed) return send(res, 404, { detail: 'Трек не найден' }), true;
     waves.set(id, w);
     const first = track && !seed?.by_artist ? [{ ...track, generator: 'seed', generator_title: 'С чего началась волна' }] : [];
-    return send(res, 200, { session_id: id, title: w.title, mode: 'normal', seed: w.seed, tracks: wavePick(w, [], first), pending: false }), true;
+    return send(res, 200, { session_id: id, title: w.title, mode: w.mode, seed: w.seed, tracks: wavePick(w, [], first), pending: false }), true;
   }
   const wm = /^\/api\/wave\/([^/]+)\/next$/.exec(p);
   if (wm && m === 'POST') {
@@ -1434,7 +1457,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<boolea
     }
     console.log('[mock] wave next:', events.map((e) => `${e.kind} ${e.ref}`).join(' | '), '| queued', ((b.queued as string[]) ?? []).join(','));
     await delay(400);
-    return send(res, 200, { session_id: wm[1], title: w.title, mode: 'normal', seed: w.seed, tracks: wavePick(w, (b.queued as string[]) ?? []), pending: false, recorded: { accepted: events.length, duplicates: 0, rejected: [] } }), true;
+    return send(res, 200, { session_id: wm[1], title: w.title, mode: w.mode, seed: w.seed, tracks: wavePick(w, (b.queued as string[]) ?? []), pending: false, recorded: { accepted: events.length, duplicates: 0, rejected: [] } }), true;
   }
   // «Умное перемешивание»: the order of the list's own songs + the recommendations between them (hub/API.md)
   if (p === '/api/smart-shuffle/start' && m === 'POST') {

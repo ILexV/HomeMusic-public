@@ -22,12 +22,13 @@ import { ToolsWindow, ModeRecommendation, OfflineRow, LyricLine, SmartPlaylistRo
 export { ToolsWindow, ModeRecommendation, OfflineRow, LyricLine, SmartPlaylistRow, SmartRuleRow, DeviceRow, RecommendationRow, RecordingRow }
 import { DiscographyPanel } from "discography.slint";
 export { Discography } from "discography.slint";
-import { SimilarPanel } from "similar.slint";
-export { SimilarBrowser, SimilarRow } from "similar.slint";
+import { SimilarPanel, SimilarBrowser } from "similar.slint";
+export { SimilarBrowser }
+export { DiscoveryMode, SimilarRow } from "similar.slint";
 
 export component ExploreWindow inherits Window {
     in-out property <bool> similar;
-    title: root.similar ? "Похожие треки" : "Альбомы исполнителя";
+    title: root.similar ? SimilarBrowser.title : "Альбомы исполнителя";
     icon: @image-url("../assets/icon.png");
     background: Theme.bg;
     default-font-size: 14px;
@@ -453,13 +454,17 @@ export component AppWindow inherits Window {
                                     vertical-alignment: center;
                                 }
                             }
-                            if root.release-notice == "" : Text {
-                                text: root.error != "" ? root.error : root.status;
-                                color: root.error != "" ? Theme.orange : Theme.dim;
-                                font-size: 11px;
-                                overflow: elide;
-                                vertical-alignment: center;
+                            if root.release-notice == "" : Rectangle {
                                 horizontal-stretch: 1;
+                                min-width: 0px;
+                                height: 100%;
+                                if root.error != "" || root.status != "" : Text {
+                                    text: root.error != "" ? root.error : root.status;
+                                    color: root.error != "" ? Theme.orange : Theme.dim;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
                             }
                             if root.release-notice != "" : HorizontalLayout {
                                 horizontal-stretch: 1;

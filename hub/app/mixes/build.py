@@ -33,19 +33,21 @@ from app.catalog.models import CatalogTrack, split_ref
 from app.config import get_settings
 from app.db import session_scope
 from app.matching.normalize import fingerprint, normalize_artist, split_version, version_kind
-from app.mixes import embedder, recent_offers, sources
+from app.mixes import affinity, embedder, recent_offers, sources
 from app.mixes.resolve import resolve_hits
 from app.mixes.taste import Profile, TasteTrack, artist_key
 from app.mixes.taste_math import V2Profile
-from app.mixes.taste_select import artist_seeds, cold_artists, seeds as select_seeds
+from app.mixes.taste_select import artist_seeds, cold_artists
+from app.mixes.taste_select import seeds as select_seeds
 from app.models import Import, Track, utcnow
 from app.services import svc
 
 log = logging.getLogger(__name__)
 
-MODES = {"normal": 0.4, "favorites": 0.8, "discover": 0.1}  # share of familiar songs
-MODE_TITLES = {"normal": "Обычный", "favorites": "Любимое", "discover": "Незнакомое"}
+MODES = {"normal": 0.4, "favorites": 0.8, "discover": 0.1, "exact": 0.0}
+MODE_TITLES = {"normal": "Обычный", "favorites": "Любимое", "discover": "Незнакомое", "exact": "Точно в мой вкус"}
 GENERATOR_TITLES = {
+    "audio_neighbors": "По звучанию любимых песен",
     "favorites": "Любимое", "stash": "Тайник", "ytm_radio": "Похожее: радио YouTube Music",
     "lastfm_similar": "Похожее: Last.fm", "deezer_radio": "Похожее: радио Deezer",
     "yandex_similar": "Незнакомое: похожие Яндекса", "similar_artists": "Незнакомое: похожие исполнители",
@@ -84,6 +86,11 @@ class Cand:
     recent_offer_penalty: float = 0.0
     novelty: str | None = None  # absent from historical decisions; never infer those from `familiar`
     wave_genres: frozenset[str] = frozenset()  # first/second source membership in a two-genre wave
+    direction: str | None = None
+    direction_weights: dict[str, float] | None = None
+    inspiration: str | None = None
+    likeness: float | None = None
+    exact: bool = False
 
     @property
     def key(self) -> str:
@@ -496,13 +503,17 @@ def popularity(rank: int | None) -> float:
 def score_parts(c: Cand, weights: dict[str, float], profile: Profile | None = None) -> dict[str, Any]:
     """Generator ranks, audio similarity, popularity and bounded negative evidence. Active track dislikes
     demote other songs by the artist even with no audio or a positive playback history; they never ban the artist."""
-    contributions = {g: weights.get(g, 0.5) / math.log2(pos + 2) for g, pos in c.gens.items()}
+    effective = {g: weights.get(g, .5) * (c.direction_weights.get(g, 1.) if c.direction_weights else 1.)
+                 for g in c.gens}
+    contributions = {g: effective[g] / math.log2(pos + 2) for g, pos in c.gens.items()}
     gens = sum(contributions.values())
     pop = POP_WEIGHT * popularity(c.track.rank)
     artist = c.artist if profile is not None else ""
     negative_artist = profile.artist_track_dislikes[artist] if profile is not None else 0
+    fatigue = 0.
     if isinstance(profile, V2Profile):
         t = profile.find(ref=c.track.ref, nd_song_id=c.nd_song_id, fp=fingerprint(c.track.artist, c.track.title))
+        fatigue = t.fatigue if t else 0.
         track_penalty = .5 * max(t.score, -4) if t and t.score < 0 else 0
         negative_artist = max(negative_artist, -profile.artists.get(artist, 0))
         sound = SIM_WEIGHT * profile.maturity * (c.sim or 0)
@@ -512,10 +523,12 @@ def score_parts(c: Cand, weights: dict[str, float], profile: Profile | None = No
         sound = SIM_WEIGHT * (c.sim or 0.0)
         maturity = None
     artist_penalty = -.3 * min(negative_artist, 3)
-    total = gens + sound + pop + track_penalty + artist_penalty
+    like_sound = (4. if c.exact else .5) * (c.likeness or 0.)
+    total = gens + sound + like_sound + pop + track_penalty + artist_penalty - fatigue
     return {"generators": gens, "sound": sound, "popularity": pop, "track_penalty": track_penalty,
+            "like_sound": like_sound, "inspiration": c.inspiration, "direction": c.direction, "fatigue": fatigue,
             "artist_penalty": artist_penalty, "maturity": maturity, "total": total,
-            "generator_weights": {g: weights.get(g, 0.5) for g in c.gens},
+            "generator_weights": effective,
             "generator_contributions": contributions}
 
 
@@ -632,7 +645,8 @@ async def _sound_v2(p: V2Profile, cands: list[Cand], stats: dict[str, Any]) -> d
                 await client.embed(await library_items())
         except embedder.EmbedderDown:
             pass
-    vectors = await geometry_scores(p, cands)
+    likes = [t.key for t in affinity.personal(p)]
+    vectors = await geometry_scores(p, cands, likes)
     previews = {}
     if p.geometry:
         previews.update((key, dz) for key, dz in missing_feedback(p, p.geometry.missing).items() if dz)
@@ -647,7 +661,7 @@ async def _sound_v2(p: V2Profile, cands: list[Cand], stats: dict[str, Any]) -> d
             deadline = time.monotonic() + settings.mix_embed_wait_s
             while time.monotonic() < deadline:
                 await asyncio.sleep(settings.mix_poll_s)
-                vectors = await geometry_scores(p, cands)
+                vectors = await geometry_scores(p, cands, likes)
                 if p.geometry is None or (pending.isdisjoint(p.geometry.missing)
                                           and all(c.sim is not None for c in cands if c.key in pending)):
                     break
@@ -739,6 +753,8 @@ def _tilt_discover(group: list[Cand], preferred_pool: list[Cand], per: dict[str,
 def select_songs(cands: list[Cand], mode: str, size: int, reserve: int, cap: int,
                  known_artist_share: float | None = None) -> tuple[list[Cand], list[Cand]]:
     """The mix's songs by the mode's shares (a pool that runs short is made up by the other) and the reserve."""
+    if mode == "exact":
+        cands = [c for c in cands if not c.familiar and c.likeness is not None]
     fam = sorted((c for c in cands if c.familiar), key=lambda c: -c.score)
     new = sorted((c for c in cands if not c.familiar), key=lambda c: -c.score)
     n_fam = round(size * MODES.get(mode, MODES["normal"]))
@@ -885,10 +901,19 @@ async def build(p: Profile, mode: str, gens: dict[str, Gen] | None = None,
     if isinstance(p, V2Profile):
         from app.mixes.taste_select import prepare
         await prepare(p)
-    seeds = await select_seeds(p, cfg.seeds)
+    exact = mode == "exact"
+    likes = await affinity.exact_likes(p) if exact else affinity.personal(p)
+    seeds = likes[:min(8, cfg.seeds)] if exact else await select_seeds(p, cfg.seeds)
     stats["seeds"] = [f"{t.artist} — {t.title}" for t in seeds]
     stats["seed_keys"] = [t.key for t in seeds]
-    results = await run_generators(gens if gens is not None else generators(p, seeds))
+    if gens is None:
+        if exact:
+            from app.mixes.neighbors import neighbors
+            gens = {**track_generators(seeds),
+                    "audio_neighbors": lambda: neighbors(seeds, unheard_for=p, likes=likes)} if seeds else {}
+        else:
+            gens = generators(p, seeds)
+    results = await run_generators(gens)
     cands = merge(results)
     await link_library(cands)
     offered = await recent_offers.load(p.user_id, now=p.now)
@@ -896,8 +921,11 @@ async def build(p: Profile, mode: str, gens: dict[str, Gen] | None = None,
         c.recent_offer_penalty = recent_offers.penalty(offered, c.track.ref, c.nd_song_id)
     rejected = dict.fromkeys(REJECT_REASONS, 0)
     kept = []
+    unheard = await affinity.unplayed(p, list(cands.values()), likes) if exact else None
     for c in cands.values():
         reason = policy.rejection(c) or keep_reason(c, p, cfg)
+        if unheard is not None and c.track.ref not in unheard:
+            reason = reason or "known"
         if reason is None:
             kept.append(c)
         else:
@@ -906,7 +934,13 @@ async def build(p: Profile, mode: str, gens: dict[str, Gen] | None = None,
     for c in kept:
         apply_score(c, weights, p, policy.multiplier(c))
     kept.sort(key=lambda c: -c.score)
-    vectors = await sound(p, kept[:EMBED_CANDIDATES], stats)
+    if exact:
+        # No speculative preview downloads in a mode that requires measured neighbors.
+        vectors = await affinity.measure(p, kept[:EMBED_CANDIDATES], likes)
+    else:
+        vectors = await sound(p, kept[:EMBED_CANDIDATES], stats)
+    if exact or isinstance(p, V2Profile):
+        await affinity.attach(p, kept, vectors, likes, exact=exact)
     for c in kept:
         apply_score(c, weights, p, policy.multiplier(c))
     share = await discovery_share(p.user_id) if mode == "discover" else None
@@ -930,7 +964,8 @@ async def build(p: Profile, mode: str, gens: dict[str, Gen] | None = None,
     if capture_replay:
         captured = tuple(
             ReplayCandidate(replace(c, familiar=False, novelty=None, score=0, parts=None, known=None, explanation=[]),
-                            policy.rejection(c), policy.multiplier(c))
+                            "known" if unheard is not None and c.track.ref not in unheard else policy.rejection(c),
+                            policy.multiplier(c))
             for c in islice(cands.values(), 500))
         replay = ReplayInputs(captured, len(cands), dict(weights), vectors, share)
     return Built(active=active, reserve=reserve, title=title, description=description, stats=stats, replay=replay)

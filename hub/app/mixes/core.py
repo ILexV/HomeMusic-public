@@ -138,7 +138,7 @@ async def build_for(user_id: int) -> Mix | None:
     else:
         async with session_scope() as s:
             profile = await build_profile(s, user, model=cfg.taste_model, now=shadow_now)
-    if profile.empty:
+    if profile.empty and mode != "exact":
         log.info("mix: user %s has no history and no picked artists yet", user_id)
         return None
     built = await builder.build(profile, mode, capture_replay=shadow_snapshot is not None)

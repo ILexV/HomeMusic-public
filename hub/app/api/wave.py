@@ -2,14 +2,25 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.schemas import PlayEventsOut, TrackOut, WaveNextIn, WaveOut, WavePreviewIn, WaveStartIn, WaveTrackOut
+from app.api.medialib import liked
+from app.api.schemas import (
+    PlayEventsOut,
+    SimilarTrackOut,
+    WaveNextIn,
+    WaveOut,
+    WavePreviewIn,
+    WaveStartIn,
+    WaveTrackOut,
+)
 from app.auth import current_user
-from app.db import get_session
+from app.db import get_session, session_scope
 from app.library.owned import annotate_tracks
-from app.mixes import wave
+from app.mixes import discovery, wave
 from app.models import User
 
 router = APIRouter(prefix="/api/wave", tags=["wave"])
@@ -42,20 +53,26 @@ async def wave_out(s: AsyncSession, b: wave.Batch, user_id: int) -> WaveOut:
                    preferences=b.preferences, preferences_status=b.preferences_status, preparation=b.preparation)
 
 
-@router.get("/similar", response_model=list[TrackOut])
+@router.get("/similar", response_model=list[SimilarTrackOut])
 async def similar(ref: str = Query(min_length=4, max_length=64, pattern=r"^(nd|dz|hm|file):.+$"),
-                  user: User = Depends(current_user), s: AsyncSession = Depends(get_session, scope="function")):
+                  user: User = Depends(current_user)):
     """Metadata for songs similar to this one; never starts playback or a wave."""
     try:
-        tracks = await wave.similar_tracks(user, ref)
+        return await discovery.discover(user, ref=ref)
     except wave.WaveError as e:
         raise HTTPException(e.status, str(e)) from e
-    rows = await annotate_tracks(s, tracks, user.id)
-    for row in rows:
-        if row.source == "nd":
-            row.owned = True
-            row.nd_song_id = row.id
-    return rows
+
+
+@router.get("/liked", response_model=list[SimilarTrackOut])
+async def from_likes(mode: Literal["normal", "exact"] = "normal", user: User = Depends(current_user)):
+    # The visible collection includes imported and pending likes. A delayed mirror must
+    # not resurrect a decision that the listener just reversed.
+    async with session_scope() as s:
+        songs = (await liked(user, s)).songs
+    try:
+        return await discovery.discover(user, songs=songs, exact=mode == "exact")
+    except wave.WaveError as e:
+        raise HTTPException(e.status, str(e)) from e
 
 
 @router.post("/start", response_model=WaveOut)

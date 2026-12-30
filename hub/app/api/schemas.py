@@ -889,7 +889,22 @@ class DislikeOut(BaseModel):
     created_at: datetime
 
 
-MixMode = Literal["normal", "favorites", "discover"]
+MixMode = Literal["normal", "favorites", "discover", "exact"]
+
+
+class SimilarityOut(BaseModel):
+    sound: float | None = Field(default=None, ge=-1, le=1)
+    tempo_bpm: int | None = None
+    seed_tempo_bpm: int | None = None
+    sources: list[str]
+    familiar: bool
+    liked: bool
+
+
+class SimilarTrackOut(TrackOut):
+    inspiration: str | None
+    similarity: SimilarityOut
+    explanation: list[str]
 
 
 class MixTrackOut(TrackOut):

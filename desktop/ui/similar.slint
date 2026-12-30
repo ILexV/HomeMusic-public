@@ -1,52 +1,277 @@
-import { Button } from "std-widgets.slint";
-import { ScrollPort, Theme } from "theme.slint";
+import { Glyph, ScrollPort, Theme } from "theme.slint";
+
+export enum DiscoveryMode { track, normal, exact }
 
 export struct SimilarRow {
-    title: string, artist: string, album: string, song-id: string, track-ref: string, seconds: int,
+    title: string, artist: string, album: string, song-id: string, track-ref: string,
+    seconds: int, duration: string, explanation: string, inspiration: string,
+    sound: string, tempo: string, sources: string, familiarity: string,
 }
 
 export global SimilarBrowser {
+    in-out property <DiscoveryMode> mode;
+    out property <string> normal-title: "На основе понравившихся";
+    out property <string> exact-title: "Точно в мой вкус";
+    out property <string> title: mode == DiscoveryMode.track ? "Похожие треки"
+        : mode == DiscoveryMode.exact ? exact-title : normal-title;
     in-out property <string> seed-title;
     in-out property <string> seed-ref;
     in-out property <int> request-id;
+    in-out property <bool> loading;
+    in-out property <bool> failed;
     in-out property <string> status;
     in-out property <string> action-note;
     in-out property <[SimilarRow]> rows;
+    callback browse(DiscoveryMode);
     callback choose(SimilarRow, bool); // true: play now; false: insert next
     callback start-wave();
 }
 
-export component SimilarPanel inherits Rectangle {
+component DiscoveryButton inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;
+    in property <string> tip: root.label;
+    in property <bool> primary;
+    in property <bool> feature;
+    in property <bool> selected;
+    in property <bool> enabled: true;
+    in property <color> tone: Theme.orange;
+    private property <color> ink: root.primary ? Theme.on-accent : root.selected ? root.tone : Theme.text;
+    callback clicked();
+    callback reveal();
+    height: 32px;
+    border-radius: root.feature ? 10px : 8px;
+    border-width: keys.has-focus ? 2px : 1px;
+    border-color: keys.has-focus ? Theme.text : root.selected || root.primary || touch.has-hover ? root.tone
+        : root.feature ? root.tone.with-alpha(28%) : Theme.line;
+    background: root.primary ? (touch.has-hover ? root.tone.mix(Theme.text, 82%) : root.tone)
+        : root.feature ? root.tone.mix(Theme.panel, root.selected || touch.has-hover ? 18% : 6%)
+        : touch.has-hover ? Theme.raised : Theme.bg;
+    opacity: !root.enabled ? 0.5 : touch.pressed ? 0.8 : 1;
+    accessible-role: button;
+    accessible-enabled: root.enabled;
+    accessible-label: root.tip + (root.selected ? ". Выбрано" : "");
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    forward-focus: keys;
+    HorizontalLayout {
+        alignment: center; cross-axis-alignment: center;
+        padding-left: root.feature ? 10px : 4px; padding-right: root.feature ? 10px : 4px;
+        spacing: root.feature ? 9px : 6px;
+        if root.icon != "" : Glyph {
+            kind: root.icon; tint: root.feature ? root.tone : root.ink;
+            width: root.feature ? 20px : 15px; height: self.width;
+        }
+        if root.label != "" : Text {
+            text: root.label; color: root.ink; font-size: root.feature ? 13px : 12px;
+            font-weight: root.feature || root.primary ? 600 : 500;
+            wrap: root.feature ? word-wrap : no-wrap; overflow: elide;
+        }
+    }
+    keys := FocusScope {
+        enabled: root.enabled; focus-on-click: false;
+        focus-gained => { root.reveal(); }
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                if !event.repeat { root.clicked(); }
+                return accept;
+            }
+            reject
+        }
+    }
+    touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
+    Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+// The same two choices open a collection from «Понравившиеся» and switch it in place.
+export component DiscoveryLinks inherits HorizontalLayout {
+    in property <DiscoveryMode> selected: DiscoveryMode.track;
+    callback select(bool);
+    spacing: 10px;
+    height: 56px;
+    DiscoveryButton {
+        min-width: 0px; preferred-width: 0px; horizontal-stretch: 1; height: 56px; feature: true;
+        icon: "heart"; label: SimilarBrowser.normal-title;
+        tip: SimilarBrowser.normal-title + ". Рекомендации по вашим лайкам";
+        selected: root.selected == DiscoveryMode.normal;
+        clicked => { if !self.selected { root.select(false); } }
+    }
+    DiscoveryButton {
+        min-width: 0px; preferred-width: 0px; horizontal-stretch: 1; height: 56px; feature: true;
+        icon: "scope"; label: SimilarBrowser.exact-title;
+        tone: Theme.light ? #7047b8 : #c3a6ff;
+        tip: SimilarBrowser.exact-title + ". Только незнакомые треки по вашим лайкам";
+        selected: root.selected == DiscoveryMode.exact;
+        clicked => { if !self.selected { root.select(true); } }
+    }
+}
+
+component Measurement inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <string> tip;
+    in property <color> tone: Theme.orange;
+    height: 24px; width: caption.preferred-width + 36px;
+    background: root.tone.with-alpha(11%); border-radius: 6px;
+    accessible-role: text; accessible-label: root.label + ". " + root.tip;
+    Glyph { kind: root.icon; x: 8px; y: 5px; width: 14px; height: 14px; tint: root.tone; }
+    caption := Text {
+        x: 28px; text: root.label; font-size: 12px; font-weight: 600;
+        color: root.tone; vertical-alignment: center;
+    }
+    Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+component SimilarCard inherits Rectangle {
+    in property <SimilarRow> item;
+    callback reveal();
+    in property <bool> compact;
+    private property <bool> measured: root.item.sound != "" || root.item.tempo != "";
+    private property <bool> no-evidence: !root.measured && root.item.sources == "" && root.item.explanation == "" && root.item.inspiration == "";
+    private property <string> credit: root.item.artist == "" ? root.item.album : root.item.album == "" ? root.item.artist : root.item.artist + " · " + root.item.album;
+    private property <color> violet: Theme.light ? #7047b8 : #c3a6ff;
+    vertical-stretch: 0;
     background: Theme.panel;
+    border-radius: 11px; border-width: 1px; border-color: Theme.line;
     VerticalLayout {
-        padding: 14px; spacing: 8px;
-        Text { text: "Похожие песни"; font-size: 20px; font-weight: 600; color: Theme.text; }
-        Text { text: SimilarBrowser.seed-title; overflow: elide; color: Theme.muted; }
+        padding: root.compact ? 11px : 13px; spacing: 7px;
         HorizontalLayout {
-            alignment: start;
-            Button { text: "Волна по треку";
-                enabled: SimilarBrowser.seed-ref != ""; clicked => { SimilarBrowser.start-wave(); }
-                Tooltip { text: @markdown("Заменить очередь волной по выбранному треку"); }
+            height: 40px; spacing: 8px; cross-axis-alignment: center;
+            Rectangle {
+                horizontal-stretch: 1; min-width: 0px; height: 40px;
+                VerticalLayout {
+                    alignment: center; spacing: 3px;
+                    Text {
+                        text: root.item.title == "" ? "Без названия" : root.item.title;
+                        font-size: 15px; font-weight: 600; color: Theme.text; overflow: elide;
+                    }
+                    if root.credit != "" : Text { text: root.credit; color: Theme.muted; font-size: 12px; overflow: elide; }
+                }
+                Tooltip { text: @markdown("\{root.item.title}  \n\{root.credit}"); }
+            }
+            Text { text: root.item.duration; color: Theme.muted; font-size: 12px; horizontal-stretch: 0; }
+            DiscoveryButton {
+                width: root.compact ? 34px : 100px;
+                primary: true; icon: "play"; label: root.compact ? "" : "Слушать";
+                tip: "Слушать сейчас: " + root.item.artist + " — " + root.item.title;
+                clicked => { SimilarBrowser.choose(root.item, true); }
+                reveal => { root.reveal(); }
+            }
+            DiscoveryButton {
+                width: 124px; icon: "play-next"; label: "Следующим";
+                tip: "Играть следующим: " + root.item.artist + " — " + root.item.title;
+                clicked => { SimilarBrowser.choose(root.item, false); }
+                reveal => { root.reveal(); }
             }
         }
-        if SimilarBrowser.status != "" : Text { text: SimilarBrowser.status; color: Theme.muted; wrap: word-wrap; }
+        if root.item.inspiration != "" : Text {
+            text: "По треку: " + root.item.inspiration;
+            color: root.violet; font-size: 12px; font-weight: 600; wrap: word-wrap;
+        }
+        if root.measured : HorizontalLayout {
+            alignment: start; spacing: 8px; height: 24px;
+            if root.item.sound != "" : Measurement {
+                icon: "spectrum"; label: (root.compact ? "Звучание  " : "Сходство звучания  ") + root.item.sound;
+                tip: "Шкала от −1 до 1. Чем ближе к 1, тем сильнее сходство звучания.";
+            }
+            if root.item.tempo != "" : Measurement {
+                icon: "clock"; label: "Темп  " + root.item.tempo; tone: root.violet;
+                tip: "Темп в ударах в минуту. Стрелка ведёт от исходного трека к рекомендации.";
+            }
+        }
+        if root.item.explanation != "" || root.no-evidence : Text {
+            text: root.no-evidence ? "Хаб не передал причины подбора этого трека." : root.item.explanation;
+            color: root.no-evidence ? Theme.muted : Theme.text; font-size: 13px; wrap: word-wrap;
+        }
+        if root.item.sources != "" || root.item.familiarity != "" : HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: root.item.sources == "" ? "" : "Источники: " + root.item.sources;
+                color: Theme.muted; font-size: 12px; wrap: word-wrap; horizontal-stretch: 1;
+            }
+            if root.item.familiarity != "" : Text {
+                text: root.item.familiarity; color: Theme.orange; font-size: 12px; horizontal-stretch: 0;
+            }
+        }
+    }
+}
+
+export component SimilarPanel inherits Rectangle {
+    private property <bool> track: SimilarBrowser.mode == DiscoveryMode.track;
+    private property <bool> compact: root.width < 580px;
+    background: Theme.bg;
+    VerticalLayout {
+        padding: root.compact ? 12px : 16px; spacing: 10px;
+        if root.track : Rectangle {
+            height: 74px; border-radius: 12px; border-width: 1px; border-color: Theme.orange.with-alpha(27%);
+            background: @linear-gradient(120deg, Theme.orange.mix(Theme.panel, 19%), Theme.panel 78%);
+            HorizontalLayout {
+                padding: 12px; spacing: 12px; cross-axis-alignment: center;
+                Rectangle {
+                    width: 42px; height: 42px; border-radius: 21px; background: Theme.orange.with-alpha(14%);
+                    Glyph { kind: "vinyl"; tint: Theme.orange; width: 26px; height: 26px; x: 8px; y: 8px; }
+                }
+                VerticalLayout {
+                    alignment: center; horizontal-stretch: 1; min-width: 0px; spacing: 4px;
+                    Text { text: SimilarBrowser.title; font-size: 19px; font-weight: 600; color: Theme.text; overflow: elide; }
+                    Text {
+                        text: SimilarBrowser.seed-title; color: Theme.muted; overflow: elide; font-size: 13px;
+                        Tooltip { text: @markdown("\{SimilarBrowser.seed-title}"); }
+                    }
+                }
+                DiscoveryButton {
+                    width: 155px; primary: true; icon: "visualizer"; label: "Волна по треку";
+                    tip: "Заменить очередь волной по выбранному треку";
+                    enabled: SimilarBrowser.seed-ref != ""; clicked => { SimilarBrowser.start-wave(); }
+                }
+            }
+        }
+        if !root.track : DiscoveryLinks {
+            selected: SimilarBrowser.mode;
+            select(exact) => { SimilarBrowser.browse(exact ? DiscoveryMode.exact : DiscoveryMode.normal); }
+        }
+        HorizontalLayout {
+            height: 32px; spacing: 8px; cross-axis-alignment: center;
+            Text {
+                horizontal-stretch: 1; font-size: 13px; font-weight: 600; overflow: elide;
+                color: SimilarBrowser.action-note != "" ? Theme.orange : Theme.text;
+                text: SimilarBrowser.action-note != "" ? SimilarBrowser.action-note
+                    : root.track ? "Чем похожи треки" : SimilarBrowser.mode == DiscoveryMode.exact
+                    ? "Только незнакомые треки" : "Рекомендации по вашим лайкам";
+            }
+            if SimilarBrowser.rows.length > 0 : Text { text: "Треков: \{SimilarBrowser.rows.length}"; font-size: 12px; color: Theme.muted; }
+            DiscoveryButton {
+                width: 100px; label: SimilarBrowser.failed ? "Повторить" : "Обновить";
+                enabled: !SimilarBrowser.loading && (!root.track || SimilarBrowser.seed-ref != "");
+                clicked => { SimilarBrowser.browse(SimilarBrowser.mode); }
+            }
+        }
         Rectangle {
             vertical-stretch: 1;
-            if SimilarBrowser.rows.length > 0 : ScrollPort {
-                for row in SimilarBrowser.rows : Rectangle {
-                    height: 82px; background: Theme.bg;
-                    VerticalLayout {
-                        alignment: center; padding-left: 8px; padding-right: 8px; spacing: 3px;
-                        Text { text: row.title; color: Theme.text; overflow: elide; }
-                        Text { text: row.album == "" ? row.artist : row.artist + " · " + row.album; color: Theme.muted; overflow: elide; }
-                        HorizontalLayout { alignment: start; spacing: 6px;
-                            Button { text: "Послушать"; clicked => { SimilarBrowser.choose(row, true); } }
-                            Button { text: "Играть следующей"; clicked => { SimilarBrowser.choose(row, false); } }
+            if SimilarBrowser.rows.length == 0 : VerticalLayout {
+                alignment: center; spacing: 12px; padding-left: 20px; padding-right: 20px;
+                HorizontalLayout {
+                    alignment: center;
+                    Glyph { kind: SimilarBrowser.loading ? "spectrum" : "search"; tint: Theme.orange; width: 28px; height: 28px; }
+                }
+                Text {
+                    text: SimilarBrowser.status; wrap: word-wrap; horizontal-alignment: center;
+                    color: SimilarBrowser.failed ? Theme.orange : Theme.muted;
+                }
+            }
+            if SimilarBrowser.rows.length > 0 : list := ScrollPort {
+                VerticalLayout {
+                    spacing: 9px;
+                    for row in SimilarBrowser.rows : card := SimilarCard {
+                        item: row; compact: root.compact;
+                        reveal => {
+                            if card.y + list.scroll-y < 0px || card.height >= list.height { list.scroll-y = -card.y; }
+                            else if card.y + card.height + list.scroll-y > list.height {
+                                list.scroll-y = list.height - card.y - card.height;
+                            }
                         }
                     }
                 }
             }
         }
-        if SimilarBrowser.action-note != "" : Text { text: SimilarBrowser.action-note; color: Theme.orange; wrap: word-wrap; }
     }
 }

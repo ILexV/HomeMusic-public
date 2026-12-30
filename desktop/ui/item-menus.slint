@@ -7,6 +7,8 @@ export global ItemActions {
     callback place-track(TrackList, int, TrackPlacement);
     callback artist-albums(TrackList, int);
     callback similar-tracks(TrackList, int);
+    callback liked-tracks(bool); // true: only unfamiliar tracks
+    callback likes-changed();
     callback track-wave(TrackList, int);
     callback open-song-album(string);
     callback load-album(string, bool); // album ID; true replaces and starts playback

@@ -38,6 +38,25 @@ pub(super) fn bind(ui: &AppWindow, ctx: &Context, explore: &ExploreWindow) {
             let _ = crate::show_centered(&ui, &window);
         }
     });
+    let browser = similar.clone();
+    let player = ui.as_weak();
+    let window = explore.as_weak();
+    ui.global::<ItemActions>().on_liked_tracks(move |exact| {
+        if let (Some(ui), Some(window)) = (player.upgrade(), window.upgrade()) {
+            window.set_similar(true);
+            browser.open_liked(exact);
+            let _ = crate::show_centered(&ui, &window);
+        }
+    });
+    let window = explore.as_weak();
+    ui.global::<ItemActions>().on_likes_changed(move || {
+        let Some(window) = window.upgrade() else { return };
+        if !window.get_similar() || !window.window().is_visible() { return; }
+        let browser = window.global::<crate::SimilarBrowser>();
+        if browser.get_mode() != crate::DiscoveryMode::Track {
+            browser.invoke_browse(browser.get_mode());
+        }
+    });
     let state = ctx.clone();
     ui.global::<ItemActions>().on_track_wave(move |list, source| {
         if let Some(item) = track_at(&state, list, source) { similar.start_wave(item); }

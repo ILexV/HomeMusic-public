@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 import pytest
 
 from app.mixes.evaluate import auc, bootstrap_days, evaluate, main, outcomes, read_snapshot, readonly_db
-from app.mixes.taste_math import calculate_baseline, calculate_profile
+from app.mixes.taste_math import calculate_baseline, calculate_profile, saturation
 from app.mixes.taste_snapshot import TasteEvent, TasteSnapshot
 
 NOW = datetime(2026, 10, 27, 12)
@@ -202,8 +202,9 @@ async def test_registered_attempt_is_one_signal_across_profiles_quality_and_repl
             for model in ("v1", "v2"):
                 before = (await build_profile(s, user, now=cut, model=model, timezone="UTC")).find(nd_song_id="song")
                 after = (await build_profile(s, user, now=late, model=model, timezone="UTC")).find(nd_song_id="song")
-                assert before.liked and before.score == pytest.approx(0, abs=.001)
-                assert after.liked and after.score == pytest.approx(1, abs=.001)
+                like = 1 if model == "v1" else saturation(3)
+                assert before.liked and before.score == pytest.approx(like - 1, abs=.001)
+                assert after.liked and after.score == pytest.approx(like, abs=.001)
             good = summarize(uid, rows, [], now=cut, days=1)
             bad = summarize(uid, rows, [], now=late, days=1)
             assert (good["attempts"], good["early_skips"], good["eligible_plays"]) == (1, 1, 1)
@@ -267,8 +268,15 @@ def test_discovery_replay_reads_only_recorded_trigger_even_on_partial_old_schema
             out = observed_quality(c, user_id=1, until=NOW, days=7)["discovery_adoption"]
             return out["mature"], out["adopted"], out["unknown_return_tracks"]
 
+    def replay():
+        with readonly_db(path) as c:
+            snapshot = read_snapshot(c, user_id=1, until=NOW)
+        return calculate_profile(snapshot, now=NOW, timezone="UTC").manual_return_events
+
     assert adoption() == (1, 0, 1)
+    assert replay() == set()
     with sqlite3.connect(path) as c:
         c.execute("ALTER TABLE play_events ADD play_trigger TEXT")
         c.execute("UPDATE play_events SET play_trigger='manual' WHERE context!='smart:s'")
     assert adoption() == (1, 1, 0)
+    assert replay() == {"1", "2"}

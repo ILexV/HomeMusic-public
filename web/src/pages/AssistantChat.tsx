@@ -6,6 +6,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'reac
 import { api, errorMessage } from '../api/client';
 import type { ChatAction, ChatMessage, SavedChatMessage, TrackOut } from '../api/types';
 import { TrackRow } from '../components/catalog';
+import { DiscoveryList } from '../components/Discovery';
 import { Icon } from '../components/Icon';
 import { Button, ErrorState, IconButton, Loading, Spinner, cx } from '../components/ui';
 import { providerLabel, tracksWord } from '../lib/format';
@@ -473,12 +474,12 @@ function SimilarTracks({ seed, onClose }: { seed: TrackOut; onClose: () => void 
   return (
     <section aria-label={title} className="border-l-2 border-accent bg-raised pb-2">
       <div className="flex items-center justify-between pl-4">
-        <h3 className="text-sm font-medium">{title}</h3>
+        <h3 className="min-w-0 py-2 text-sm font-medium [overflow-wrap:anywhere]">{title}</h3>
         <IconButton icon="x" label="Скрыть похожие треки" onClick={onClose} />
       </div>
       {result.loading ? <Loading /> : result.error ? <ErrorState text={result.error} onRetry={result.reload} /> :
         !result.data?.length ? <p className="px-4 text-sm text-muted">Похожих треков не найдено.</p> :
-        <ul>{result.data.map(t => <li key={t.ref}><TrackRow track={t} queue={result.data} showAlbum link={false} fullOnly /></li>)}</ul>}
+        <DiscoveryList tracks={result.data} />}
     </section>
   );
 }

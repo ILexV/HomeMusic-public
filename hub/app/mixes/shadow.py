@@ -22,6 +22,7 @@ def _without_sound(inputs: build.ReplayInputs, profile: Profile, cfg):
     for entry in inputs.candidates:
         c = copy(entry.candidate)
         c.sim, c.familiar, c.novelty = None, False, None
+        c.direction = c.direction_weights = c.inspiration = c.likeness = None
         reason = entry.restriction or build.keep_reason(c, profile, cfg)
         contributions = None
         if reason is None:
@@ -42,12 +43,15 @@ def _without_sound(inputs: build.ReplayInputs, profile: Profile, cfg):
     return rows, pool
 
 
-def _selection(pool, weights, profile, scores, vectors, cfg, mode, source, known_artist_share):
+def _selection(pool, weights, profile, scores, vectors, cfg, mode, source, known_artist_share, *, live_audio=None):
     considered = set()
     for i, (c, multiplier, _) in enumerate(pool):
         if i < build.EMBED_CANDIDATES:
             considered.add(c.key)
             c.sim = scores.get(c.key)
+            if live_audio and (original := live_audio.get(c.track.ref)):
+                c.direction, c.direction_weights = original.direction, original.direction_weights
+                c.inspiration, c.likeness = original.inspiration, original.likeness
         else:
             c.sim = None
         build.apply_score(c, weights, profile, multiplier)
@@ -84,7 +88,9 @@ def compare(snapshot: TasteSnapshot, inputs: build.ReplayInputs, profiles: dict[
             live = model == active_model
             selections[model] = _selection(pool, inputs.weights, profile, scores if live else {},
                                            inputs.vectors if live else {}, cfg, mode,
-                                           "live_build" if live else "no_alternate_audio", inputs.known_artist_share)
+                                           "live_build" if live else "no_alternate_audio", inputs.known_artist_share,
+                                           live_audio={e.candidate.track.ref: e.candidate for e in inputs.candidates}
+                                           if live else None)
         summaries[model] = {
             "local_profile_seeds": [t.key for t in profile.seeds(min(cfg.seeds, 8))],
             "eligible_seeds": [t.key for t in profile.active_seed_pool()][:100] if model == "v2" else None,

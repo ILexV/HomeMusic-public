@@ -5,12 +5,14 @@ additionally requires an owned, already-handed-out decision matching the track.
 Completion/skip/repeat rates divide by terminal finish/skip attempts, never errors,
 interruptions, offers or unfinished starts. New-like rate divides by eligible new
 plays. Learning uses 90 days, >=20 effective samples/source and a 40-sample neutral prior.
+Directions with >=10 effective samples adjust only the residual vs that source's account rate.
 """
 from __future__ import annotations
 
+import asyncio
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from math import fsum
 from sys import float_info
@@ -21,15 +23,26 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import engine, session_scope
-from app.insights.launches import Aliases, NOT_USER, test_traffic
+from app.insights.launches import NOT_USER, Aliases, test_traffic
 from app.mixes.taste_snapshot import PLAYBACK_KINDS, TasteEvent, playback_attempts
 from app.models import Mix, MixItem, PlayEvent, SmartItem, SmartSession, WaveItem, WaveSession, utcnow
 
 LEARNING_DAYS = 90
 MIN_SAMPLES = 20
+MIN_DIRECTION_SAMPLES = 10
 ADAPTATION_TTL_S = 60
 ADAPTATION_CACHE_MAX = 256
-_adaptation_cache: OrderedDict[tuple[Any, int], tuple[float, dict[str, float]]] = OrderedDict()
+
+
+@dataclass
+class _Adaptation:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    expires: float = 0.
+    sources: dict[str, float] = field(default_factory=dict)
+    directions: dict[str, dict[str, float]] = field(default_factory=dict)
+
+
+_adaptation_cache: OrderedDict[tuple[Any, int], _Adaptation] = OrderedDict()
 # Discover uses 14-day mature outcomes, so a few hours of staleness are preferable to
 # re-folding the account's complete discovery history on each Wave batch.
 DISCOVERY_TTL_S = 6 * 60 * 60
@@ -76,6 +89,9 @@ def explain_candidate(c) -> list[str]:
     }
     reasons = [source_reasons.get(g, f"{source_title(g)}: вклад в оценку {value:.2f}") for g, value in
                sorted(contributions.items(), key=lambda x: (-x[1], x[0])) if value > 0]
+    inspiration = parts.get("inspiration")
+    if isinstance(inspiration, str) and inspiration.strip():
+        reasons.append(f"В основе подбора — «{inspiration}»")
     if (parts.get("sound") or 0) > 0 and c.sim is not None:
         reasons.append("Звуковая модель отметила близость к вашему вкусу")
     if (parts.get("playlist_sound") or 0) > 0 and parts.get("playlist_similarity") is not None:
@@ -86,6 +102,8 @@ def explain_candidate(c) -> list[str]:
         reasons.append("Новый трек знакомого исполнителя по вашему профилю на момент выбора")
     elif c.novelty == "new_artist":
         reasons.append("Новый для вашего профиля исполнитель на момент выбора")
+    if (parts.get("fatigue") or 0) > 0:
+        reasons.append("Приоритет снижен, чтобы музыка не повторялась слишком часто")
     if parts.get("temporary_multiplier", 1) < 1:
         reasons.append("Приоритет исполнителя временно снижен по вашей просьбе")
     return reasons
@@ -96,9 +114,12 @@ def stored_reasons(data: dict | None) -> list[str]:
     return [x for x in value if isinstance(x, str)] if isinstance(value, list) else []
 
 
-def _source_credit(decision: Decision) -> tuple[dict[str, float], bool]:
+def _source_credit(decision: Decision) -> tuple[dict[str, float], bool, str | None]:
     snapshot = decision.decision_json
     parts = snapshot.get("score_parts") if isinstance(snapshot, dict) else None
+    direction = parts.get("direction") if isinstance(parts, dict) else None
+    if not isinstance(direction, str) or not direction.strip():
+        direction = None
     raw = parts.get("generator_contributions") if isinstance(parts, dict) else None
     if isinstance(raw, dict):
         positives = {k: v for k, v in raw.items() if isinstance(k, str) and k.strip() and
@@ -111,8 +132,8 @@ def _source_credit(decision: Decision) -> tuple[dict[str, float], bool]:
             total = fsum(positives.values())
             for name in positives:
                 positives[name] /= total
-            return positives, False
-    return ({decision.generator: 1.0}, True) if decision.generator else ({}, False)
+            return positives, False, direction
+    return ({decision.generator: 1.0}, True, direction) if decision.generator else ({}, False, None)
 
 
 def source_shares(decision: Decision) -> dict[str, float]:
@@ -135,11 +156,28 @@ def learned_factor(samples: float, completed: float, early_skips: float) -> floa
     return max(.75, min(1.25, 1 + .25 * (completed - early_skips) / (samples + 40)))
 
 
-def _source_report(counts: dict[Decision, Counter]) -> list[dict]:
+def _direction_report(direction: str, source: dict, fractions: list[tuple[float, Counter]]) -> dict:
+    n = fsum(share * counts["eligible_plays"] for share, counts in fractions)
+    completed = fsum(share * counts["completed"] for share, counts in fractions)
+    early = fsum(share * counts["early_skips"] for share, counts in fractions)
+    total = source["effective_learning_samples"]
+    multiplier = 1.
+    if n >= MIN_DIRECTION_SAMPLES and total >= MIN_SAMPLES:
+        # Global adaptation already rewards this generator. Shrink only the local
+        # departure from its account-wide signal, so a sole direction adds nothing.
+        baseline = (source["effective_completed"] - source["effective_early_skips"]) / total
+        residual = (completed - early) / n - baseline
+        multiplier = max(.85, min(1.15, 1 + .15 * residual * n / (n + 20)))
+    return dict(direction=direction, id=source["id"], effective_learning_samples=n,
+                effective_completed=completed, effective_early_skips=early, multiplier=multiplier)
+
+
+def _source_report(counts: dict[Decision, Counter], *, learning: bool) -> tuple[list[dict], list[dict]]:
     sources = {}
     fractions: dict[str, list[tuple[float, Counter]]] = defaultdict(list)
+    directions: dict[tuple[str, str], list[tuple[float, Counter]]] = defaultdict(list)
     for decision, outcomes in counts.items():
-        shares, fallback = _source_credit(decision)
+        shares, fallback, direction = _source_credit(decision)
         leader = decision.generator
         if leader:
             if leader not in sources:
@@ -152,7 +190,10 @@ def _source_report(counts: dict[Decision, Counter]) -> list[dict]:
         for name, share in shares.items():
             if name not in sources:
                 sources[name] = _empty_source(name)
-            fractions[name].append((share, outcomes))
+            credit = (share, outcomes)
+            fractions[name].append(credit)
+            if learning and direction and outcomes["eligible_plays"] and share > 0:
+                directions[direction, name].append(credit)
     for name, source in sources.items():
         for metric in ("attempts", "eligible_plays", "completed", "early_skips", "playback_errors", "new_track_likes"):
             # Sum the weighted per-decision tallies accurately even at the strict learning threshold.
@@ -161,7 +202,9 @@ def _source_report(counts: dict[Decision, Counter]) -> list[dict]:
         source["multiplier"] = learned_factor(n, source["effective_completed"], source["effective_early_skips"])
         source["winner_only_multiplier"] = learned_factor(source["learning_samples"], source["completed"],
                                                          source["early_skips"])
-    return sorted(sources.values(), key=lambda x: x["id"])
+    rows = [_direction_report(direction, sources[name], directions[direction, name])
+            for direction, name in sorted(directions)]
+    return sorted(sources.values(), key=lambda x: x["id"]), rows
 
 
 def summarize(user_id: int, events: list[PlayEvent], decisions: list[Decision], *, days: int,
@@ -253,17 +296,19 @@ def summarize(user_id: int, events: list[PlayEvent], decisions: list[Decision], 
                 result["new_track_likes"] += 1
                 counts[decision]["new_track_likes"] += 1
     eligible = result["eligible_plays"]
+    sources, directions = _source_report(counts, learning=days == LEARNING_DAYS)
     result.update(completion_rate=result["completed"] / eligible if eligible else None,
                   early_skip_rate=result["early_skips"] / eligible if eligible else None,
                   repeat_rate=result["repeats"] / eligible if eligible else None,
                   new_track_like_rate=result["new_track_likes"] / result["new_track_plays"]
                   if result["new_track_plays"] else None,
-                  sources=_source_report(counts), limitations=[
+                  sources=sources, directions=directions, limitations=[
                       "Только попытки с явным контекстом mix/wave/smart; предложения без запуска не считаются.",
                       "Доли дослушиваний, ранних пропусков и повторов: от завершённых/пропущенных попыток; ошибки, прерывания и незавершённые запуски исключены.",
                       "Новые треки: незнакомые по сохранённому решению; доля лайков — от их допустимых прослушиваний (лайк в течение суток).",
                       "Повтор — повторное допустимое прослушивание трека внутри выбранного периода.",
                       "Обучение: 90 дней, минимум 20 эффективных исходов. Один исход делится пропорционально сохранённым положительным вкладам.",
+                      "Поправка по направлению: от 10 эффективных исходов в нём и 20 у источника за 90 дней. Сравниваем источник с его результатом по всему аккаунту. Без сохранённого направления действует только общий вес.",
                       "Без положительных вкладов используется только записанный источник-лидер (fallback_attempts); его целые счётчики и winner_only_multiplier доступны для сравнения.",
                   ])
     for cohort in cohorts.values():
@@ -318,9 +363,10 @@ async def load_data(s: AsyncSession, user_id: int, now: datetime, days: int):
 
 def with_learning_window(result: dict, events: list[PlayEvent], decisions: list[Decision],
                          *, user_id: int, now: datetime, configured_sources: Iterable[str] = ()) -> None:
-    """Keep displayed outcomes in the report window; both weight models always learn over 90 days."""
+    """Keep displayed outcomes in the report window; all weight models learn over 90 days."""
     learned = result if result["days"] == LEARNING_DAYS else summarize(
         user_id, events, decisions, days=LEARNING_DAYS, now=now)
+    result["directions"] = learned["directions"]
     by_source = {x["id"]: x for x in result["sources"]}
     for name in configured_sources:
         if name not in by_source:
@@ -331,9 +377,9 @@ def with_learning_window(result: dict, events: list[PlayEvent], decisions: list[
             by_source[name] = _empty_source(name)
     for name, row in by_source.items():
         learned_row = history.get(name)
-        for field, neutral in (("learning_samples", 0), ("effective_learning_samples", 0.),
-                               ("multiplier", 1.), ("winner_only_multiplier", 1.)):
-            row[field] = learned_row[field] if learned_row else neutral
+        for metric, neutral in (("learning_samples", 0), ("effective_learning_samples", 0.),
+                                ("multiplier", 1.), ("winner_only_multiplier", 1.)):
+            row[metric] = learned_row[metric] if learned_row else neutral
     result["sources"] = sorted(by_source.values(), key=lambda x: x["id"])
 
 
@@ -406,20 +452,43 @@ async def discovery_share(user_id: int) -> float | None:
     return share
 
 
-async def adapted_weights(user_id: int, base: dict[str, float]) -> dict[str, float]:
+async def _adaptation(user_id: int) -> _Adaptation:
+    """Share one history read and attribution pass across concurrent ranking paths."""
     key = (engine(), user_id)
     cached = _adaptation_cache.get(key)
-    if cached is not None and cached[0] > monotonic():
-        _adaptation_cache.move_to_end(key)
-        factors = cached[1]
+    if cached is None:
+        cached = _adaptation_cache[key] = _Adaptation()
+        while len(_adaptation_cache) > ADAPTATION_CACHE_MAX:
+            _adaptation_cache.popitem(last=False)
     else:
+        _adaptation_cache.move_to_end(key)
+    async with cached.lock:
+        if cached.expires > monotonic():
+            return cached
         now = utcnow()
         async with session_scope() as s:
             events, decisions = await load_data(s, user_id, now, LEARNING_DAYS)
         report = summarize(user_id, events, decisions, days=LEARNING_DAYS, now=now)
-        factors = {x["id"]: x["multiplier"] for x in report["sources"]}
-        _adaptation_cache[key] = (monotonic() + ADAPTATION_TTL_S, factors)
-        _adaptation_cache.move_to_end(key)
-        while len(_adaptation_cache) > ADAPTATION_CACHE_MAX:
-            _adaptation_cache.popitem(last=False)
+        cached.sources.clear()
+        cached.directions.clear()
+        for row in report["sources"]:
+            if row["multiplier"] != 1.:
+                cached.sources[row["id"]] = row["multiplier"]
+        for row in report["directions"]:
+            if row["multiplier"] != 1.:
+                cached.directions.setdefault(row["direction"], {})[row["id"]] = row["multiplier"]
+        cached.expires = monotonic() + ADAPTATION_TTL_S
+        return cached
+
+
+async def adapted_weights(user_id: int, base: dict[str, float]) -> dict[str, float]:
+    factors = (await _adaptation(user_id)).sources
     return {name: weight * factors.get(name, 1.0) for name, weight in base.items()}
+
+
+async def directional_weights(user_id: int, directions: set[str]) -> dict[str, dict[str, float]]:
+    """Sparse direction → source → factor on top of adapted_weights; missing means 1."""
+    if not directions:
+        return {}
+    factors = (await _adaptation(user_id)).directions
+    return {key: factors[key].copy() for key in directions if key in factors}

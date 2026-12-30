@@ -350,7 +350,7 @@ export function embedderLabel(state: unknown): string {
 /** Why the mix build dropped candidates (`funnel.rejected`). */
 export const rejectLabel = codeLabel({
   disliked: '👎', version: 'версии (live, ремиксы…)', duration: 'длительность', recent: 'давно/недавно звучали',
-  negative_score: 'отрицательная оценка',
+  negative_score: 'отрицательная оценка', known: 'уже знакомые',
 });
 
 /** A mix song's clean-up verdict after the mix closed. */

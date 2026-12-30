@@ -191,6 +191,7 @@ pub fn mix_rows(mix: &MixSnapshot) -> Vec<Row> {
                 ("normal", "Обычный"),
                 ("favorites", "Любимое"),
                 ("discover", "Незнакомое"),
+                ("exact", "Точно в мой вкус"),
             ] {
                 rows.push(Row {
                     kind: "mode",
@@ -316,6 +317,7 @@ fn mode_hint(mode: &str) -> &'static str {
     match mode {
         "favorites" => "В основном то, что вы любите: 80 % знакомого",
         "discover" => "Почти всё новое: 90 % песен, которых вы не слышали",
+        "exact" => "Только незнакомые песни, близкие к понравившимся",
         _ => "40 % знакомого и 60 % нового",
     }
 }
@@ -494,6 +496,23 @@ mod tests {
         assert_eq!(songs_label(2), "2 песни");
         assert_eq!(songs_label(5), "5 песен");
         assert_eq!(songs_label(11), "11 песен");
+    }
+
+    #[test]
+    fn exact_setting_does_not_relabel_the_previous_mix_as_unheard() {
+        let mix = MixSnapshot {
+            phase: MixPhase::Ready,
+            mode: "exact".into(),
+            mix_mode: "favorites".into(),
+            title: "Мой вечер".into(),
+            description: "Любимое".into(),
+            ..MixSnapshot::default()
+        };
+        let rows = mix_rows(&mix);
+        let active = rows.iter().find(|r| r.kind == "mode" && r.accent).unwrap();
+        assert_eq!(active.key, "exact");
+        assert!(active.detail.contains("Только незнакомые"));
+        assert!(mix_card(&mix).1.starts_with("Любимое"));
     }
 
     #[test]
