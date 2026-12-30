@@ -57,7 +57,17 @@ pub struct StreamDetails {
     pub codec: String,
     pub bitrate_kbps: Option<u32>,
     pub sample_rate: Option<u32>,
+    pub high_resolution: bool,
     pub channels: Option<String>,
+}
+
+// The decoded stream before output resampling. A high rate alone is not proof of Hi-Res.
+fn high_resolution(codec: &str, rate: Option<u32>, sample_format: impl FnOnce() -> String) -> bool {
+    rate.is_some_and(|rate| rate >= 88_200) && match codec {
+        "flac" | "alac" => matches!(sample_format().as_str(), "s32" | "s32p"),
+        "pcm_s24le" | "pcm_s24be" | "pcm_s32le" | "pcm_s32be" | "pcm_f32le" | "pcm_f32be" => true,
+        _ => false,
+    }
 }
 
 struct Prepared {
@@ -305,10 +315,15 @@ impl Player {
 
     pub fn stream_details(&self) -> StreamDetails {
         let Some(mpv) = self.mpv.as_ref().filter(|_| !self.is_idle() && self.phase != PlaybackPhase::Loading) else { return StreamDetails::default(); };
+        let codec = mpv.get_property::<String>("audio-codec-name").unwrap_or_default();
+        let sample_rate = prop_f64(mpv, "audio-params/samplerate").filter(|rate| *rate > 0.0).map(|rate| rate as u32);
+        let high_resolution = high_resolution(&codec, sample_rate, ||
+            mpv.get_property("audio-params/format").unwrap_or_default());
+        let bitrate_kbps = prop_f64(mpv, "audio-bitrate").filter(|rate| *rate > 0.0)
+            .or_else(|| prop_f64(mpv, "current-tracks/audio/demux-bitrate"))
+            .map(|rate| (rate / 1000.0).round() as u32).filter(|rate| *rate > 0);
         StreamDetails {
-            codec: mpv.get_property("audio-codec-name").unwrap_or_default(),
-            bitrate_kbps: prop_f64(mpv, "audio-bitrate").map(|v| (v / 1000.0).round() as u32),
-            sample_rate: prop_f64(mpv, "audio-params/samplerate").map(|v| v as u32),
+            codec, bitrate_kbps, sample_rate, high_resolution,
             channels: mpv.get_property::<String>("audio-params/hr-channels").ok(),
         }
     }
@@ -1804,6 +1819,18 @@ mod tests {
     }
 
     #[test]
+    fn hi_res_requires_wide_lossless_audio_at_high_source_rate() {
+        assert!(high_resolution("flac", Some(96_000), || "s32".into()));
+        assert!(high_resolution("alac", Some(88_200), || "s32p".into()));
+        assert!(high_resolution("pcm_s24le", Some(192_000), String::new));
+        assert!(!high_resolution("flac", Some(96_000), || "s16".into()));
+        assert!(!high_resolution("flac", Some(96_000), String::new));
+        assert!(!high_resolution("flac", Some(48_000), || "s32".into()));
+        assert!(!high_resolution("mp3", Some(96_000), || "s32".into()));
+        assert!(!high_resolution("pcm_s24le", None, String::new));
+    }
+
+    #[test]
     fn library_formats_report_duration() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata");
         for name in ["tone.mp3", "tone.opus", "tone.m4a"] {
@@ -1813,6 +1840,10 @@ mod tests {
                 .load(&path.to_string_lossy())
                 .unwrap_or_else(|err| panic!("{name}: {err}"));
             let state = wait_until(&mut player, |state| state.duration_s > 1.0 && state.playing);
+            let info = player.stream_details();
+            let expected = match name { "tone.mp3" => "mp3", "tone.opus" => "opus", _ => "aac" };
+            assert!(info.codec.starts_with(expected), "{name}: {}", info.codec);
+            assert!(!info.high_resolution);
             assert!(
                 state.duration_s < 2.2,
                 "{name} duration {}",
@@ -2120,6 +2151,8 @@ mod tests {
         let loading = player.snapshot();
         assert_eq!(loading.phase, PlaybackPhase::Loading);
         assert!(!loading.resolving_source);
+        assert!(player.stream_details().codec.is_empty());
+        assert!(player.stream_details().bitrate_kbps.is_none());
         assert_eq!(loading.position_s, 0.0);
         assert_eq!(loading.duration_s, 0.0);
         assert!(!loading.seekable);

@@ -66,7 +66,7 @@ impl Dock {
             self.settled.set(None);
             return;
         }
-        let hide = ui.global::<Theme>().get_look().auto_hide && !ui.get_ultra_hover();
+        let hide = ui.global::<Theme>().get_look().auto_hide && !ui.get_ultra_hover() && ui.get_ultra_action() == 0;
         if ui.get_tucked() {
             if !hide { self.wake(ui); }
             return;

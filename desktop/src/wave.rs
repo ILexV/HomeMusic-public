@@ -476,8 +476,14 @@ mod tests {
             let position = slint::LogicalPosition::new(((left + right) / 2) as f32, ((top + bottom) / 2) as f32);
             ui.window().dispatch_event(WindowEvent::PointerMoved { position });
             let hover = ui.window().take_snapshot().unwrap();
-            assert!(playing.iter().any(|&i| hover.as_slice()[i as usize] != rendered.as_slice()[i as usize]),
-                "hover did not reach the wave in {mode:?}");
+            let cursor = position.x as u32;
+            let changed_above = (top.saturating_sub(54)..top).flat_map(|y| {
+                (cursor.saturating_sub(65)..(cursor + 65).min(width)).map(move |x| (y * width + x) as usize)
+            }).filter(|&i| hover.as_slice()[i] != rendered.as_slice()[i]).count();
+            assert!(changed_above > 100, "no preview above the wave in {mode:?}");
+            assert!(playing.iter().all(|&i| (i % width).abs_diff(cursor) <= 1
+                || hover.as_slice()[i as usize] == rendered.as_slice()[i as usize]),
+                "preview obscured the seek target in {mode:?}");
             let button = PointerEventButton::Left;
             seek.set(0.0);
             ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });

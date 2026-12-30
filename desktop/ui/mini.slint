@@ -1,3 +1,4 @@
+import { NowPlayingAudio, QualityBadge, TrackTitle } from "theme.slint";
 import { NowPlayingArt, StereoLevels, VisualizationMode, Glyph, PlaybackActions, PlaybackStatus, SeekBar, Theme, TransportButton, VolumeBar } from "theme.slint";
 
 export component Mini inherits Rectangle {
@@ -69,15 +70,8 @@ export component Mini inherits Rectangle {
                 HorizontalLayout {
                     height: 18px;
                     spacing: 8px;
-                    Text {
-                        text: root.track-title;
-                        color: Theme.text;
-                        font-size: 13px;
-                        font-weight: 600;
-                        overflow: elide;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                    }
+                    cross-axis-alignment: center;
+                    TrackTitle { text: root.track-title; size: 13px; height: 18px; }
                     if root.track-artist != "" && !root.playback-busy && !root.playback-error : Text {
                         text: root.track-artist;
                         color: Theme.muted;
@@ -86,6 +80,7 @@ export component Mini inherits Rectangle {
                         vertical-alignment: center;
                         max-width: 120px;
                     }
+                    if root.playback-message == "" && NowPlayingAudio.label != "" : QualityBadge { }
                     if root.playback-message != "" : PlaybackStatus {
                         message: root.playback-message;
                         busy: root.playback-busy;
@@ -106,6 +101,7 @@ export component Mini inherits Rectangle {
                     SeekBar {
                         width: 100%;
                         bar-height: parent.height;
+                        compact-preview: true;
                         playing: root.playing && !root.playback-busy;
                         position: root.position;
                         duration: root.duration;

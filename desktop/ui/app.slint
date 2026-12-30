@@ -5,6 +5,7 @@ import { Ultra } from "ultra.slint";
 export { FloatingLyrics } from "lyrics.slint";
 import { ArtFade, Equalizer, ModeSwitch, NowPlayingArt, StereoLevels, Theme, TitleButton, VisualizationMode } from "theme.slint";
 export { VisualizationMode, Theme }
+export { NowPlayingAudio } from "theme.slint";
 export { Appearance } from "theme.slint";
 export { TrackNotice } from "track-notice.slint";
 export { ListeningHistory, HistoryRow } from "history.slint";
@@ -51,6 +52,9 @@ export component AppWindow inherits Window {
     out property <bool> compact: root.mode == Mode.mini || root.mode == Mode.ultra;
     in property <bool> tucked;
     in property <bool> ultra-hover;
+    out property <int> ultra-action;
+    changed ultra-hover => { root.ultra-action = 0; }
+    changed mode => { root.ultra-action = 0; }
     callback wake-ultra();
     always-on-top: root.compact && !root.music-mode && !root.settings-focused;
     resize-border-width: root.music-mode || root.mode == Mode.ultra ? 0px : 6px;
@@ -94,7 +98,7 @@ export component AppWindow inherits Window {
     callback toggle-music();
     callback refresh-art();
     changed cover => { root.refresh-art(); }
-    changed music-mode => { keys.focus(); }
+    changed music-mode => { root.ultra-action = 0; keys.focus(); }
     in-out property <VisualizationMode> visualizer-mode: VisualizationMode.cover;
     in-out property <[float]> spectrum-levels: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     in-out property <[float]> scope-samples;
@@ -230,9 +234,22 @@ export component AppWindow inherits Window {
 
     function player-key(event: KeyEvent) -> EventResult {
         if root.tucked { root.wake-ultra(); }
-        if !root.music-mode && event.text == Key.Escape && root.mode == Mode.ultra {
-            root.set-mode(0);
-            return accept;
+        if !root.music-mode && root.mode == Mode.ultra {
+            if event.text == Key.Tab {
+                if !event.repeat { root.ultra-action = mod(root.ultra-action + (event.modifiers.shift ? 2 : 1), 3); }
+                return accept;
+            }
+            if event.text == Key.Escape || (root.ultra-action != 0 && event.text == Key.Return) {
+                if !event.repeat {
+                    if event.text == Key.Return && root.ultra-action == 2 {
+                        root.ultra-action = 0;
+                        root.minimize();
+                    } else {
+                        root.set-mode(0);
+                    }
+                }
+                return accept;
+            }
         }
         if !root.music-mode && event.modifiers.control && (event.text == "u" || event.text == "U") {
             if !event.repeat { root.set-mode(root.mode == Mode.ultra ? 0 : 3); }
@@ -359,6 +376,7 @@ export component AppWindow inherits Window {
         width: 100%;
         height: 100%;
 
+        changed has-focus => { if !self.has-focus { root.ultra-action = 0; } }
         key-pressed(event) => { return root.player-key(event); }
 
         Rectangle {
@@ -381,6 +399,8 @@ export component AppWindow inherits Window {
                 background: @linear-gradient(125deg, transparent, Theme.bg.with-alpha(52%));
             }
             if root.mode == Mode.ultra && !root.tucked : Ultra {
+                hovered: root.ultra-hover;
+                keyboard-action: root.ultra-action;
                 cover: root.cover; track-title: root.track-title; artist: root.track-artist;
                 message: root.playback-message; playing: root.playing; liked: root.liked;
                 position: root.position; duration: root.duration; volume: root.volume;

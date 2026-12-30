@@ -1,4 +1,4 @@
-import { ActionButton, ArtFade, SeekBar, Theme, TitleButton, TransportButton } from "theme.slint";
+import { ActionButton, ArtFade, NowPlayingAudio, SeekBar, Theme, TitleButton, TrackTitle, TransportButton } from "theme.slint";
 
 export component Ultra inherits Rectangle {
     in property <image> cover;
@@ -8,6 +8,9 @@ export component Ultra inherits Rectangle {
     in property <bool> playing;
     in property <bool> liked;
     in property <bool> seek-enabled;
+    in property <bool> hovered;
+    in property <int> keyboard-action;
+    private property <bool> show-actions: root.hovered || root.keyboard-action != 0;
     in property <float> volume;
     in property <float> position;
     in property <float> duration;
@@ -26,12 +29,16 @@ export component Ultra inherits Rectangle {
 
     WindowMoveArea {
         x: 7px; y: (parent.height - 50px) / 2;
-        width: parent.width - 188px; height: 50px;
-        ArtFade { x: 0px; width: 50px; height: 50px; source: root.cover; mark: 26px; }
-        Text {
+        width: controls.x - self.x - 5px; height: 50px;
+        ArtFade {
+            x: 0px; width: 50px; height: 50px; source: root.cover; mark: 26px; glow: true;
+            if NowPlayingAudio.label != "" : Rectangle {
+                Tooltip { text: @markdown("\{NowPlayingAudio.details}"); }
+            }
+        }
+        TrackTitle {
             x: 59px; width: parent.width - self.x; y: 0px; height: 20px;
-            text: root.track-title; color: Theme.text;
-            font-size: 13px; font-weight: 600; overflow: elide; vertical-alignment: center;
+            text: root.track-title; size: 13px;
         }
         Text {
             x: 59px; width: parent.width - self.x; y: 20px; height: 16px;
@@ -41,8 +48,8 @@ export component Ultra inherits Rectangle {
             font-size: 11px; overflow: elide; vertical-alignment: center;
         }
     }
-    HorizontalLayout {
-        x: parent.width - 176px; width: 170px; y: 4px; height: 42px;
+    controls := HorizontalLayout {
+        x: parent.width - self.width - 6px; width: root.show-actions ? 170px : 142px; y: 3px; height: 44px;
         spacing: 2px; cross-axis-alignment: center;
         TransportButton { kind: "prev"; clicked => { root.prev(); } }
         TransportButton { kind: root.playing ? "pause" : "play"; primary: true; clicked => { root.play-pause(); } }
@@ -52,9 +59,21 @@ export component Ultra inherits Rectangle {
             tip: root.liked ? "Убрать лайк" : "Поставить лайк";
             clicked => { root.toggle-like(); }
         }
-        VerticalLayout {
-            TitleButton { icon: "fullscreen"; tip: "Вернуть мини-плеер (Esc)"; clicked => { root.expand(); } }
-            TitleButton { glyph: "–"; tip: "Свернуть в трей"; clicked => { root.minimize(); } }
+        if root.show-actions : VerticalLayout {
+            TitleButton {
+                icon: "fullscreen"; tip: "Вернуть мини-плеер (Esc)";
+                accessible-role: button; accessible-label: self.tip;
+                accessible-action-default => { root.expand(); }
+                border-color: Theme.orange; border-width: root.keyboard-action == 1 ? 1px : 0px;
+                clicked => { root.expand(); }
+            }
+            TitleButton {
+                glyph: "–"; tip: "Свернуть в трей";
+                accessible-role: button; accessible-label: self.tip;
+                accessible-action-default => { root.minimize(); }
+                border-color: Theme.orange; border-width: root.keyboard-action == 2 ? 1px : 0px;
+                clicked => { root.minimize(); }
+            }
         }
     }
     SeekBar {

@@ -436,7 +436,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let _queue_modes = queue_modes::bind(&feature_context, &tools);
     bind_queue_artwork(&ui, &hub_state);
     *hub_state.modes.borrow_mut() = Rc::downgrade(&_queue_modes);
-    let _stream_details = stream_details::bind(&feature_context, &tools);
+    let stream_details = stream_details::bind(&feature_context, &tools);
     let _offline = offline::bind(&feature_context, &tools);
     let _lyrics = lyrics::bind(&feature_context, &tools);
     let _smart_playlists = smart_playlists::bind(&feature_context, &tools);
@@ -1297,6 +1297,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let mut mini_pin = mini_pin::MiniPin::default();
     #[cfg(windows)]
     let mut glass_window = None;
+    #[cfg(windows)]
+    let mut stripped_caption = None;
     timer.start(
         slint::TimerMode::Repeated,
         Duration::from_millis(200),
@@ -1307,6 +1309,13 @@ fn main() -> Result<(), slint::PlatformError> {
                 if glass_window != hwnd {
                     glass_window = hwnd;
                     ui.set_glass(hwnd.is_some_and(enable_acrylic));
+                }
+                if let Some(hwnd) = hwnd.filter(|_| !ui.get_music_mode()) {
+                    let ultra = ui.get_mode() == Mode::Ultra;
+                    if ultra || stripped_caption == Some(hwnd) {
+                        sync_ultra_caption(hwnd, ultra);
+                        stripped_caption = ultra.then_some(hwnd);
+                    }
                 }
                 mini_pin.sync(hwnd, ui.get_compact() && !ui.get_music_mode(), mini_pin::explorer::set_pinned);
                 if let Some(hwnd) = hwnd.filter(|_| !windows_media_tried) {
@@ -1329,6 +1338,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             }
             playback_flow.tick(&playback_context);
+            stream_details.tick();
             if let Some(ui) = ui_tick.upgrade() {
                 hub_tick.ultra.tick(&ui);
                 if ui.get_compact() {
@@ -1601,6 +1611,29 @@ fn window_hwnd(ui: &AppWindow) -> Option<isize> {
     match raw.as_raw() {
         raw_window_handle::RawWindowHandle::Win32(win) => Some(win.hwnd.get()),
         _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn sync_ultra_caption(hwnd: isize, ultra: bool) {
+    use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::{
+        GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_STYLE, WS_CAPTION,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    }};
+
+    // Winit hides the title bar via WM_NCCALCSIZE but keeps WS_CAPTION for Snap.
+    // DWM can still paint its buttons through the acrylic strip. Winit rewrites
+    // the style on topmost/fullscreen changes, so only flush actual changes.
+    let hwnd = hwnd as HWND;
+    // SAFETY: the visible player owns this HWND on the UI thread.
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let next = if ultra { style & !WS_CAPTION } else { style | WS_CAPTION };
+        if style != next {
+            SetWindowLongW(hwnd, GWL_STYLE, next as i32);
+            SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+        }
     }
 }
 

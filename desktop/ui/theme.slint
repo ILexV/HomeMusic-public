@@ -44,6 +44,69 @@ export global Theme {
     out property <color> dim: light ? #586370 : #9a9a9a;
 }
 
+// Populated only for the player window, independently of the source lookup.
+export global NowPlayingAudio {
+    in-out property <string> label;
+    in-out property <string> details;
+}
+
+export component QualityBadge inherits Rectangle {
+    height: 16px;
+    width: caption.preferred-width + 12px;
+    border-radius: 4px;
+    background: Theme.orange.with-alpha(12%);
+    border-width: 1px;
+    border-color: Theme.orange.with-alpha(30%);
+    accessible-role: text;
+    accessible-label: NowPlayingAudio.details;
+    caption := Text {
+        text: NowPlayingAudio.label;
+        font-size: 10px;
+        font-weight: 600;
+        color: Theme.orange;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    Tooltip { text: @markdown("\{NowPlayingAudio.details}"); }
+}
+
+export component TrackTitle inherits Rectangle {
+    in property <string> text;
+    in property <length> size;
+    in property <bool> centered;
+    horizontal-stretch: 1;
+    min-width: 0px;
+    clip: true;
+    private property <length> overflow-width: max(0px, label.preferred-width - root.width);
+    private property <bool> moving: root.width > 0px && root.overflow-width > 0px && Theme.motion > 0;
+    private property <duration> started;
+    init => { root.started = animation-tick(); }
+    changed text => { root.started = animation-tick(); }
+    changed width => { root.started = animation-tick(); }
+    changed moving => { root.started = animation-tick(); }
+
+    // Pause at each end before reversing. No frame clock for titles that fit.
+    private property <float> travel: root.moving
+        ? (animation-tick() - root.started) / (1s * Theme.motion) * 34 : 0;
+    private property <float> half-cycle: root.overflow-width / 1px + 51;
+    private property <float> phase: root.travel - floor(root.travel / (2 * root.half-cycle)) * 2 * root.half-cycle;
+    label := Text {
+        x: root.moving ? -clamp(min(root.phase - 51, 2 * root.half-cycle - root.phase) * 1px, 0px, root.overflow-width) : 0px;
+        width: root.moving ? self.preferred-width : root.width;
+        height: root.height;
+        text: root.text;
+        font-size: root.size;
+        font-weight: root.centered ? 700 : 600;
+        color: Theme.text;
+        vertical-alignment: center;
+        horizontal-alignment: root.centered && !root.moving ? center : left;
+        overflow: elide;
+    }
+    if root.overflow-width > 0px && !root.moving : Rectangle {
+        Tooltip { text: @markdown("\{root.text}"); }
+    }
+}
+
 export enum VisualizationMode {
     cover, stereo, spectrum, scope, waterfall, vectorscope, chroma, vinyl, analog-vu, circular-spectrum
 }
@@ -676,6 +739,7 @@ export component SeekBar inherits Rectangle {
     in property <string> wave-message;
     in property <bool> seek-enabled: false;
     in property <length> bar-height: 28px;
+    in property <bool> compact-preview;
     callback seek(float);
     height: root.bar-height;
     horizontal-stretch: 1;
@@ -778,9 +842,9 @@ export component SeekBar inherits Rectangle {
         Rectangle {
             property <length> mark-x: clamp(hover.cursor-x - self.x, 4px, self.width - 4px);
             x: clamp(hover.cursor-x - self.width / 2, 0px, parent.width - self.width);
-            y: min(0px, parent.height - self.height);
+            y: -self.height - (root.compact-preview ? 2px : 4px);
             width: min(parent.width, root.has-wave ? 132px : stamp.preferred-width + 12px);
-            height: root.has-wave ? max(40px, parent.height) : 18px;
+            height: root.has-wave ? (root.compact-preview ? 24px : 44px) : 18px;
             border-radius: 6px;
             border-width: 1px;
             border-color: Theme.orange.with-alpha(58%);
@@ -789,9 +853,9 @@ export component SeekBar inherits Rectangle {
             // Zoom time 4x around the pointer even when the lens hits an edge.
             if root.has-wave : WaveBars {
                 x: 4px;
-                y: 20px;
+                y: stamp.height;
                 width: parent.width - 8px;
-                height: parent.height - 24px;
+                height: parent.height - stamp.height - 2px;
                 wave: root.wave;
                 progress: root.progress;
                 span: self.width / (4 * root.width);
@@ -799,15 +863,15 @@ export component SeekBar inherits Rectangle {
             }
             if root.has-wave : Rectangle {
                 x: parent.mark-x;
-                y: 18px;
+                y: stamp.height;
                 width: 1px;
-                height: parent.height - 20px;
+                height: parent.height - stamp.height - 2px;
                 background: Theme.text;
             }
             stamp := Text {
                 y: 0px;
                 width: 100%;
-                height: 18px;
+                height: root.compact-preview ? 13px : 18px;
                 property <int> total: floor(root.pointer-ratio * root.duration);
                 property <int> seconds: mod(self.total, 60);
                 text: "\{floor(self.total / 60)}:\{self.seconds < 10 ? "0" : ""}\{self.seconds}";
@@ -1539,6 +1603,18 @@ component ArtLayer inherits Rectangle {
 export component ArtFade inherits Rectangle {
     in property <image> source;
     in property <length> mark;
+    in property <bool> glow;
+    // Soft edge also on the software renderer, which has no box shadows.
+    if root.glow && Theme.adaptive && Theme.look.preset != 1 && Theme.tint > 0 && root.source.width > 0 : Rectangle {
+        for i in 8 : Rectangle {
+            private property <length> spread: min(24px, root.width * 0.095) * (i + 1) / 8;
+            x: -self.spread; y: -self.spread;
+            width: parent.width + 2 * self.spread;
+            height: parent.height + 2 * self.spread;
+            border-radius: 5px + self.spread;
+            background: Theme.orange.with-alpha(Theme.tint * (8 - i) * (Theme.light ? 0.006 : 0.009));
+        }
+    }
     private property <image> first;
     private property <image> second;
     private property <bool> use-second;
@@ -1871,6 +1947,7 @@ export component NowPlayingArt inherits Rectangle {
 
     if root.visualizer-mode == VisualizationMode.cover : ArtFade {
         source: root.cover;
+        glow: true;
         mark: root.mark;
     }
     if root.draw-visualizer && root.visualizer-mode != VisualizationMode.cover : Rectangle {

@@ -2,6 +2,7 @@ import { Button } from "std-widgets.slint";
 import { GenreWavePicker } from "genre-wave.slint";
 import { AlbumMenu, TrackList } from "item-menus.slint";
 import { CatalogRow, CoverArt, NowPlayingArt, StereoLevels, VisualizationMode, EmptyNote, EqButton, Glyph, PlaybackActions, PlaybackStatus, ScrollPort, SearchField, SeekBar, Theme, TrackActions, TransportButton, VolumeBar } from "theme.slint";
+import { NowPlayingAudio, QualityBadge, TrackTitle } from "theme.slint";
 import { AlbumDetail } from "album.slint";
 import { QueueView } from "queue.slint";
 import { AlbumItem, AlbumSections, ArtistItem, CatalogHit, HomeRow, HomeSection, QueueItem } from "types.slint";
@@ -376,9 +377,14 @@ export component Large inherits Rectangle {
                         report-vectorscope-edge(edge) => { root.report-vectorscope-edge(edge); }
                         levels: root.levels;
                     }
-                    Text { height: 24px; text: root.track-title; color: Theme.text; font-size: 15px; font-weight: 600; overflow: elide; vertical-alignment: center; }
+                    TrackTitle { height: 24px; text: root.track-title; size: 15px; }
                     Text { height: 18px; text: root.track-artist; color: Theme.muted; font-size: 12px; overflow: elide; }
                     Text { height: 18px; text: root.track-album; color: Theme.muted; font-size: 12px; overflow: elide; }
+                    if NowPlayingAudio.label != "" : HorizontalLayout {
+                        height: 16px;
+                        alignment: start;
+                        QualityBadge { }
+                    }
                     HorizontalLayout {
                         height: 28px;
                         cross-axis-alignment: center;
@@ -689,9 +695,11 @@ export component Large inherits Rectangle {
         Rectangle {
             height: 80px;
             background: Theme.player-panel;
+            property <length> time-gap: 4px;
             HorizontalLayout {
                 padding-left: 16px;
                 padding-right: 16px;
+                padding-bottom: times.height + parent.time-gap;
                 spacing: 14px;
                 cross-axis-alignment: center;
                 HorizontalLayout {
@@ -703,21 +711,11 @@ export component Large inherits Rectangle {
                     TransportButton { kind: "stop"; clicked => { root.stop(); } }
                     TransportButton { kind: "next"; clicked => { root.next(); } }
                 }
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 4px;
-                    SeekBar {
-                        bar-height: 48px; position: root.position; duration: root.duration;
-                        playing: root.playing && !root.playback-busy;
-                        wave: root.wave; wave-message: root.wave-message;
-                        seek-enabled: root.seek-enabled; seek(ratio) => { root.seek(ratio); }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Text { text: root.time-label; color: Theme.muted; font-size: 11px; }
-                        PlaybackStatus { message: root.playback-message; busy: root.playback-busy; error: root.playback-error; }
-                        Text { text: root.duration-label; color: Theme.muted; font-size: 11px; }
-                    }
+                seek := SeekBar {
+                    bar-height: 48px; position: root.position; duration: root.duration;
+                    playing: root.playing && !root.playback-busy;
+                    wave: root.wave; wave-message: root.wave-message;
+                    seek-enabled: root.seek-enabled; seek(ratio) => { root.seek(ratio); }
                 }
                 PlaybackActions {
                     surface: Theme.bg;
@@ -736,6 +734,16 @@ export component Large inherits Rectangle {
                     Glyph { kind: "speaker"; tint: Theme.muted; }
                     VolumeBar { volume: root.volume; set-volume(value) => { root.set-volume(value); } }
                 }
+            }
+            times := HorizontalLayout {
+                x: seek.x;
+                y: seek.y + seek.height + parent.time-gap;
+                width: seek.width;
+                height: status.height;
+                spacing: 8px;
+                Text { text: root.time-label; color: Theme.muted; font-size: 11px; }
+                status := PlaybackStatus { message: root.playback-message; busy: root.playback-busy; error: root.playback-error; }
+                Text { text: root.duration-label; color: Theme.muted; font-size: 11px; }
             }
         }
     }

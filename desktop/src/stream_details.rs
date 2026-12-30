@@ -26,7 +26,7 @@ struct Reply {
 pub(crate) struct State {
     ctx: Context,
     tools: slint::Weak<crate::ToolsWindow>,
-    timer: slint::Timer,
+    last_poll: Cell<Option<Instant>>,
     token: Cell<Option<u64>>,
     revision: Cell<u64>,
     local: Cell<bool>,
@@ -42,7 +42,7 @@ pub(crate) struct State {
 pub(crate) fn bind(ctx: &Context, tools: &crate::ToolsWindow) -> Rc<State> {
     let (sender, receiver) = mpsc::sync_channel(1);
     let state = Rc::new(State {
-        ctx: ctx.clone(), tools: tools.as_weak(), timer: slint::Timer::default(),
+        ctx: ctx.clone(), tools: tools.as_weak(), last_poll: Cell::new(None),
         token: Cell::new(None), revision: Cell::new(0), pending: Cell::new(false), refreshed: Cell::new(None),
         local: Cell::new(false),
         full_only: Cell::new(false),
@@ -53,21 +53,26 @@ pub(crate) fn bind(ctx: &Context, tools: &crate::ToolsWindow) -> Rc<State> {
     tools.on_info_refresh(move || {
         if let Some(state) = weak.upgrade() { state.refreshed.set(None); }
     });
-    let weak = Rc::downgrade(&state);
-    state.timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
-        if let Some(state) = weak.upgrade() { state.tick(); }
-    });
     state.tick();
     state
 }
 
 impl State {
-    fn tick(&self) {
-        let Some(tools) = self.tools.upgrade() else { return; };
+    pub(crate) fn tick(&self) {
         let token = self.ctx.queue.borrow().current_token();
         let revision = self.ctx.hub.recording_revision.get();
         let changed = self.revision.replace(revision) != revision;
-        if self.token.replace(token) != token || changed {
+        let changed = self.token.replace(token) != token || changed;
+        // Follow gapless promotions immediately without polling libmpv five times per second.
+        if !changed && self.last_poll.get().is_some_and(|last| last.elapsed() < Duration::from_secs(1)) { return; }
+        self.last_poll.set(Some(Instant::now()));
+        let Some(tools) = self.tools.upgrade() else { return };
+        let Some(ui) = self.ctx.ui.upgrade() else { return };
+        let audio = ui.global::<crate::NowPlayingAudio>();
+        if changed {
+            audio.set_label(Default::default());
+            audio.set_details(Default::default());
+            tools.set_info_format(Default::default());
             self.refreshed.set(None);
             *self.details.borrow_mut() = Details::default();
             self.technical.borrow_mut().clear();
@@ -96,25 +101,30 @@ impl State {
         let format = self.ctx.player.borrow().stream_details();
         use std::fmt::Write;
         let mut technical = self.technical.borrow_mut();
-        if !format.codec.is_empty() || format.bitrate_kbps.is_some() || format.sample_rate.is_some() {
-            technical.clear();
-            technical.push_str(&format.codec);
-            if let Some(rate) = format.bitrate_kbps { let _ = write!(technical, " · {rate} кбит/с"); }
-            if let Some(rate) = format.sample_rate { let _ = write!(technical, " · {:.1} кГц", rate as f64 / 1000.0); }
-            if let Some(channels) = format.channels { let _ = write!(technical, " · {channels}"); }
+        quality_label(&format, &mut technical);
+        if audio.get_label().as_str() != technical.as_str() {
+            audio.set_label(technical.as_str().into());
         }
-        let technical = technical.as_str();
-        let format_label = if technical.is_empty() { "Ожидание данных декодера" } else { technical };
+        if let Some(rate) = format.sample_rate {
+            if !technical.is_empty() { technical.push_str(" · "); }
+            let _ = write!(technical, "{:.1} кГц", rate as f64 / 1000.0);
+        }
+        if let Some(channels) = format.channels {
+            if !technical.is_empty() { technical.push_str(" · "); }
+            technical.push_str(&channels);
+        }
+        if audio.get_details().as_str() != technical.as_str() {
+            audio.set_details(technical.as_str().into());
+        }
+        let format_label = if technical.is_empty() { "Ожидание данных декодера" } else { technical.as_str() };
         if tools.get_info_format().as_str() != format_label {
             tools.set_info_format(format_label.into());
         }
         let details = self.details.borrow();
-        if let Some(ui) = self.ctx.ui.upgrade() {
-            if !details.kind.is_empty() {
-                let label = format!("{} · {}{}{}", details.kind, details.source,
-                    if technical.is_empty() { "" } else { " · " }, technical);
-                if ui.get_track_meta().as_str() != label { ui.set_track_meta(label.into()); }
-            }
+        if !details.kind.is_empty() {
+            technical.clear();
+            let _ = write!(technical, "{} · {}", details.kind, details.source);
+            if ui.get_track_meta().as_str() != technical.as_str() { ui.set_track_meta(technical.as_str().into()); }
         }
         drop(details);
         let due = self.refreshed.get().is_none_or(|at| at.elapsed() >= Duration::from_secs(10)
@@ -132,6 +142,24 @@ impl State {
             let details = resolve(&hub, &item, local, full_only, preferred, previous);
             let _ = sender.send(Reply { token, revision, details });
         });
+    }
+}
+
+fn quality_label(format: &crate::player::StreamDetails, label: &mut String) {
+    use std::fmt::Write;
+    label.clear();
+    let codec = match format.codec.as_str() {
+        "mp3float" => "MP3",
+        "libopus" => "OPUS",
+        name if name.starts_with("pcm_") => "PCM",
+        name => name,
+    };
+    label.push_str(codec);
+    label.make_ascii_uppercase();
+    if format.high_resolution { label.push_str(" · Hi-Res"); }
+    if let Some(rate) = format.bitrate_kbps {
+        if !label.is_empty() { label.push_str(" · "); }
+        let _ = write!(label, "{rate} кбит/с");
     }
 }
 
@@ -170,6 +198,29 @@ fn resolve(hub: &crate::hub::Hub, item: &crate::queue::Item, local: bool, full_o
         Err(_) => "Не удалось получить состояние загрузки".into(),
     };
     details
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quality_label;
+    use crate::player::StreamDetails;
+
+    #[test]
+    fn badge_drops_previous_quality_when_the_decoder_changes_or_stops() {
+        let mut label = String::new();
+        quality_label(&StreamDetails {
+            codec: "flac".into(), high_resolution: true, bitrate_kbps: Some(2490), ..Default::default()
+        }, &mut label);
+        assert_eq!(label, "FLAC · Hi-Res · 2490 кбит/с");
+        quality_label(&StreamDetails {
+            codec: "mp3float".into(), bitrate_kbps: Some(320), ..Default::default()
+        }, &mut label);
+        assert_eq!(label, "MP3 · 320 кбит/с");
+        quality_label(&StreamDetails { codec: "opus".into(), ..Default::default() }, &mut label);
+        assert_eq!(label, "OPUS");
+        quality_label(&StreamDetails::default(), &mut label);
+        assert!(label.is_empty());
+    }
 }
 
 pub(super) fn provider(name: &str) -> String {
