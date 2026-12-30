@@ -1,3 +1,4 @@
+import { Palette } from "std-widgets.slint";
 import { Large } from "large.slint";
 import { Medium } from "medium.slint";
 import { Mini } from "mini.slint";
@@ -12,8 +13,8 @@ export { ListeningHistory, HistoryRow } from "history.slint";
 import { MusicView } from "music-view.slint";
 
 export { ItemActions, TrackList, TrackPlacement } from "item-menus.slint";
-import { QueueArtwork, QueueThumbnail } from "queue.slint";
-export { QueueArtwork, QueueThumbnail }
+import { QueueArtwork, CollectionArtwork, ArtworkTile } from "queue.slint";
+export { QueueArtwork, CollectionArtwork, ArtworkTile }
 import { AlbumItem, AlbumSections, ArtistItem, CatalogHit, HomeRow, HomeSection, QueueItem } from "types.slint";
 import { SoundProfiles } from "sound.slint";
 export { SoundProfiles }
@@ -42,6 +43,9 @@ export enum Mode { mini, medium, large, ultra }
 
 export component AppWindow inherits Window {
     title: "HomeMusic";
+    private property <bool> light: Theme.light;
+    init => { Palette.color-scheme = root.light ? ColorScheme.light : ColorScheme.dark; }
+    changed light => { Palette.color-scheme = root.light ? ColorScheme.light : ColorScheme.dark; }
     icon: @image-url("../assets/icon.png");
     in property <bool> glass;
     background: root.glass && Theme.glass && !root.music-mode
@@ -105,7 +109,8 @@ export component AppWindow inherits Window {
     in-out property <image> visualizer-image;
     out property <bool> visualizer-expanded: expanded-view.is-open;
     private property <length> reported-plot-edge;
-    out property <length> vectorscope-edge: root.visualizer-mode == VisualizationMode.vectorscope ? root.reported-plot-edge : 0px;
+    out property <length> vectorscope-edge: root.visualizer-mode == VisualizationMode.vectorscope
+        || root.visualizer-mode == VisualizationMode.stereo-bloom ? root.reported-plot-edge : 0px;
     private property <string> splash-title;
     private property <string> splash-artist;
     in-out property <float> meter-left;
@@ -148,6 +153,8 @@ export component AppWindow inherits Window {
     in-out property <bool> queue-undo-available;
     in-out property <length> large-queue-width: 304px;
     in-out property <[ArtistItem]> artists;
+    in-out property <string> artist-name;
+    in-out property <string> artist-note;
     in-out property <[AlbumItem]> albums;
     in-out property <string> search;
     in-out property <string> queue-search;
@@ -679,6 +686,8 @@ export component AppWindow inherits Window {
                         queue-total: root.queue-total;
                         artists: root.artists;
                         albums: root.albums;
+                        artist-name: root.artist-name;
+                        artist-note: root.artist-note;
                         search <=> root.search;
                         cover: root.cover;
                         visualizer-mode <=> root.visualizer-mode;

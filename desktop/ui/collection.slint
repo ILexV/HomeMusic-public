@@ -1,0 +1,190 @@
+import { AlbumMenu, TrackList } from "item-menus.slint";
+import { CollectionArtwork } from "queue.slint";
+import { EqButton, Glyph, Theme, TrackActions, VerticalScrollBar } from "theme.slint";
+import { AlbumItem, HomeRow } from "types.slint";
+
+component TileArt inherits Rectangle {
+    in property <int> index;
+    in property <string> cover-id;
+    in property <string> icon;
+    in property <bool> preview;
+    private property <int> slot: root.index - CollectionArtwork.first;
+    private property <bool> loaded: root.cover-id != "" && root.slot >= 0 && root.slot < CollectionArtwork.tiles.length
+        && CollectionArtwork.tiles[root.slot].cover-id == root.cover-id && CollectionArtwork.tiles[root.slot].cover.width > 0;
+    private property <color> tone: mod(root.index, 4) == 0 ? Theme.orange : mod(root.index, 4) == 1 ? #a488ee : mod(root.index, 4) == 2 ? #429bc9 : #df826b;
+    border-radius: 7px;
+    clip: true;
+    background: @linear-gradient(140deg, root.tone.mix(Theme.panel, 42%), root.tone.mix(Theme.bg, 12%));
+    if root.loaded : Image { width: 100%; height: 100%; source: CollectionArtwork.tiles[root.slot].cover; image-fit: cover; }
+    if !root.loaded && !root.preview : Glyph {
+        kind: root.icon; tint: Theme.text.mix(root.tone, 74%);
+        width: min(40px, parent.width / 2); height: self.width;
+        x: (parent.width - self.width) / 2; y: self.x;
+    }
+    if root.preview : Rectangle {
+        background: #0007;
+        Glyph { kind: "play"; tint: white; x: (parent.width - self.width) / 2; y: self.x; }
+    }
+}
+
+component CollectionRow inherits Rectangle {
+    in property <HomeRow> item;
+    callback clicked();
+    private property <bool> action: root.item.kind == "action";
+    private property <bool> playlist: root.item.kind == "playlist";
+    private property <bool> heading: root.item.kind == "section";
+    private property <bool> selectable: !root.heading && root.item.kind != "disabled";
+    private property <bool> active: root.selectable && (touch.has-hover || keys.has-focus);
+    opacity: root.item.kind == "disabled" ? 0.6 : 1;
+    border-radius: 8px;
+    background: root.action ? Theme.orange.with-alpha(root.active ? 20% : 12%) : root.active ? Theme.raised : root.playlist ? Theme.panel : transparent;
+    border-width: keys.has-focus ? 1px : 0px;
+    border-color: Theme.orange;
+    accessible-role: button;
+    accessible-enabled: root.selectable;
+    accessible-label: root.item.title + " " + root.item.detail + " " + root.item.duration;
+    accessible-action-default => { if root.selectable { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: 8px; padding-right: root.playlist ? 12px : 34px;
+        spacing: 11px; cross-axis-alignment: center;
+        if root.action : Rectangle {
+            width: 38px; height: 38px; border-radius: 19px; background: Theme.orange;
+            Glyph { kind: "play"; x: 11px; y: 11px; tint: Theme.on-accent; }
+        }
+        if !root.heading && !root.action : TileArt {
+            width: root.playlist ? 46px : 38px; height: self.width;
+            index: root.item.source; cover-id: root.item.cover-id;
+            icon: root.playlist ? "playlist" : "vinyl";
+            preview: root.item.kind == "track" && root.active;
+        }
+        VerticalLayout {
+            horizontal-stretch: 1; min-width: 0px; alignment: center; spacing: 3px;
+            Text {
+                text: root.item.title; color: root.action ? Theme.orange : Theme.text;
+                font-size: root.heading ? 15px : root.playlist ? 14px : 13px; font-weight: 600; overflow: elide;
+            }
+            if root.item.detail != "" : Text { text: root.item.detail; color: Theme.muted; font-size: 11px; overflow: elide; }
+        }
+        if !root.heading && !root.playlist && (!root.action || root.item.duration != "") : Glyph {
+            kind: root.action ? "clock" : "heart"; width: 14px; height: 14px; tint: Theme.orange;
+        }
+        if !root.heading : Text {
+            width: 55px; text: root.item.duration; color: root.action ? Theme.text : Theme.muted;
+            font-size: 12px; horizontal-alignment: right;
+        }
+        if root.playlist : Glyph { kind: "chevron"; tint: root.active ? Theme.orange : Theme.dim; }
+    }
+    keys := FocusScope {
+        enabled: root.selectable;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+    touch := TouchArea { enabled: root.selectable; mouse-cursor: pointer; clicked => { root.clicked(); } }
+    if root.item.kind == "album" : AlbumMenu { album-id: root.item.album-id; }
+    if root.item.kind == "track" : TrackActions {
+        list: TrackList.home; source: root.item.source; song-id: root.item.song-id;
+        identified: true; track-title: root.item.title; row-active: root.active;
+    }
+}
+
+component AlbumCard inherits Rectangle {
+    in property <int> index;
+    in property <AlbumItem> item;
+    callback clicked();
+    callback like();
+    border-radius: 8px;
+    background: touch.has-hover || keys.has-focus ? Theme.raised : Theme.panel;
+    border-width: keys.has-focus ? 1px : 0px;
+    border-color: Theme.orange;
+    accessible-role: button;
+    accessible-label: root.item.title + " · " + root.item.artist;
+    accessible-action-default => { root.clicked(); }
+    VerticalLayout {
+        padding: 6px; spacing: 3px;
+        TileArt {
+            height: self.width; index: root.index; cover-id: root.item.cover-id; icon: "vinyl";
+            if root.item.guest : Rectangle {
+                x: 4px; y: parent.height - self.height - 4px; width: 76px; height: 20px;
+                border-radius: 5px; background: #000b;
+                Text { text: "С участием"; color: white; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+            }
+        }
+        Text { text: root.item.title; color: Theme.text; font-weight: 600; font-size: 13px; height: 33px; wrap: word-wrap; overflow: elide; }
+        Text { text: root.item.artist; color: Theme.muted; font-size: 12px; overflow: elide; }
+        Text { text: root.item.detail; color: Theme.dim; font-size: 11px; overflow: elide; }
+    }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    EqButton {
+        width: 28px; background: Theme.panel.with-alpha(88%); border-radius: 14px;
+        x: parent.width - self.width - 10px; y: 10px;
+        label: "♥"; tip: "Лайк альбома"; active: root.item.starred;
+        clicked => { root.like(); }
+    }
+    AlbumMenu { album-id: root.item.id; }
+    Tooltip { text: @markdown("\{root.item.title}  \n\{root.item.artist}  \n\{root.item.detail}"); }
+}
+
+// Both views have fixed row heights. Only instantiate the visible rows, and
+// request artwork after scrolling settles. Slots are checked by ID on reuse.
+export component CollectionView inherits Rectangle {
+    in property <[HomeRow]> rows;
+    in property <[AlbumItem]> albums;
+    in property <bool> playlists;
+    in-out property <length> scroll-y <=> flick.content-y;
+    callback pick(int);
+    callback like(int);
+    private property <bool> grid: root.albums.length > 0;
+    private property <int> count: root.grid ? root.albums.length : root.rows.length;
+    private property <int> columns: root.grid ? max(2, floor((flick.width + 8px) / 154px)) : 1;
+    private property <length> stride: (flick.width + 8px) / root.columns;
+    private property <length> row-height: root.grid ? root.stride + 78px : root.playlists ? 66px : 52px;
+    private property <int> first: clamp(floor(-root.scroll-y / root.row-height) * root.columns, 0, root.count);
+    private property <int> end: clamp(ceil((flick.height - root.scroll-y) / root.row-height) * root.columns, root.first, root.count);
+    vertical-stretch: 1;
+    clip: true;
+    function refresh() {
+        if artwork.running { artwork.restart(); } else { artwork.start(); }
+    }
+    init => { root.refresh(); }
+    changed first => { root.refresh(); }
+    changed end => { root.refresh(); }
+    changed rows => { root.refresh(); }
+    changed albums => { root.refresh(); }
+    changed playlists => { root.scroll-y = 0px; }
+    artwork := Timer {
+        interval: 120ms; running: false;
+        triggered => { if !CollectionArtwork.request(root.first, root.end, root.grid) { self.stop(); } }
+    }
+    flick := Flickable {
+        x: 0px; width: parent.width - 7px; height: 100%;
+        content-width: self.width;
+        content-height: ceil(root.count / root.columns) * root.row-height;
+        for offset in root.end - root.first : cell := Rectangle {
+            property <int> index: root.first + offset;
+            x: mod(self.index, root.columns) * root.stride;
+            y: floor(self.index / root.columns) * root.row-height;
+            width: root.stride - 8px;
+            height: root.row-height - (root.grid ? 8px : root.playlists ? 6px : 2px);
+            if root.grid : AlbumCard {
+                index: cell.index; item: root.albums[cell.index];
+                clicked => { root.pick(cell.index); }
+                like => { root.like(cell.index); }
+            }
+            if !root.grid : CollectionRow {
+                item: root.rows[cell.index]; clicked => { root.pick(self.item.source); }
+            }
+        }
+    }
+    VerticalScrollBar {
+        x: parent.width - self.width; y: 0px; height: flick.height;
+        content-height: flick.content-height; scroll-y <=> flick.content-y;
+    }
+}

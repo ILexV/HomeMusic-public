@@ -49,8 +49,8 @@ export component Ultra inherits Rectangle {
         }
     }
     controls := HorizontalLayout {
-        x: parent.width - self.width - 6px; width: root.show-actions ? 170px : 142px; y: 3px; height: 44px;
-        spacing: 2px; cross-axis-alignment: center;
+        x: parent.width - self.width - 6px; width: 170px; y: 3px; height: 44px;
+        spacing: 2px; alignment: start; cross-axis-alignment: center;
         TransportButton { kind: "prev"; clicked => { root.prev(); } }
         TransportButton { kind: root.playing ? "pause" : "play"; primary: true; clicked => { root.play-pause(); } }
         TransportButton { kind: "next"; clicked => { root.next(); } }

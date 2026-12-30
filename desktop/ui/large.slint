@@ -5,6 +5,7 @@ import { CatalogRow, CoverArt, NowPlayingArt, StereoLevels, VisualizationMode, E
 import { NowPlayingAudio, QualityBadge, TrackTitle } from "theme.slint";
 import { AlbumDetail } from "album.slint";
 import { QueueView } from "queue.slint";
+import { CollectionView } from "collection.slint";
 import { AlbumItem, AlbumSections, ArtistItem, CatalogHit, HomeRow, HomeSection, QueueItem } from "types.slint";
 
 component NavigationItem inherits Rectangle {
@@ -14,10 +15,16 @@ component NavigationItem inherits Rectangle {
     height: 36px;
     background: root.active ? Theme.orange.with-alpha(12%) : (touch.has-hover ? Theme.raised : transparent);
     border-radius: 4px;
-    if root.active : Rectangle { x: 0px; width: 3px; height: 20px; y: 8px; background: Theme.orange; }
+    if root.active : Rectangle { x: 0px; width: 3px; height: 18px; y: (parent.height - self.height) / 2; background: Theme.orange; }
+    Glyph {
+        x: 12px; y: (parent.height - self.height) / 2;
+        kind: root.label == "Главная" ? "home" : root.label == "Понравившиеся" ? "heart" :
+            root.label == "Плейлисты" ? "playlist" : root.label == "Библиотека" ? "vinyl" : "search";
+        tint: root.active ? Theme.orange : Theme.muted;
+    }
     Text {
-        x: 12px;
-        width: parent.width - 20px;
+        x: 38px;
+        width: parent.width - 44px;
         height: 100%;
         text: root.label;
         color: root.active ? Theme.orange : Theme.text;
@@ -34,7 +41,14 @@ component SearchEmpty inherits VerticalLayout {
     in property <bool> can-clear;
     callback clear();
     alignment: center;
-    spacing: 8px;
+    spacing: 12px;
+    HorizontalLayout {
+        alignment: center;
+        Rectangle {
+            width: 54px; height: 54px; border-radius: 27px; background: Theme.orange.with-alpha(12%);
+            Glyph { kind: "search"; tint: Theme.orange; width: 24px; height: 24px; x: 15px; y: 15px; }
+        }
+    }
     Text {
         text: root.message;
         color: Theme.muted;
@@ -53,27 +67,60 @@ component FeatureCard inherits Rectangle {
     callback clicked();
     horizontal-stretch: 1;
     min-width: 160px;
-    height: 132px;
-    border-radius: 6px;
-    background: touch.has-hover ? Theme.orange.mix(Theme.panel, 10%) : Theme.panel;
+    height: 136px;
+    private property <bool> wave: root.item.kind == "wave";
+    private property <color> accent: root.wave ? Theme.orange : Theme.light ? #7953c8 : #bb9dff;
+    border-radius: 12px;
+    clip: true;
+    background: @linear-gradient(125deg, root.accent.mix(Theme.panel, 18%), Theme.panel 65%, root.accent.mix(Theme.panel, 12%));
     border-width: 1px;
-    border-color: touch.has-hover ? Theme.orange : Theme.line;
+    border-color: touch.has-hover || keys.has-focus ? root.accent : root.accent.with-alpha(26%);
+    accessible-role: button;
+    accessible-label: root.item.title + " · " + root.item.detail;
+    accessible-action-default => { root.clicked(); }
+    if root.wave : Rectangle {
+        y: parent.height - 38px; height: 48px;
+        for i in 6 : Path {
+            y: i * 3px; width: parent.width; height: 32px;
+            viewbox-width: 240; viewbox-height: 32;
+            commands: "M0 18 C48 35 70 -3 120 14 S190 34 240 2";
+            stroke: root.accent.with-alpha(32% - i * 4%); stroke-width: 1.4px;
+            fill: transparent;
+        }
+    }
+    if !root.wave : Rectangle {
+        for i in 7 : Rectangle {
+            width: 60px + i * 13px; height: self.width;
+            x: parent.width - self.width / 2 - 10px; y: parent.height - self.height / 2 - 10px;
+            border-radius: self.width / 2; border-width: 2px;
+            border-color: root.accent.with-alpha(26% - i * 3%);
+        }
+    }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " { root.clicked(); return accept; }
+            return reject;
+        }
+    }
     VerticalLayout {
         padding: 14px;
         spacing: 8px;
         HorizontalLayout {
             cross-axis-alignment: center;
             Text {
-                text: root.item.kind == "wave" ? "МОЯ ВОЛНА" : "МИКС ДНЯ";
-                color: Theme.orange;
+                text: root.wave ? "МОЯ ВОЛНА" : "МИКС ДНЯ";
+                color: root.accent;
                 font-size: 10px;
                 font-weight: 600;
                 horizontal-stretch: 1;
             }
-            Glyph { kind: root.item.kind == "wave" ? "play" : "next"; tint: Theme.orange; }
+            Rectangle {
+                width: 26px; height: 26px; border-radius: 13px; background: root.accent;
+                Glyph { kind: root.wave ? "play" : "chevron"; x: 6px; y: 6px; width: 14px; height: 14px; tint: Theme.on-accent; }
+            }
         }
         Text {
-            text: root.item.kind == "wave" ? "Музыка под ваш вкус" : root.item.title;
+            text: root.wave ? "Для вас" : root.item.title;
             color: Theme.text;
             font-size: 15px;
             font-weight: 600;
@@ -96,20 +143,21 @@ component HomeCard inherits Rectangle {
     callback clicked();
     width: root.item.kind == "radio" ? 160px : 136px;
     height: root.item.kind == "radio" ? 64px : 190px;
-    border-radius: 5px;
-    background: touch.has-hover ? Theme.raised : transparent;
+    border-radius: 9px;
+    background: touch.has-hover ? Theme.raised : Theme.panel;
     if root.item.kind == "radio" : HorizontalLayout {
         padding: 10px;
         spacing: 10px;
         cross-axis-alignment: center;
         Rectangle {
-            width: 32px;
-            height: 32px;
-            border-radius: 16px;
-            background: Theme.raised;
+            width: 40px; height: 40px; border-radius: 20px;
+            background: Theme.orange.with-alpha(12%);
             clip: true;
             if root.item.has-cover : Image { source: root.item.cover; width: 100%; height: 100%; image-fit: cover; }
-            if !root.item.has-cover : Glyph { kind: "play"; tint: Theme.orange; x: 8px; y: 8px; }
+            if !root.item.has-cover || touch.has-hover : Rectangle {
+                background: root.item.has-cover ? #0008 : transparent;
+                Glyph { kind: touch.has-hover ? "play" : "spectrum"; tint: Theme.orange; x: 12px; y: 12px; }
+            }
         }
         Text { text: root.item.title; color: Theme.text; font-size: 12px; overflow: elide; horizontal-stretch: 1; }
     }
@@ -136,7 +184,7 @@ component NewArrivals inherits VerticalLayout {
         spacing: 8px;
         cross-axis-alignment: center;
         Text { text: root.section.title; color: Theme.text; font-size: 15px; font-weight: 600; horizontal-stretch: 1; }
-        Button { text: "Все альбомы"; horizontal-stretch: 0; clicked => { root.all-albums(); } }
+        EqButton { label: "Все альбомы"; icon: "vinyl"; border-width: 0px; clicked => { root.all-albums(); } }
     }
     grid := Rectangle {
         property <int> columns: max(1, floor((self.width + 8px) / 248px));
@@ -189,33 +237,43 @@ component NewArrivals inherits VerticalLayout {
     }
 }
 
-component AlbumCard inherits Rectangle {
-    in property <AlbumItem> item;
+component ArtistRow inherits Rectangle {
+    in property <ArtistItem> artist;
     callback clicked();
-    callback like();
-    height: root.width + 62px;
-    border-radius: 5px;
-    background: touch.has-hover ? Theme.raised : transparent;
-    VerticalLayout {
-        padding: 4px;
-        spacing: 5px;
-        CoverArt { height: self.width; cover: root.item.cover; has-cover: root.item.has-cover; mark: 36px; }
-        Text { text: root.item.title; color: Theme.text; font-size: 13px; overflow: elide; }
-        Text { text: root.item.artist; color: Theme.muted; font-size: 11px; overflow: elide; }
-        Rectangle { vertical-stretch: 1; }
+    height: 38px;
+    border-radius: 7px;
+    background: root.artist.current ? Theme.orange.with-alpha(13%) : touch.has-hover || keys.has-focus ? Theme.raised : transparent;
+    border-width: keys.has-focus ? 1px : 0px;
+    border-color: Theme.orange;
+    accessible-role: button;
+    accessible-label: root.artist.name;
+    accessible-action-default => { root.clicked(); }
+    HorizontalLayout {
+        padding-left: 5px; padding-right: 5px; spacing: 7px; cross-axis-alignment: center;
+        Rectangle {
+            width: 26px; height: 26px; border-radius: 13px;
+            background: root.artist.current ? Theme.orange : Theme.raised;
+            if root.artist.initial == "" : Glyph {
+                kind: "vinyl"; x: 5px; y: 5px; tint: root.artist.current ? Theme.on-accent : Theme.muted;
+            }
+            if root.artist.initial != "" : Text {
+                text: root.artist.initial; color: root.artist.current ? Theme.on-accent : Theme.muted;
+                font-size: 12px; font-weight: 600; vertical-alignment: center; horizontal-alignment: center;
+            }
+        }
+        Text {
+            horizontal-stretch: 1; text: root.artist.name; color: root.artist.current ? Theme.orange : Theme.text;
+            font-size: 12px; font-weight: root.artist.current ? 600 : 400; overflow: elide;
+        }
+    }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " { root.clicked(); return accept; }
+            return reject;
+        }
     }
     touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
-    EqButton {
-        width: 28px;
-        background: Theme.panel.with-alpha(88%);
-        x: parent.width - self.width - 8px;
-        y: 8px;
-        label: "♥";
-        tip: "Лайк альбома";
-        active: root.item.starred;
-        clicked => { root.like(); }
-    }
-    AlbumMenu { album-id: root.item.id; }
+    Tooltip { text: @markdown("\{root.artist.name}"); }
 }
 
 export component Large inherits Rectangle {
@@ -266,6 +324,8 @@ export component Large inherits Rectangle {
         clamp(requested, 240px, max(240px, root.width - nav.width - nav-border.width - library.min-width - splitter.width))
     }
     in property <[ArtistItem]> artists;
+    in property <string> artist-name;
+    in property <string> artist-note;
     in property <[AlbumItem]> albums;
     in-out property <string> search;
     in-out property <string> queue-search;
@@ -536,7 +596,7 @@ export component Large inherits Rectangle {
                         }
                     }
                 }
-                if !root.album-open && !root.library-busy && root.library-error == "" && !root.catalog-open && root.home-open && root.home-page != "home" : Rectangle {
+                if !root.album-open && !root.library-busy && root.library-error == "" && !root.catalog-open && root.home-open && root.home-page != "home" : page := Rectangle {
                     vertical-stretch: 1;
                     min-height: 40px;
                     if root.home-rows.length == 0 : EmptyNote {
@@ -545,7 +605,16 @@ export component Large inherits Rectangle {
                             root.home-page == "playlists" ? "Здесь появятся ваши плейлисты из музыкальной библиотеки." :
                             "Загружаем подборку…";
                     }
-                    if root.home-rows.length > 0 : ScrollPort {
+                    property <bool> collection: root.home-page == "liked" || root.home-page == "playlists";
+                    if root.home-rows.length > 0 && page.collection : VerticalLayout {
+                        spacing: 6px;
+                        if root.home-notice != "" : Text { text: root.home-notice; color: Theme.orange; font-size: 12px; wrap: word-wrap; }
+                        CollectionView {
+                            rows: root.home-rows; playlists: root.home-page == "playlists";
+                            pick(index) => { root.pick-home(index); }
+                        }
+                    }
+                    if root.home-rows.length > 0 && !page.collection : ScrollPort {
                         if root.home-notice != "" : Text { text: root.home-notice; color: Theme.orange; font-size: 12px; wrap: word-wrap; }
                         for row in root.home-rows : Rectangle {
                             height: row.kind == "section" ? 36px : (row.kind == "note" ? max(32px, detail-text.preferred-height + 16px) : (row.kind == "mode" || row.kind == "taste" || row.detail != "" ? 48px : 36px));
@@ -556,7 +625,6 @@ export component Large inherits Rectangle {
                                 padding-right: row.kind == "track" ? 34px : 10px;
                                 spacing: 10px;
                                 cross-axis-alignment: center;
-                                if row.kind == "album" : CoverArt { width: 36px; height: 36px; cover: row.cover; has-cover: row.has-cover; mark: 20px; }
                                 if row.kind == "track" : Glyph { kind: "play"; tint: Theme.orange; }
                                 if row.kind == "taste" || row.kind == "mode" : Text { width: 18px; horizontal-stretch: 0; text: row.accent ? "✓" : "○"; color: row.accent ? Theme.orange : Theme.dim; font-size: 16px; }
                                 VerticalLayout {
@@ -579,7 +647,6 @@ export component Large inherits Rectangle {
                                 mouse-cursor: pointer;
                                 clicked => { root.pick-home(row.source); }
                             }
-                            if row.kind == "album" : AlbumMenu { album-id: row.album-id; }
                             if row.kind == "track" : TrackActions {
                                 list: TrackList.home; source: row.source; song-id: row.song-id;
                                 identified: true; track-title: row.title; row-active: home-touch.has-hover;
@@ -591,40 +658,38 @@ export component Large inherits Rectangle {
                     vertical-stretch: 1;
                     spacing: 12px;
                     Rectangle {
-                        width: 136px;
+                        min-width: 136px; preferred-width: 164px; max-width: 208px; horizontal-stretch: 1;
                         ScrollPort {
                             scroll-y <=> root.library-artists-y;
-                            for artist[index] in root.artists : NavigationItem {
-                                label: artist.name;
-                                active: artist.current;
+                            for artist[index] in root.artists : ArtistRow {
+                                artist: artist;
                                 clicked => { root.library-albums-y = 0px; root.pick-artist(index); }
                             }
                         }
                     }
-                    album-area := Rectangle {
-                        horizontal-stretch: 1;
-                        min-width: 240px;
-                        property <int> columns: max(2, floor(self.width / 148px));
-                        property <length> card-width: (self.width - 8px - (self.columns - 1) * 8px) / self.columns;
-                        if root.albums.length == 0 : SearchEmpty {
-                            message: root.search != "" ? "По запросу «\{root.search}» релизов не найдено." :
-                                root.artists.length > 1 ? "У выбранного исполнителя пока нет релизов в библиотеке." : "В библиотеке пока нет релизов.";
+                    VerticalLayout {
+                        horizontal-stretch: 4; min-width: 240px; spacing: 8px;
+                        HorizontalLayout {
+                            height: 26px; spacing: 8px; cross-axis-alignment: center;
+                            Text {
+                                text: root.artist-name == "" ? "Все релизы" : root.artist-name;
+                                font-size: 15px; font-weight: 600; color: Theme.text; horizontal-stretch: 1; overflow: elide;
+                            }
+                            if root.albums.length > 0 : Text { text: root.albums.length; color: Theme.muted; font-size: 12px; }
+                        }
+                        if root.artist-note != "" : Text { text: root.artist-note; font-size: 12px; color: Theme.muted; wrap: word-wrap; }
+                        if root.albums.length == 0 && root.artist-note != "" : Rectangle { vertical-stretch: 1; }
+                        if root.albums.length == 0 && root.artist-note == "" : SearchEmpty {
+                            message: root.artist-name != "" ? "В библиотеке нет записей с участием этого исполнителя." :
+                                root.search != "" ? "По запросу «\{root.search}» релизов не найдено." : "В библиотеке пока нет релизов.";
                             can-clear: root.search != "";
                             clear => { root.clear-query(); }
                         }
-                        if root.albums.length > 0 : ScrollPort {
+                        if root.albums.length > 0 : CollectionView {
+                            albums: root.albums;
                             scroll-y <=> root.library-albums-y;
-                            Rectangle {
-                                height: ceil(root.albums.length / album-area.columns) * (album-area.card-width + 70px);
-                                for album[index] in root.albums : AlbumCard {
-                                    x: mod(index, album-area.columns) * (album-area.card-width + 8px);
-                                    y: floor(index / album-area.columns) * (album-area.card-width + 70px);
-                                    width: album-area.card-width;
-                                    item: album;
-                                    clicked => { root.open-album(index); }
-                                    like => { root.star-album(index); }
-                                }
-                            }
+                            pick(index) => { root.open-album(index); }
+                            like(index) => { root.star-album(index); }
                         }
                     }
                 }

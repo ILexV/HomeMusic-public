@@ -1,20 +1,48 @@
-//! Plot paired PCM samples in mid/side coordinates. Mono is vertical; opposite phase is horizontal.
+//! Stereo traces share the same antialiased strokes, phosphor decay and dirty tiles.
 use slint::{Image, Rgb8Pixel, SharedPixelBuffer};
 
 const TILE: usize = 16;
 const LIT: u8 = 4;
 // The low two bits indicate which RGB buffers no longer match the phosphor.
 const DIRTY: u8 = 3;
-const EXPOSURE: f32 = 32.0;
 const DECAY_SECONDS: f32 = 0.14;
 const RADIUS_FRACTION: f32 = 0.96;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Projection { MidSide, Bloom }
+
+type Ramp = [Rgb8Pixel; 256];
+
+fn bloom_palette() -> &'static [Ramp] {
+    // Precompute radius × exposure once. Saturated cores stay bright while
+    // fading strokes keep their colour instead of fading through grey.
+    static COLORS: std::sync::LazyLock<Vec<Ramp>> = std::sync::LazyLock::new(|| {
+        (0..64).map(|ring| {
+            let r = ring as f32 / 63.0;
+            let violet = ((r - 0.37) / 0.55).clamp(0.0, 1.0);
+            let blue = (r / 0.62).min(1.0);
+            std::array::from_fn(|level| {
+                let light = (level as f32 / 255.0).sqrt();
+                let core = light.powi(4);
+                Rgb8Pixel::new(
+                    (9.0 + 6.0 * (1.0 - r) + light * (38.0 + 157.0 * violet) + 88.0 * core) as u8,
+                    (13.0 + 12.0 * (1.0 - r) + light * (212.0 - 136.0 * violet) + 55.0 * core) as u8,
+                    (25.0 + 13.0 * (1.0 - r) + light * (138.0 + 91.0 * blue) + 48.0 * core) as u8,
+                )
+            })
+        }).collect()
+    });
+    &COLORS
+}
 
 pub(crate) struct Vectorscope {
     edge: usize,
     paper: Vec<u8>,
     ink: Vec<u8>,
     tiles: Vec<u8>,
-    palette: [[Rgb8Pixel; 256]; 3],
+    projection: Projection,
+    exposure: f32,
+    palette: &'static [Ramp],
     buffers: [SharedPixelBuffer<Rgb8Pixel>; 2],
     front: usize,
 }
@@ -27,12 +55,12 @@ fn tile_rows(edge: usize, tile: usize) -> impl Iterator<Item = std::ops::Range<u
 }
 
 impl Vectorscope {
-    pub(crate) fn new(edge: u32) -> Self {
-        Self::from_ink(edge as usize, vec![0; (edge as usize).pow(2)])
+    pub(crate) fn new(edge: u32, projection: Projection) -> Self {
+        Self::from_ink(edge as usize, vec![0; (edge as usize).pow(2)], projection)
     }
 
-    fn from_ink(edge: usize, ink: Vec<u8>) -> Self {
-        let palette = [[27, 27, 27], [41, 39, 37], [56, 51, 45]].map(|base: [u8; 3]| {
+    fn from_ink(edge: usize, ink: Vec<u8>, projection: Projection) -> Self {
+        static AMBER: std::sync::LazyLock<[Ramp; 3]> = std::sync::LazyLock::new(|| [[27, 27, 27], [41, 39, 37], [56, 51, 45]].map(|base: [u8; 3]| {
             std::array::from_fn(|level| {
                 let t = level as f32 / 255.0;
                 let blend = |start: u8, end: u8, weight: f32| {
@@ -40,7 +68,12 @@ impl Vectorscope {
                 };
                 Rgb8Pixel::new(blend(base[0], 255, t.sqrt()), blend(base[1], 211, t.sqrt()), blend(base[2], 123, t))
             })
-        });
+        }));
+        let (palette, exposure) = match projection {
+            Projection::MidSide => (AMBER.as_slice(), 32.0),
+            // Larger petals spread the same sample batch over more pixels.
+            Projection::Bloom => (bloom_palette(), (edge as f32 * 0.22).clamp(10.0, 112.0)),
+        };
         let mut paper = vec![0; ink.len()];
         let mut tiles = vec![0; edge.div_ceil(TILE).pow(2)];
         let mut front = SharedPixelBuffer::new(edge as u32, edge as u32);
@@ -50,7 +83,9 @@ impl Vectorscope {
             let (x, y) = (i % edge, i / edge);
             let (dx, dy) = ((x as f32 - mid).abs(), (y as f32 - mid).abs());
             let r = dx + dy;
-            let grid = if (r - radius).abs() <= 0.6 || (r < radius && dx.min(dy) <= 0.5) {
+            let grid = if projection == Projection::Bloom {
+                ((dx * dx + dy * dy).sqrt() / radius * 63.0).round().min(63.0) as usize
+            } else if (r - radius).abs() <= 0.6 || (r < radius && dx.min(dy) <= 0.5) {
                 2
             } else if r < radius && ((dx - dy).abs() < 0.5 || (r - radius * 0.5).abs() <= 0.6) {
                 1
@@ -63,7 +98,7 @@ impl Vectorscope {
                 tiles[y / TILE * edge.div_ceil(TILE) + x / TILE] = LIT;
             }
         }
-        Self { edge, paper, ink, tiles, palette, buffers: [front.clone(), front], front: 0 }
+        Self { edge, paper, ink, tiles, projection, exposure, palette, buffers: [front.clone(), front], front: 0 }
     }
 
     pub(crate) fn resize(&mut self, edge: u32) -> bool {
@@ -104,24 +139,34 @@ impl Vectorscope {
                 }
             }
         }
-        *self = Self::from_ink(edge, ink);
+        *self = Self::from_ink(edge, ink, self.projection);
         true
     }
 
     pub(crate) fn draw(&mut self, samples: &[[f32; 2]], reference: f32, elapsed: f32) -> Image {
         self.fade(elapsed);
         let mid = (self.edge - 1) as f32 * 0.5;
-        let scale = mid * RADIUS_FRACTION * 0.5 / reference;
-        let project = |[l, r]: [f32; 2]| (mid + (r - l) * scale, mid - (r + l) * scale);
-        if let Some((&first, rest)) = samples.split_first() {
-            let mut last = project(first);
-            let mut silent = first == [0.0; 2];
-            if rest.is_empty() && !silent { self.stroke(last, last); }
-            for &sample in rest {
-                let next = project(sample);
-                let next_silent = sample == [0.0; 2];
-                if !(silent && next_silent) { self.stroke(last, next); }
-                (last, silent) = (next, next_silent);
+        let radius = mid * RADIUS_FRACTION;
+        match self.projection {
+            Projection::MidSide => {
+                let scale = radius * 0.5 / reference;
+                self.trace(samples, |[l, r]| [(mid + (r - l) * scale, mid - (r + l) * scale)]);
+            }
+            Projection::Bloom => {
+                // Rotate one petal in 60° steps. Mid opens its two sides on
+                // opposite half-cycles; signed stereo difference bends them.
+                const C: f32 = 0.8660254;
+                const AXES: [(f32, f32); 6] = [(0., -1.), (C, -0.5), (C, 0.5), (0., 1.), (-C, 0.5), (-C, -0.5)];
+                let scale = 0.5 / reference;
+                self.trace(samples, |[l, r]| {
+                    let sum = (l + r) * scale;
+                    let side = (r - l) * scale;
+                    let a = sum.abs();
+                    // |sum| + |side| <= 1, so even an out-of-phase peak fits.
+                    let length = radius * (0.08 + 0.86 * a * (1.6 - 0.6 * a) + 0.38 * side.abs());
+                    let bend = radius * (0.98 * sum * (1.0 - a) + 0.36 * side);
+                    AXES.map(|(x, y)| (mid + length * x - bend * y, mid + length * y + bend * x))
+                });
             }
         }
         let current = 1_u8 << self.front;
@@ -144,6 +189,22 @@ impl Vectorscope {
         Image::from_rgb8(self.buffers[self.front].clone())
     }
 
+    fn trace<const N: usize>(&mut self, samples: &[[f32; 2]], project: impl Fn([f32; 2]) -> [(f32, f32); N]) {
+        let Some((&first, rest)) = samples.split_first() else { return };
+        let mut last = project(first);
+        let mut silent = first == [0.0; 2];
+        if rest.is_empty() && !silent {
+            for point in last { self.stroke(point, point); }
+        }
+        for &sample in rest {
+            let next_silent = sample == [0.0; 2];
+            if silent && next_silent { continue; }
+            let next = project(sample);
+            for i in 0..N { self.stroke(last[i], next[i]); }
+            (last, silent) = (next, next_silent);
+        }
+    }
+
     fn fade(&mut self, elapsed: f32) {
         let factor = (65536.0 * (-elapsed / DECAY_SECONDS).exp()).round() as u32;
         if factor >= 65536 { return; }
@@ -161,7 +222,7 @@ impl Vectorscope {
     }
 
     fn hit(&mut self, x: usize, y: usize, coverage: f32) {
-        let energy = (EXPOSURE * coverage + 0.5) as u8;
+        let energy = (self.exposure * coverage + 0.5) as u8;
         if energy == 0 { return; }
         let level = &mut self.ink[y * self.edge + x];
         if *level == 255 { return; }
@@ -213,7 +274,7 @@ mod tests {
 
     #[test]
     fn fractional_coverage_adds_light_instead_of_overwriting_it() {
-        let mut plot = Vectorscope::new(64);
+        let mut plot = Vectorscope::new(64, Projection::MidSide);
         let stroke = |p: &mut Vectorscope| p.stroke((10.0, 12.25), (20.0, 12.25));
         stroke(&mut plot);
         assert_eq!(plot.ink[12 * 64 + 15], 24);
@@ -228,7 +289,7 @@ mod tests {
 
     #[test]
     fn mono_is_vertical_opposite_phase_horizontal_and_silence_clears_both_buffers() {
-        let mut plot = Vectorscope::new(129);
+        let mut plot = Vectorscope::new(129, Projection::MidSide);
         let above = 24 * 129 + 64;
         let right = 64 * 129 + 104;
         plot.draw(&[[-0.8, -0.8], [0.8, 0.8]], 1.0, 0.016);
@@ -248,7 +309,7 @@ mod tests {
 
     #[test]
     fn fresh_batches_do_not_draw_connecting_segments() {
-        let mut plot = Vectorscope::new(65);
+        let mut plot = Vectorscope::new(65, Projection::MidSide);
         for sample in [[0.06, 0.06], [-0.06, -0.06]] {
             plot.draw(&[sample; 2], 0.32, 0.0);
         }
@@ -258,8 +319,25 @@ mod tests {
     }
 
     #[test]
+    fn bloom_opens_six_petals_and_reacts_to_phase_even_at_equal_channel_levels() {
+        let mut plot = Vectorscope::new(129, Projection::Bloom);
+        plot.draw(&[[1.0, 1.0]], 1.0, 0.0);
+        for (x, y) in [(64, 6), (114, 35), (114, 93), (64, 122), (14, 93), (14, 35)] {
+            assert!(plot.ink[y * 129 + x] > 0, "missing petal at {x},{y}");
+        }
+        plot.draw(&[[1.0, -1.0]], 1.0, 2.0);
+        assert_eq!(plot.ink[6 * 129 + 64], 0);
+        assert!(plot.ink.iter().any(|&v| v != 0), "opposite phase vanished");
+        plot.resize(51);
+        plot.draw(&[], 1.0, 0.0);
+        assert!(plot.ink.iter().any(|&v| v != 0), "resizing on pause erased the trace");
+        plot.draw(&[[0.0; 2]; 64], 1.0, 2.0);
+        assert!(plot.ink.iter().all(|&v| v == 0));
+    }
+
+    #[test]
     fn resizing_a_paused_trace_preserves_its_position_and_energy() {
-        let mut plot = Vectorscope::new(257);
+        let mut plot = Vectorscope::new(257, Projection::MidSide);
         plot.draw(&[[-0.8, -0.8], [0.8, 0.8]], 1.0, 0.0);
         for edge in [65, 129] {
             assert!(plot.resize(edge));

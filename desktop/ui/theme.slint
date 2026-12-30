@@ -108,7 +108,7 @@ export component TrackTitle inherits Rectangle {
 }
 
 export enum VisualizationMode {
-    cover, stereo, spectrum, scope, waterfall, vectorscope, chroma, vinyl, analog-vu, circular-spectrum
+    cover, stereo, spectrum, scope, waterfall, vectorscope, stereo-bloom, chroma, vinyl, analog-vu, circular-spectrum
 }
 
 
@@ -200,6 +200,16 @@ export component Glyph inherits Rectangle {
         stroke-width: 1.4px;
         stroke-line-cap: round;
     }
+    if root.kind == "playlist" || root.kind == "clock" || root.kind == "chevron" || root.kind == "search" || root.kind == "home" || root.kind == "download" : Path {
+        width: 100%; height: 100%; viewbox-width: 16; viewbox-height: 16;
+        commands: root.kind == "playlist" ? "M2 3H10 M2 7H7 M2 11H5 M12 11.5V5L15 6 M12 11.5A2.25 2 0 1 1 7.5 11.5A2.25 2 0 1 1 12 11.5" :
+            root.kind == "clock" ? "M8 1.5A6.5 6.5 0 1 0 8 14.5A6.5 6.5 0 1 0 8 1.5 M8 4V8L11 10" :
+            root.kind == "chevron" ? "M6 3L11 8L6 13" :
+            root.kind == "search" ? "M6.8 1.8A5 5 0 1 0 6.8 11.8A5 5 0 1 0 6.8 1.8 M10.5 10.5L14.5 14.5" :
+            root.kind == "home" ? "M1.5 7L8 1.5L14.5 7 M3 6V14H6.5V10H9.5V14H13V6" :
+            "M8 1.5V10 M4.5 6.5L8 10L11.5 6.5 M2 11V14H14V11";
+        fill: transparent; stroke: root.tint; stroke-width: 1.5px; stroke-line-cap: round;
+    }
     if root.kind == "heart" : Path {
         width: 100%;
         height: 100%;
@@ -284,6 +294,16 @@ export component Glyph inherits Rectangle {
         stroke: root.tint;
         stroke-width: 1.4px;
     }
+    if root.kind == "stereo-bloom" : Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: "M8 8 C2 0 14 0 8 8 C12 -1 18 9 8 8 C18 7 12 17 8 8 C14 16 2 16 8 8 C4 17 -2 7 8 8 C-2 9 4 -1 8 8Z";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.25px;
+    }
     if root.kind == "chroma" : Path {
         width: 100%;
         height: 100%;
@@ -331,7 +351,7 @@ export component Glyph inherits Rectangle {
     }
 }
 
-// Grow only the painted surface, never the hit area or layout constraints.
+// Keep small glyphs on the same pixels throughout hover and press.
 component ControlFace inherits Rectangle {
     in property <string> icon;
     in property <color> tint;
@@ -341,30 +361,23 @@ component ControlFace inherits Rectangle {
     in property <bool> pressed;
     in property <bool> focused;
     in property <bool> pulse;
-    private property <length> grow: root.pressed ? -1.5px : root.hovered ? 1px : 0px;
+    private property <duration> transition: (root.pressed ? 65ms : root.hovered ? 145ms : 190ms) * Theme.motion;
     private property <float> beat: root.pulse ? 1 : 0;
-    animate grow { duration: (root.pressed ? 65ms : 135ms) * Theme.motion; easing: ease-out; }
     animate beat { duration: root.pulse ? 290ms * Theme.motion : 0ms; }
 
-    Rectangle {
-        x: -root.grow;
-        y: -root.grow;
-        width: root.width + root.grow * 2;
-        height: root.height + root.grow * 2;
-        border-radius: root.radius + root.grow;
-        border-width: root.focused ? 1px : 0px;
-        border-color: Theme.orange;
-        background: root.surface;
-        animate background { duration: (root.pressed ? 65ms : 135ms) * Theme.motion; easing: ease-out; }
-    }
+    border-radius: root.radius;
+    border-width: root.focused ? 1px : 0px;
+    border-color: Theme.orange;
+    background: root.surface;
+    animate background { duration: root.transition; easing: cubic-bezier(0.2, 0, 0.2, 1); }
     Glyph {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        width: 16px + 2 * root.grow + 5px * sin(root.beat * 180deg);
+        width: 16px + 5px * sin(root.beat * 180deg);
         height: self.width;
         kind: root.icon;
         tint: root.tint;
-        animate tint { duration: 120ms * Theme.motion; easing: ease-out; }
+        animate tint { duration: root.transition; easing: cubic-bezier(0.2, 0, 0.2, 1); }
     }
 }
 
@@ -425,14 +438,15 @@ component VisualizerButton inherits ActionButton {
     in-out property <VisualizationMode> mode;
     private property <[VisualizationMode]> modes: [
         VisualizationMode.cover, VisualizationMode.stereo, VisualizationMode.spectrum, VisualizationMode.scope,
-        VisualizationMode.waterfall, VisualizationMode.vectorscope, VisualizationMode.chroma,
+        VisualizationMode.waterfall, VisualizationMode.vectorscope, VisualizationMode.stereo-bloom, VisualizationMode.chroma,
         VisualizationMode.vinyl, VisualizationMode.analog-vu, VisualizationMode.circular-spectrum,
     ];
     private property <int> selected: root.mode == root.modes[0] ? 0
         : root.mode == root.modes[1] ? 1 : root.mode == root.modes[2] ? 2
         : root.mode == root.modes[3] ? 3 : root.mode == root.modes[4] ? 4
         : root.mode == root.modes[5] ? 5 : root.mode == root.modes[6] ? 6
-        : root.mode == root.modes[7] ? 7 : root.mode == root.modes[8] ? 8 : 9;
+        : root.mode == root.modes[7] ? 7 : root.mode == root.modes[8] ? 8
+        : root.mode == root.modes[9] ? 9 : 10;
     private property <int> next: mod(root.selected + 1, root.modes.length);
     private property <int> highlighted;
 
@@ -443,6 +457,7 @@ component VisualizerButton inherits ActionButton {
         else if mode == VisualizationMode.scope { "Осциллограмма" }
         else if mode == VisualizationMode.waterfall { "Водопад" }
         else if mode == VisualizationMode.vectorscope { "Стереоскоп" }
+        else if mode == VisualizationMode.stereo-bloom { "Стереоцветок" }
         else if mode == VisualizationMode.chroma { "Нотный водопад" }
         else if mode == VisualizationMode.vinyl { "Винил" }
         else if mode == VisualizationMode.analog-vu { "Стрелочные VU" }
@@ -456,6 +471,7 @@ component VisualizerButton inherits ActionButton {
         else if mode == VisualizationMode.scope { "scope" }
         else if mode == VisualizationMode.waterfall { "waterfall" }
         else if mode == VisualizationMode.vectorscope { "vectorscope" }
+        else if mode == VisualizationMode.stereo-bloom { "stereo-bloom" }
         else if mode == VisualizationMode.chroma { "chroma" }
         else if mode == VisualizationMode.vinyl { "vinyl" }
         else if mode == VisualizationMode.analog-vu { "analog-vu" }
@@ -597,13 +613,14 @@ export component TransportButton inherits Rectangle {
 
     ControlFace {
         icon: root.kind;
-        tint: root.primary ? Theme.bg : Theme.text;
-        radius: root.primary ? 20px : 4px;
+        tint: root.primary ? Theme.bg : touch.pressed ? Theme.orange
+            : touch.has-hover ? Theme.orange.mix(Theme.text, 52%) : Theme.text;
+        radius: root.primary ? 20px : 8px;
         hovered: touch.has-hover;
         pressed: touch.pressed;
         surface: root.primary
-            ? (touch.pressed ? Theme.text.with-alpha(84%) : touch.has-hover ? (Theme.light ? black : white) : Theme.text)
-            : Theme.text.with-alpha(touch.pressed ? 15% : touch.has-hover ? 10% : 0%);
+            ? Theme.orange.mix(Theme.text, touch.pressed ? 65% : touch.has-hover ? 32% : 0%)
+            : Theme.orange.with-alpha(touch.pressed ? 24% : touch.has-hover ? 13% : 0%);
     }
 
     touch := TouchArea {
@@ -701,24 +718,22 @@ export component SearchField inherits Rectangle {
 component WaveBars inherits Rectangle {
     in property <[float]> wave;
     in property <float> progress;
-    in property <float> start: 0;
-    in property <float> span: 1;
     private property <length> pitch: (Theme.wave-width + Theme.wave-gap) * 1px;
     private property <int> columns: max(1, min(root.wave.length, floor(root.width / root.pitch)));
-    private property <float> stride: root.span / root.columns;
+    private property <float> stride: 1 / root.columns;
     private property <color> highlight: Theme.orange.mix(Theme.light ? black : white, 64%);
 
     // Keep the sampling density of the narrow bars, combining RMS levels
     // without squaring away the detail in quiet passages.
     pure function sample(column: float) -> float {
-        return root.wave[clamp(floor((root.start + column * root.stride) * root.wave.length), 0, root.wave.length - 1)];
+        return root.wave[clamp(floor(column * root.stride * root.wave.length), 0, root.wave.length - 1)];
     }
     pure function rms(a: float, b: float, c: float, d: float) -> float {
         return sqrt((a * a + b * b + c * c + d * d) / 4);
     }
 
     for column in root.columns : Rectangle {
-        property <float> at: root.start + (column + 0.5) * root.stride;
+        property <float> at: (column + 0.5) * root.stride;
         property <float> level: root.rms(root.sample(column + 0.125), root.sample(column + 0.375),
             root.sample(column + 0.625), root.sample(column + 0.875));
         x: column * root.width / root.columns;
@@ -739,7 +754,6 @@ export component SeekBar inherits Rectangle {
     in property <string> wave-message;
     in property <bool> seek-enabled: false;
     in property <length> bar-height: 28px;
-    in property <bool> compact-preview;
     callback seek(float);
     height: root.bar-height;
     horizontal-stretch: 1;
@@ -830,7 +844,7 @@ export component SeekBar inherits Rectangle {
         }
     }
 
-    if area.has-hover && root.seek-enabled && root.duration > 0 : hover := Rectangle {
+    if area.has-hover && root.seek-enabled && root.duration > 0 : Rectangle {
         property <length> cursor-x: min(self.width - 1px, root.pointer-ratio * self.width);
 
         Rectangle {
@@ -840,38 +854,18 @@ export component SeekBar inherits Rectangle {
             background: Theme.text;
         }
         Rectangle {
-            property <length> mark-x: clamp(hover.cursor-x - self.x, 4px, self.width - 4px);
-            x: clamp(hover.cursor-x - self.width / 2, 0px, parent.width - self.width);
-            y: -self.height - (root.compact-preview ? 2px : 4px);
-            width: min(parent.width, root.has-wave ? 132px : stamp.preferred-width + 12px);
-            height: root.has-wave ? (root.compact-preview ? 24px : 44px) : 18px;
+            x: clamp(parent.cursor-x - self.width / 2, 0px, parent.width - self.width);
+            y: -self.height - 4px;
+            width: min(parent.width, stamp.preferred-width + 12px);
+            height: 18px;
             border-radius: 6px;
             border-width: 1px;
             border-color: Theme.orange.with-alpha(58%);
             background: Theme.panel;
 
-            // Zoom time 4x around the pointer even when the lens hits an edge.
-            if root.has-wave : WaveBars {
-                x: 4px;
-                y: stamp.height;
-                width: parent.width - 8px;
-                height: parent.height - stamp.height - 2px;
-                wave: root.wave;
-                progress: root.progress;
-                span: self.width / (4 * root.width);
-                start: root.pointer-ratio - (parent.mark-x - self.x) / (4 * root.width);
-            }
-            if root.has-wave : Rectangle {
-                x: parent.mark-x;
-                y: stamp.height;
-                width: 1px;
-                height: parent.height - stamp.height - 2px;
-                background: Theme.text;
-            }
             stamp := Text {
-                y: 0px;
                 width: 100%;
-                height: root.compact-preview ? 13px : 18px;
+                height: 100%;
                 property <int> total: floor(root.pointer-ratio * root.duration);
                 property <int> seconds: mod(self.total, 60);
                 text: "\{floor(self.total / 60)}:\{self.seconds < 10 ? "0" : ""}\{self.seconds}";
@@ -1421,135 +1415,77 @@ export component CatalogRow inherits Rectangle {
     callback clicked();
     callback download();
     callback check-source();
-    height: 44px + (root.hit.section == "" ? 0px : 28px) + (root.hit.is-album ? 0px : 24px);
-
+    private property <length> header: root.hit.section == "" ? 0px : 30px;
+    private property <bool> owned: root.hit.song-id != "";
+    height: root.header + (root.hit.is-album ? 60px : 80px);
     surface := CatalogLayout {
-        if root.hit.section != "" : Rectangle {
-            height: 28px;
-            Text {
-                x: 8px;
-                width: parent.width - 16px;
-                height: 100%;
-                text: root.hit.section;
-                color: Theme.orange;
-                font-size: 11px;
-                font-weight: 600;
-                vertical-alignment: center;
-            }
-            Rectangle {
-                x: 8px;
-                y: parent.height - 1px;
-                width: parent.width - 16px;
-                height: 1px;
-                background: Theme.line;
-            }
+        if root.header > 0px : HorizontalLayout {
+            height: root.header; padding-left: 6px; spacing: 10px; cross-axis-alignment: center;
+            Text { text: root.hit.section; color: Theme.orange; font-size: 11px; font-weight: 600; }
+            Rectangle { height: 1px; background: Theme.line; horizontal-stretch: 1; }
         }
         Rectangle {
-            height: 44px;
-            background: touch.has-hover ? Theme.raised : transparent;
+            border-radius: 8px;
+            background: surface.has-hover && surface.mouse-y >= root.header ? Theme.raised : Theme.panel;
             HorizontalLayout {
-                padding-left: 8px;
-                padding-right: root.hit.is-album ? 8px : 34px;
-                spacing: 8px;
-                cross-axis-alignment: center;
+                padding-left: 9px; padding-right: root.hit.is-album ? 9px : 30px;
+                spacing: 7px; cross-axis-alignment: center;
                 Rectangle {
-                    horizontal-stretch: 1;
-                    min-width: 0px;
-                    height: 44px;
-                    HorizontalLayout {
-                        spacing: 8px;
-                        cross-axis-alignment: center;
-                        Rectangle {
-                            width: 28px;
-                            height: 28px;
-                            if root.hit.is-album : Rectangle {
-                                x: 2px;
-                                y: 2px;
-                                width: 24px;
-                                height: 24px;
-                                border-radius: 3px;
-                                border-width: 1px;
-                                border-color: Theme.muted;
-                                Rectangle {
-                                    x: 6px;
-                                    y: 6px;
-                                    width: 12px;
-                                    height: 12px;
-                                    border-radius: 6px;
-                                    border-width: 1px;
-                                    border-color: Theme.muted;
-                                }
-                            }
-                            if !root.hit.is-album : Glyph {
-                                x: 6px;
-                                y: 6px;
-                                kind: "play";
-                                tint: Theme.orange;
-                            }
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            horizontal-stretch: 1;
-                            min-width: 0px;
-                            spacing: 1px;
-                            Text {
-                                text: root.hit.title;
-                                color: Theme.text;
-                                font-size: 13px;
-                                overflow: elide;
-                            }
-                            Text {
-                                text: root.hit.artist == "" ? root.hit.detail : (root.hit.detail == "" ? root.hit.artist : root.hit.artist + " · " + root.hit.detail);
-                                color: Theme.muted;
-                                font-size: 11px;
-                                overflow: elide;
-                            }
-                        }
-                    }
+                    horizontal-stretch: 1; min-width: 0px; height: root.hit.is-album ? 56px : 76px;
                     touch := TouchArea {
-                        width: 100%;
-                        height: 100%;
                         mouse-cursor: pointer;
                         clicked => { root.clicked(); }
                     }
+                    HorizontalLayout {
+                        spacing: 10px; cross-axis-alignment: center;
+                        Rectangle {
+                            width: 38px; height: 38px; border-radius: root.hit.is-album ? 8px : 19px;
+                            property <color> tone: root.hit.is-album ? (Theme.light ? #7953c8 : #bc9bff) : Theme.orange;
+                            background: self.tone.with-alpha(touch.has-hover ? 24% : 12%);
+                            Glyph { kind: root.hit.is-album ? "vinyl" : "play"; tint: parent.tone; x: 10px; y: 10px; width: 18px; height: 18px; }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1; min-width: 0px; alignment: center; spacing: 3px;
+                            Text { text: root.hit.title; color: Theme.text; font-size: 13px; font-weight: 600; overflow: elide; }
+                            Text {
+                                text: root.hit.artist == "" ? root.hit.detail : (root.hit.detail == "" ? root.hit.artist : root.hit.artist + " · " + root.hit.detail);
+                                color: Theme.muted; font-size: 11px; overflow: elide;
+                            }
+                            if !root.hit.is-album : HorizontalLayout {
+                                height: 20px; spacing: 6px; cross-axis-alignment: center;
+                                Rectangle { width: 6px; height: 6px; border-radius: 3px; background: root.owned ? Theme.orange : Theme.dim; }
+                                Text { text: root.hit.availability; color: root.owned ? Theme.orange : Theme.muted; font-size: 11px; overflow: elide; }
+                                if root.hit.can-check-source : EqButton {
+                                    width: 62px; height: 20px; border-radius: 6px; border-width: 0px;
+                                    label: "Уточнить"; active: true;
+                                    tip: "Узнать источник без воспроизведения";
+                                    clicked => { root.check-source(); }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                        }
+                    }
                 }
                 EqButton {
-                    width: 72px;
-                    label: root.hit.action;
-                    active: root.hit.action == "играть" || root.hit.action == "слушать";
+                    width: 72px; border-radius: 14px; border-width: 0px;
+                    label: root.hit.action; active: true;
+                    background: Theme.orange.with-alpha(15%);
                     enabled: root.hit.action != "качается";
                     clicked => { root.clicked(); }
                 }
                 if root.hit.download-action != "" : EqButton {
-                    width: 72px;
-                    label: root.hit.download-action;
-                    tip: "Скачать в библиотеку";
+                    width: 32px; height: 32px; border-radius: 16px; border-width: 0px;
+                    icon: "download"; label: ""; tip: root.hit.can-download ? "Скачать в библиотеку" : root.hit.download-action;
                     enabled: root.hit.can-download;
                     clicked => { root.download(); }
                 }
             }
         }
-        if !root.hit.is-album : HorizontalLayout {
-            height: 24px;
-            padding-left: 44px;
-            padding-right: 8px;
-            spacing: 8px;
-            alignment: start;
-            cross-axis-alignment: center;
-            Text { text: root.hit.availability; color: Theme.muted; font-size: 11px; overflow: elide; }
-            if root.hit.can-check-source : EqButton {
-                width: 70px;
-                height: 22px;
-                label: "Уточнить";
-                tip: "Узнать источник без воспроизведения";
-                clicked => { root.check-source(); }
-            }
-        }
+        Rectangle { height: 4px; }
     }
     if !root.hit.is-album : TrackActions {
-        y: root.hit.section == "" ? 0px : 28px;
-        height: parent.height - self.y;
-        button-y: 10px;
+        y: root.header;
+        height: parent.height - self.y - 4px;
         list: TrackList.catalog; source: root.source; song-id: root.hit.song-id;
         identified: true; track-title: root.hit.title;
         row-active: surface.has-hover && surface.mouse-y >= self.y;
@@ -2018,7 +1954,7 @@ export component NowPlayingArt inherits Rectangle {
                 background: Theme.orange;
             }
         }
-        if root.visualizer-mode == VisualizationMode.vectorscope : Image {
+        if root.visualizer-mode == VisualizationMode.vectorscope || root.visualizer-mode == VisualizationMode.stereo-bloom : Image {
             width: min(root.width * 0.84, root.height * 0.80);
             height: self.width;
             // Only the displayed plot exists, so closing the popup publishes

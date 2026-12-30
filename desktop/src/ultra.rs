@@ -129,6 +129,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn revealing_window_actions_keeps_transport_and_like_in_place() {
+        let (ui, advance) = crate::tests::offscreen_player();
+        ui.set_mode(Mode::Ultra);
+        ui.window().set_size(slint::PhysicalSize::new(380, 64));
+        ui.set_track_title("Короткий трек".into());
+        let frame = |hovered| {
+            ui.set_ultra_hover(hovered);
+            advance(20);
+            ui.window().take_snapshot().unwrap()
+        };
+        let hidden = frame(false);
+        let shown = frame(true);
+        let left = frame(false);
+        assert!(hidden.as_slice() == left.as_slice(), "window actions stayed visible after pointer exit");
+        // Only the rightmost column may change, not the transport, heart or title.
+        let mut changed = [false; 2];
+        for (i, (before, after)) in hidden.as_slice().iter().zip(shown.as_slice()).enumerate() {
+            if before != after {
+                assert!(i % 380 >= 348, "control moved at pixel ({}, {})", i % 380, i / 380);
+                changed[usize::from(i / 380 >= 25)] = true;
+            }
+        }
+        assert_eq!(changed, [true, true], "both window actions must appear on hover");
+    }
+
+    #[test]
     fn respects_secondary_display_origin_taskbar_and_drag_away() {
         let snap = |x, y| placement(Pos::new(x, y), Size::new(380., 64.), Pos::new(-1920., 40.), Size::new(1920., 1040.));
         let corner = snap(-1914., 1008.);

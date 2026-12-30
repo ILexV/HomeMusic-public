@@ -2,17 +2,23 @@ import { TrackList } from "item-menus.slint";
 import { CoverArt, EmptyNote, Glyph, StereoLevels, Theme, TitleButton, TrackActions, VerticalScrollBar, VisualizationMode } from "theme.slint";
 import { QueueItem } from "types.slint";
 
-// A separate viewport model keeps images out of the full queue and album models.
-export struct QueueThumbnail {
-    song-id: string,
+// Independent viewports share the cover cache, not their scroll positions.
+export struct ArtworkTile {
+    cover-id: string,
     cover: image,
 }
 
 export global QueueArtwork {
     in property <int> first;
-    in property <[QueueThumbnail]> tiles;
+    in property <[ArtworkTile]> tiles;
     in-out property <bool> enabled: true;
     callback request(int, int) -> bool;
+}
+
+export global CollectionArtwork {
+    in property <int> first;
+    in property <[ArtworkTile]> tiles;
+    callback request(int, int, bool) -> bool;
 }
 
 // Observe hover before dispatch to child controls, including the drag gutter outside the Flickable.
@@ -268,7 +274,7 @@ export component QueueView inherits Rectangle {
                     width: 30px; height: 30px; mark: 16px;
                     // The row may have changed underneath a pending response.
                     has-cover: self.slot >= 0 && self.slot < QueueArtwork.tiles.length &&
-                        self.index < root.queue.length && QueueArtwork.tiles[self.slot].song-id == root.queue[self.index].song-id &&
+                        self.index < root.queue.length && QueueArtwork.tiles[self.slot].cover-id == root.queue[self.index].song-id &&
                         QueueArtwork.tiles[self.slot].cover.width > 0;
                     cover: self.has-cover ? QueueArtwork.tiles[self.slot].cover : root.no-cover;
                 }

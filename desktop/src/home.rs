@@ -15,8 +15,9 @@ pub enum Pane {
     Taste,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Row {
+    pub duration_s: u64,
     pub kind: &'static str,
     pub title: String,
     pub detail: String,
@@ -115,9 +116,7 @@ pub fn home_rows(wave_line: &str, mix: &MixSnapshot, feed: &HomeFeed) -> Vec<Row
         title: "Моя волна".into(),
         detail: wave_line.into(),
         key: "wave".into(),
-        cover_id: String::new(),
-        song_id: String::new(),
-        accent: false,
+        ..Row::default()
     });
     let (title, detail) = mix_card(mix);
     rows.push(Row {
@@ -125,9 +124,7 @@ pub fn home_rows(wave_line: &str, mix: &MixSnapshot, feed: &HomeFeed) -> Vec<Row
         title,
         detail,
         key: "mix".into(),
-        cover_id: String::new(),
-        song_id: String::new(),
-        accent: false,
+        ..Row::default()
     });
     push_albums(&mut rows, NEWEST_TITLE, &feed.newest);
     if !feed.radio.is_empty() {
@@ -139,8 +136,7 @@ pub fn home_rows(wave_line: &str, mix: &MixSnapshot, feed: &HomeFeed) -> Vec<Row
                 detail: String::new(),
                 key: artist.id.clone(),
                 cover_id: artist.cover_id.clone(),
-                song_id: String::new(),
-                accent: false,
+                ..Row::default()
             });
         }
     }
@@ -158,9 +154,9 @@ pub fn playlist_rows(lists: &[PlaylistLine]) -> Vec<Row> {
             title: list.name.clone(),
             detail: songs_label(list.songs),
             key: list.id.clone(),
-            cover_id: String::new(),
-            song_id: String::new(),
-            accent: false,
+            cover_id: list.cover_id.clone(),
+            duration_s: list.duration_s.into(),
+            ..Row::default()
         });
     }
     rows
@@ -169,7 +165,13 @@ pub fn playlist_rows(lists: &[PlaylistLine]) -> Vec<Row> {
 pub fn liked_rows(songs: &[hub::Playable], albums: &[HomeAlbum]) -> Vec<Row> {
     let mut rows = Vec::new();
     if !songs.is_empty() {
-        rows.push(action("play", "Слушать"));
+        let mut play = action("play", "Слушать всё");
+        play.detail = songs_label(songs.len() as u32);
+        // Don't present a partial sum as the length of the whole collection.
+        play.duration_s = songs.iter().try_fold(0_u64, |total, song| {
+            (song.duration_s > 0).then_some(total + u64::from(song.duration_s))
+        }).unwrap_or_default();
+        rows.push(play);
         for (index, song) in songs.iter().enumerate() {
             rows.push(track_row(index, song));
         }
@@ -195,9 +197,8 @@ pub fn mix_rows(mix: &MixSnapshot) -> Vec<Row> {
                     title: title.into(),
                     detail: mode_hint(mode).into(),
                     key: mode.into(),
-                    cover_id: String::new(),
                     accent: mix.mode == mode,
-                    song_id: String::new(),
+                    ..Row::default()
                 });
             }
             rows.push(note(&format!(
@@ -260,8 +261,7 @@ pub fn taste_rows(artists: &[TasteArtist], picked: &HashSet<String>) -> Vec<Row>
             detail: String::new(),
             key: artist.reference.clone(),
             accent: picked.contains(&artist.reference),
-            cover_id: String::new(),
-            song_id: String::new(),
+            ..Row::default()
         });
     }
     rows
@@ -341,8 +341,9 @@ fn push_albums(rows: &mut Vec<Row>, title: &str, albums: &[HomeAlbum]) {
             detail: album_detail(album),
             key: album.id.clone(),
             cover_id: album.cover_id.clone(),
-            song_id: String::new(),
+            duration_s: album.duration_s.into(),
             accent: album.starred,
+            ..Row::default()
         });
     }
 }
@@ -360,9 +361,9 @@ fn track_row(index: usize, song: &hub::Playable) -> Row {
         title: song.title.clone(),
         detail,
         key: index.to_string(),
-        cover_id: String::new(),
         song_id: song.nd_song_id.clone(),
-        accent: false,
+        duration_s: song.duration_s.into(),
+        ..Row::default()
     }
 }
 
@@ -372,9 +373,7 @@ fn section(title: &str) -> Row {
         title: title.into(),
         detail: String::new(),
         key: String::new(),
-        cover_id: String::new(),
-        song_id: String::new(),
-        accent: false,
+        ..Row::default()
     }
 }
 
@@ -384,9 +383,7 @@ fn note(text: &str) -> Row {
         title: text.into(),
         detail: String::new(),
         key: String::new(),
-        cover_id: String::new(),
-        song_id: String::new(),
-        accent: false,
+        ..Row::default()
     }
 }
 
@@ -396,9 +393,8 @@ fn action(key: &str, title: &str) -> Row {
         title: title.into(),
         detail: String::new(),
         key: key.into(),
-        cover_id: String::new(),
-        song_id: String::new(),
         accent: true,
+        ..Row::default()
     }
 }
 
@@ -431,11 +427,41 @@ mod tests {
         HomeAlbum {
             id: id.into(),
             cover_id: format!("al-{id}"),
+            duration_s: 0,
             title: title.into(),
             artist: "V".into(),
             year: Some(2020),
             starred: false,
         }
+    }
+
+    #[test]
+    fn liked_durations_follow_the_recording_and_never_sum_an_incomplete_list() {
+        let page = hub::parse_liked(&serde_json::json!({
+            "songs": [{"ref":"nd:a","title":"A","duration_s":201}, {"ref":"dz:9","title":"B","duration_s":null}],
+            "albums": [{"id":"album","title":"Live","duration_s":3723}]
+        }));
+        let rows = liked_rows(&page.songs, &page.albums);
+        assert_eq!((rows[0].duration_s, rows[1].duration_s, rows[2].duration_s), (0, 201, 0));
+        assert_eq!(rows[1].song_id, "a");
+        assert_eq!(rows[2].key, "1");
+        assert_eq!(rows.last().unwrap().duration_s, 3723);
+        assert_eq!(liked_rows(&page.songs[..1], &[])[0].duration_s, 201);
+    }
+
+    #[test]
+    fn playlist_art_time_and_count_belong_to_the_selected_playlist() {
+        let lists = hub::parse_playlists(&serde_json::json!([
+            {"id":"one","name":"Утро","song_count":21,"duration_s":3710,"cover_art":"pl-one"},
+            {"id":"empty","name":"Утро","song_count":0,"duration_s":-1}
+        ]));
+        let rows = playlist_rows(&lists);
+        assert_eq!(rows[0].detail, "21 песня");
+        assert_eq!(rows[0].cover_id, "pl-one");
+        assert_eq!(crate::queue::total_clock(rows[0].duration_s), "1:01:50");
+        assert_eq!(rows[1].key, "empty");
+        assert_eq!(rows[1].duration_s, 0);
+        assert!(rows[1].cover_id.is_empty());
     }
 
     #[test]

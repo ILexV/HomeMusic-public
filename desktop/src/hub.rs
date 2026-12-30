@@ -719,6 +719,7 @@ fn detail_message(body: &str) -> String {
 pub struct HomeAlbum {
     pub id: String,
     pub cover_id: String,
+    pub duration_s: u32,
     pub title: String,
     pub artist: String,
     pub year: Option<u32>,
@@ -820,6 +821,8 @@ pub struct PlaylistLine {
     pub id: String,
     pub name: String,
     pub songs: u32,
+    pub cover_id: String,
+    pub duration_s: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -994,7 +997,9 @@ pub fn parse_playlists(value: &Value) -> Vec<PlaylistLine> {
                     Some(PlaylistLine {
                         id,
                         name: text(row, "name"),
-                        songs: number(row, "song_count") as u32,
+                        songs: unsigned(row, "song_count"),
+                        cover_id: text(row, "cover_art"),
+                        duration_s: unsigned(row, "duration_s"),
                     })
                 })
                 .collect()
@@ -1115,6 +1120,7 @@ fn albums_of(value: &Value, key: &str) -> Vec<HomeAlbum> {
                     Some(HomeAlbum {
                         id,
                         cover_id: home_cover_id(row),
+                        duration_s: unsigned(row, "duration_s"),
                         title,
                         artist: text(row, "artist"),
                         year: row.get("year").and_then(Value::as_u64).map(|year| year as u32),
@@ -1161,8 +1167,12 @@ pub(super) fn playable(row: &Value) -> Option<Playable> {
         title,
         artist,
         album: text(row, "album_title"),
-        duration_s: number(row, "duration_s") as u32,
+        duration_s: unsigned(row, "duration_s"),
     })
+}
+
+fn unsigned(value: &Value, name: &str) -> u32 {
+    u32::try_from(number(value, name)).unwrap_or_default()
 }
 
 fn number(value: &Value, name: &str) -> i64 {

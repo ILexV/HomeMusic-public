@@ -1,6 +1,7 @@
 //! Navidrome over the Subsonic API. Token auth matches the Hub: `t = md5(password + salt)`.
 //! Errors returned from here are short and never include the password or the stream URL.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::io::Read;
 use std::time::Duration;
@@ -116,6 +117,8 @@ pub struct Album {
     pub artist: String,
     pub artist_id: String,
     pub song_count: u32,
+    pub year: u32,
+    pub duration_s: u32,
     pub is_single: bool,
 }
 
@@ -395,22 +398,63 @@ pub fn search_catalog(config: &ServerConfig, query: &str) -> Result<Catalog, Str
     Ok(catalog_from_search(&body))
 }
 
-/// Albums of one artist. An empty id keeps the whole list.
-pub fn albums_for_artist(albums: &[Album], artist_id: &str, artist_name: &str) -> Vec<Album> {
+/// Album credits alone omit guest performers. Search only on artist selection,
+/// and use song credits rather than treating a text search hit as a match.
+pub(super) fn credited_albums(config: &ServerConfig, artist: &Artist) -> Result<HashSet<String>, String> {
+    const PAGE: usize = 200;
+    let mut ids = HashSet::new();
+    let query = encode(&artist.name);
+    for offset in (0..5000).step_by(PAGE) {
+        let extra = format!("query={query}&songCount={PAGE}&songOffset={offset}&albumCount=0&artistCount=0");
+        let body = http_json(&view_url(config, "search3.view", &extra))?;
+        check_body(config, &body)?;
+        let count = collect_credits(&body, &artist.id, &mut ids);
+        if count < PAGE {
+            break;
+        }
+    }
+    Ok(ids)
+}
+
+fn collect_credits(body: &Value, artist_id: &str, ids: &mut HashSet<String>) -> usize {
+    let Some(songs) = subsonic(body).pointer("/searchResult3/song") else { return 0 };
+    let rows = songs.as_array().map_or(std::slice::from_ref(songs), Vec::as_slice);
+    for song in rows {
+        if song["artistId"] == artist_id || song["artists"].as_array().is_some_and(|artists| {
+            artists.iter().any(|artist| artist["id"] == artist_id)
+        }) {
+            if let Some(id) = song["albumId"].as_str().filter(|id| !id.is_empty()) {
+                if !ids.contains(id) {
+                    ids.insert(id.to_owned());
+                }
+            }
+        }
+    }
+    rows.len()
+}
+
+/// Return primary releases first and the index where guest appearances begin.
+pub fn albums_for_artist(
+    albums: &[Album], artist_id: &str, artist_name: &str, credits: &HashSet<String>,
+) -> (Vec<Album>, usize) {
     if artist_id.is_empty() {
-        return albums.to_vec();
+        return (albums.to_vec(), albums.len());
     }
     let name = artist_name.to_lowercase();
-    albums
-        .iter()
-        .filter(|album| {
-            if !album.artist_id.is_empty() && album.artist_id == artist_id {
-                return true;
-            }
-            !name.is_empty() && album.artist.to_lowercase() == name
-        })
-        .cloned()
-        .collect()
+    let mut primary = Vec::new();
+    let mut guest = Vec::new();
+    for album in albums {
+        if album.artist_id == artist_id
+            || (album.artist_id.is_empty() && !name.is_empty() && album.artist.to_lowercase() == name)
+        {
+            primary.push(album.clone());
+        } else if credits.contains(&album.id) {
+            guest.push(album.clone());
+        }
+    }
+    let count = primary.len();
+    primary.append(&mut guest);
+    (primary, count)
 }
 
 fn all_albums(config: &ServerConfig) -> Result<Vec<Album>, String> {
@@ -670,6 +714,8 @@ fn album_parts(value: &Value) -> Option<Album> {
         artist: text_field(value, "artist"),
         artist_id: text_field(value, "artistId"),
         song_count: number_field(value, "songCount"),
+        year: number_field(value, "year"),
+        duration_s: number_field(value, "duration"),
         is_single: is_single(value.get("releaseTypes")),
     })
 }
@@ -1005,10 +1051,10 @@ mod tests {
         assert_eq!(albums[0].song_count, 8);
         assert!(!albums[0].is_single);
         assert_eq!(albums[1].name, "Клуб");
-        let owned = albums_for_artist(&albums, "ar1", "Damned Anthem");
+        let (owned, _) = albums_for_artist(&albums, "ar1", "Damned Anthem", &HashSet::new());
         assert_eq!(owned.len(), 1);
         assert_eq!(owned[0].id, "al1");
-        let by_name = albums_for_artist(
+        let (by_name, _) = albums_for_artist(
             &[Album {
                 id: "al3".into(),
                 cover_id: String::new(),
@@ -1016,14 +1062,17 @@ mod tests {
                 artist: "Damned Anthem".into(),
                 artist_id: String::new(),
                 song_count: 1,
+                year: 0,
+                duration_s: 0,
                 is_single: false,
             }],
             "ar1",
             "Damned Anthem",
+            &HashSet::new(),
         );
         assert_eq!(by_name.len(), 1);
-        assert_eq!(albums_for_artist(&albums, "", "").len(), 3);
-        let escala = albums_for_artist(&albums, "ar3", "Escala");
+        assert_eq!(albums_for_artist(&albums, "", "", &HashSet::new()).0.len(), 3);
+        let (escala, _) = albums_for_artist(&albums, "ar3", "Escala", &HashSet::new());
         assert_eq!(escala.iter().map(|a| (a.id.as_str(), a.is_single)).collect::<Vec<_>>(),
                    [("al2", false), ("al4", true)]);
 
@@ -1055,6 +1104,28 @@ mod tests {
     }
 
     #[test]
+    fn guest_performer_finds_the_release_once_without_matching_namesakes() {
+        let albums = album_list(&serde_json::json!([
+            {"id":"re-up", "artistId":"em", "artist":"Eminem", "name":"Eminem Presents The Re-Up"},
+            {"id":"other", "artistId":"other", "artist":"50 Cent"},
+            {"id":"solo", "artistId":"fifty", "artist":"50 Cent"}
+        ]));
+        let mut ids = HashSet::new();
+        collect_credits(&serde_json::json!({"searchResult3":{"song":[
+            {"title":"You Don't Know","albumId":"re-up","artistId":"em","artists":[{"id":"em"},{"id":"fifty"}]},
+            {"albumId":"other","artists":[{"name":"50 Cent","id":"other"}]},
+            {"albumId":"re-up","artists":[{"id":"fifty"}]},
+            {"albumId":"solo","artistId":"fifty"}
+        ]}}), "fifty", &mut ids);
+        let (visible, primary) = albums_for_artist(&albums, "fifty", "50 Cent", &ids);
+        assert_eq!(primary, 1);
+        assert_eq!(visible.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["solo", "re-up"]);
+        let (guest_only, primary) = albums_for_artist(&albums[..2], "fifty", "50 Cent", &ids);
+        assert_eq!(primary, 0);
+        assert_eq!(guest_only[0].name, "Eminem Presents The Re-Up");
+    }
+
+    #[test]
     #[ignore = "needs desktop/config.toml and a running Navidrome"]
     fn loads_the_library_and_one_album() {
         let config = ServerConfig::load();
@@ -1067,7 +1138,7 @@ mod tests {
         );
         let album = &catalog.albums[0];
         if !album.artist_id.is_empty() {
-            let owned = albums_for_artist(&catalog.albums, &album.artist_id, &album.artist);
+            let (owned, _) = albums_for_artist(&catalog.albums, &album.artist_id, &album.artist, &HashSet::new());
             assert!(owned.iter().any(|item| item.id == album.id));
         }
         let tracks = album_tracks(&config, &album.id).unwrap_or_else(|err| panic!("{err}"));

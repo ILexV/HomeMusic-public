@@ -1,5 +1,5 @@
 import { Button, ComboBox, Slider } from "std-widgets.slint";
-import { Theme } from "theme.slint";
+import { Glyph, Theme } from "theme.slint";
 
 export component GenreWavePicker inherits VerticalLayout {
     in property <[string]> genres;
@@ -14,9 +14,11 @@ export component GenreWavePicker inherits VerticalLayout {
     HorizontalLayout {
         spacing: 8px;
         cross-axis-alignment: center;
-        Text { text: "Волна по жанру"; color: Theme.text; font-size: 13px; }
+        Glyph { kind: "spectrum"; tint: Theme.orange; }
+        Text { text: "Волна по жанру"; color: Theme.text; font-size: 14px; font-weight: 600; horizontal-stretch: 1; }
         mix := Button {
             text: "Два жанра";
+            horizontal-stretch: 0;
             checkable: true;
             enabled: root.genres.length > 1;
             clicked => {
@@ -37,6 +39,7 @@ export component GenreWavePicker inherits VerticalLayout {
         }
         Button {
             text: "Запустить";
+            primary: true;
             enabled: !root.busy && first.current-index >= 0 && first.current-index < root.genres.length
                 && (!mix.checked || (root.distinct && root.second-index >= 0 && root.second-index < root.genres.length));
             clicked => { root.start(first.current-index, mix.checked ? root.second-index : -1, root.first-percent); }

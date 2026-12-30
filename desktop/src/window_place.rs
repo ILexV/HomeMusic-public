@@ -161,6 +161,7 @@ fn save_at(path: &Path, place: Place) -> std::io::Result<bool> {
         VisualizationMode::Scope => body.push_str("visualizer = \"scope\"\n"),
         VisualizationMode::Waterfall => body.push_str("visualizer = \"waterfall\"\n"),
         VisualizationMode::Vectorscope => body.push_str("visualizer = \"vectorscope\"\n"),
+        VisualizationMode::StereoBloom => body.push_str("visualizer = \"stereo-bloom\"\n"),
         VisualizationMode::Chroma => body.push_str("visualizer = \"chroma\"\n"),
         VisualizationMode::Vinyl => body.push_str("visualizer = \"vinyl\"\n"),
         VisualizationMode::AnalogVu => body.push_str("visualizer = \"analog-vu\"\n"),
@@ -261,6 +262,7 @@ pub fn parse(text: &str) -> Option<Place> {
                 "scope" => VisualizationMode::Scope,
                 "waterfall" => VisualizationMode::Waterfall,
                 "vectorscope" => VisualizationMode::Vectorscope,
+                "stereo-bloom" => VisualizationMode::StereoBloom,
                 "chroma" => VisualizationMode::Chroma,
                 "vinyl" => VisualizationMode::Vinyl,
                 "analog-vu" => VisualizationMode::AnalogVu,
@@ -377,7 +379,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("window-place.toml");
         let mut place = bare(80.0, 60.0);
-        for mode in [VisualizationMode::Vinyl, VisualizationMode::AnalogVu, VisualizationMode::CircularSpectrum] {
+        for mode in [VisualizationMode::Vinyl, VisualizationMode::AnalogVu, VisualizationMode::CircularSpectrum, VisualizationMode::StereoBloom] {
             place.visualizer_mode = mode;
             save_at(&path, place).unwrap();
             assert_eq!(parse(&std::fs::read_to_string(&path).unwrap()), Some(place));

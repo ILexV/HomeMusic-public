@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, Image, Model, ModelNotify, ModelTracker, Rgb8Pixel, SharedPixelBuffer, VecModel};
 
-use crate::{chroma::Chroma, player::{MeterMode, SCOPE_POINTS, VECTOR_RATE, VECTOR_SAMPLES}, vectorscope::Vectorscope, AppWindow, Player, VisualizationMode};
+use crate::{chroma::Chroma, player::{MeterMode, SCOPE_POINTS, VECTOR_RATE, VECTOR_SAMPLES}, vectorscope::{Projection, Vectorscope}, AppWindow, Player, VisualizationMode};
 
 // mpv delivers measurements in decoder bursts. Ease toward the last real
 // measurement on every display tick instead of stepping, then holding it.
@@ -254,7 +254,7 @@ impl Meter {
                 VisualizationMode::Spectrum | VisualizationMode::CircularSpectrum | VisualizationMode::Waterfall => MeterMode::Spectrum,
                 VisualizationMode::Scope => MeterMode::Scope,
                 VisualizationMode::Chroma => MeterMode::Chroma,
-                VisualizationMode::Vectorscope => MeterMode::Vectorscope,
+                VisualizationMode::Vectorscope | VisualizationMode::StereoBloom => MeterMode::Vectorscope,
             });
             match self.active {
                 VisualizationMode::Stereo | VisualizationMode::AnalogVu => {
@@ -269,7 +269,7 @@ impl Meter {
                 VisualizationMode::Scope => {
                     if let Some(frame) = &self.scope { frame.replace([0.0; SCOPE_POINTS]); }
                 }
-                VisualizationMode::Waterfall | VisualizationMode::Chroma | VisualizationMode::Vectorscope => {
+                VisualizationMode::Waterfall | VisualizationMode::Chroma | VisualizationMode::Vectorscope | VisualizationMode::StereoBloom => {
                     self.waterfall = None;
                     self.notes = None;
                     self.vectorscope = None;
@@ -301,16 +301,19 @@ impl Meter {
                     if let Some(image) = notes.update(Instant::now(), player) { ui.set_visualizer_image(image); }
                 } else if let Some(notes) = &mut self.notes { notes.plot.freeze(); }
             }
-            VisualizationMode::Vectorscope => {
+            VisualizationMode::Vectorscope | VisualizationMode::StereoBloom => {
                 let logical = ui.get_vectorscope_edge();
                 if logical <= 0.0 { return; }
                 let edge = (logical * ui.window().scale_factor()).round().clamp(32.0, 1024.0) as u32;
                 let playing = ui.get_playing();
                 let elapsed = if playing { self.elapsed() } else { self.last_sample = None; 0.0 };
                 let initial = self.vectorscope.is_none();
-                let display = self.vectorscope.get_or_insert_with(|| Box::new(StereoDisplay {
-                    plot: Vectorscope::new(edge), range: StereoRange::new(), pcm: [[0.0; 2]; VECTOR_SAMPLES],
-                }));
+                let display = self.vectorscope.get_or_insert_with(|| {
+                    let projection = if self.active == VisualizationMode::StereoBloom { Projection::Bloom } else { Projection::MidSide };
+                    Box::new(StereoDisplay {
+                        plot: Vectorscope::new(edge, projection), range: StereoRange::new(), pcm: [[0.0; 2]; VECTOR_SAMPLES],
+                    })
+                });
                 let resized = display.plot.resize(edge);
                 if playing || resized || initial {
                     let samples = if playing { player.vectorscope_samples(&mut display.pcm) } else { &[] };

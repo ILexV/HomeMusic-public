@@ -382,26 +382,10 @@ mod tests {
 
     #[test]
     fn opus_wave_reaches_the_rendered_seek_bar_in_each_layout() {
-        use slint::{ComponentHandle, PhysicalSize};
-        use slint::platform::{self, Platform, WindowAdapter};
-        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        use slint::{platform, ComponentHandle, PhysicalSize};
         use std::rc::Rc;
 
-        struct Offscreen(Rc<std::cell::Cell<Duration>>);
-        impl Platform for Offscreen {
-            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-                Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
-            }
-            fn duration_since_start(&self) -> Duration { self.0.get() }
-        }
-        let clock = Rc::new(std::cell::Cell::new(Duration::ZERO));
-        platform::set_platform(Box::new(Offscreen(clock.clone()))).unwrap();
-        let advance = |ms| {
-            clock.set(clock.get() + Duration::from_millis(ms));
-            platform::update_timers_and_animations();
-        };
-        let ui = crate::AppWindow::new().unwrap();
-        ui.show().unwrap();
+        let (ui, advance) = crate::tests::offscreen_player();
         let waves = WaveHub::shared();
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tone.opus");
         waves.prepare(Some(local(path)));
@@ -477,10 +461,17 @@ mod tests {
             ui.window().dispatch_event(WindowEvent::PointerMoved { position });
             let hover = ui.window().take_snapshot().unwrap();
             let cursor = position.x as u32;
-            let changed_above = (top.saturating_sub(54)..top).flat_map(|y| {
-                (cursor.saturating_sub(65)..(cursor + 65).min(width)).map(move |x| (y * width + x) as usize)
-            }).filter(|&i| hover.as_slice()[i] != rendered.as_slice()[i]).count();
-            assert!(changed_above > 100, "no preview above the wave in {mode:?}");
+            let mut changed_above = 0;
+            for y in top.saturating_sub(54)..top {
+                for x in cursor.saturating_sub(65)..(cursor + 65).min(width) {
+                    let i = (y * width + x) as usize;
+                    if hover.as_slice()[i] != rendered.as_slice()[i] {
+                        assert!(x.abs_diff(cursor) <= 32, "oversized time hint in {mode:?}");
+                        changed_above += 1;
+                    }
+                }
+            }
+            assert!(changed_above > 100, "no time hint above the wave in {mode:?}");
             assert!(playing.iter().all(|&i| (i % width).abs_diff(cursor) <= 1
                 || hover.as_slice()[i as usize] == rendered.as_slice()[i as usize]),
                 "preview obscured the seek target in {mode:?}");

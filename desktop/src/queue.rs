@@ -642,7 +642,7 @@ fn count_label(count: usize) -> String {
     format!("{n} {word}")
 }
 
-fn total_clock(seconds: u64) -> String {
+pub(super) fn total_clock(seconds: u64) -> String {
     if seconds >= 3600 {
         format!(
             "{}:{:02}:{:02}",

@@ -66,6 +66,10 @@ slint::include_modules!();
 
 enum HubEvent {
     CatalogLoaded(Result<navidrome::Catalog, String>),
+    ArtistCredits {
+        ticket: u64,
+        result: Result<HashSet<String>, String>,
+    },
     LibraryFound {
         ticket: u64,
         result: Result<navidrome::Catalog, String>,
@@ -434,7 +438,7 @@ fn main() -> Result<(), slint::PlatformError> {
     context_actions::bind(&ui, &feature_context, &explore);
     let _audio_features = audio_features::bind(&feature_context, &tools);
     let _queue_modes = queue_modes::bind(&feature_context, &tools);
-    bind_queue_artwork(&ui, &hub_state);
+    bind_artwork(&ui, &hub_state);
     *hub_state.modes.borrow_mut() = Rc::downgrade(&_queue_modes);
     let stream_details = stream_details::bind(&feature_context, &tools);
     let _offline = offline::bind(&feature_context, &tools);
@@ -704,7 +708,7 @@ fn main() -> Result<(), slint::PlatformError> {
             show_library_pane(&ui, &hub_search);
             let mut browser = browser_search.borrow_mut();
             browser.query = query.clone();
-            browser.artist_id.clear();
+            browser.select_artist(&ui, String::new());
             browser.shown = if query.is_empty() {
                 browser.catalog.clone()
             } else {
@@ -757,25 +761,23 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui_artist = ui.as_weak();
     let browser_artist = browser.clone();
     let hub_artist = hub_state.clone();
+    let config_artist = config.clone();
     ui.on_pick_artist(move |index| {
-        if index < 0 {
-            return;
-        }
-        let Some(ui) = ui_artist.upgrade() else {
-            return;
-        };
-        let id = if index == 0 {
-            String::new()
-        } else {
-            browser_artist
-                .borrow()
-                .visible_artists
-                .get(index as usize - 1)
-                .map(|artist| artist.id.clone())
-                .unwrap_or_default()
-        };
+        let Some(ui) = ui_artist.upgrade() else { return };
         let mut browser = browser_artist.borrow_mut();
-        browser.artist_id = id;
+        if index == 0 {
+            browser.select_artist(&ui, String::new());
+        } else {
+            let Some(artist) = browser.shown.artists.get((index - 1) as usize).cloned() else { return };
+            browser.select_artist(&ui, artist.id.clone());
+            let ticket = browser.artist_ticket;
+            let config = (*config_artist).clone();
+            let events = Arc::clone(&hub_artist.events);
+            std::thread::spawn(move || {
+                let result = navidrome::credited_albums(&config, &artist);
+                push_event(&events, HubEvent::ArtistCredits { ticket, result });
+            });
+        }
         show_browser(&ui, &mut browser, &hub_artist);
     });
 
@@ -1994,7 +1996,8 @@ struct Browser {
     shown: navidrome::Catalog,
     artist_id: String,
     query: String,
-    visible_artists: Vec<navidrome::Artist>,
+    artist_ticket: u64,
+    credits: HashSet<String>,
     visible_albums: Vec<navidrome::Album>,
 }
 
@@ -2009,9 +2012,17 @@ impl Browser {
             shown: empty,
             artist_id: String::new(),
             query: String::new(),
-            visible_artists: Vec::new(),
+            artist_ticket: 0,
+            credits: HashSet::new(),
             visible_albums: Vec::new(),
         }
+    }
+
+    fn select_artist(&mut self, ui: &AppWindow, id: String) {
+        self.artist_ticket = self.artist_ticket.wrapping_add(1);
+        self.credits.clear();
+        ui.set_artist_note(if id.is_empty() { "" } else { "Ищем совместные записи…" }.into());
+        self.artist_id = id;
     }
 
     fn artist_name(&self) -> String {
@@ -2241,6 +2252,20 @@ fn apply_hub_events(
                     ui.set_library_busy(false);
                     ui.set_library_error(hub.catalog_error.borrow().clone().into());
                     show_browser(ui, &mut browser, hub);
+                } else if !browser.artist_id.is_empty() {
+                    show_browser(ui, &mut browser, hub);
+                }
+            }
+            HubEvent::ArtistCredits { ticket, result } => {
+                let mut browser = browser.borrow_mut();
+                if browser.artist_ticket != ticket { continue; }
+                match result {
+                    Ok(ids) => {
+                        browser.credits = ids;
+                        ui.set_artist_note(Default::default());
+                        show_browser(ui, &mut browser, hub);
+                    }
+                    Err(message) => ui.set_artist_note(format!("Не удалось проверить совместные записи. {message}").into()),
                 }
             }
             HubEvent::LibraryFound { ticket, result } => {
@@ -2295,7 +2320,7 @@ fn apply_hub_events(
                 let image = pixels.map(image_from_pixels);
                 hub.covers.borrow_mut().finish(id.clone(), image.clone());
                 if let Some(image) = image {
-                    apply_cover(ui, hub, &browser.borrow(), &queue.borrow(), &id, &image);
+                    apply_cover(ui, hub, &queue.borrow(), &id, &image);
                 }
                 continue;
             }
@@ -2583,7 +2608,7 @@ fn navigate(
     {
         let mut browser = browser.borrow_mut();
         browser.query.clear();
-        browser.artist_id.clear();
+        browser.select_artist(ui, String::new());
         browser.shown = browser.catalog.clone();
         show_browser(ui, &mut browser, hub);
     }
@@ -2666,6 +2691,27 @@ fn refresh_home(ui: &AppWindow, hub: &HubState, playing: bool) {
     let previous = ui.get_home_rows();
     let previous_rows = hub.rows.borrow();
     let model: Vec<HomeRow> = rows.iter().enumerate().map(|(source, row)| {
+        let mut displayed = HomeRow {
+            source: source as i32,
+            kind: row.kind.into(),
+            album_id: if row.kind == "album" { row.key.as_str() } else { "" }.into(),
+            song_id: row.song_id.as_str().into(),
+            title: row.title.as_str().into(),
+            detail: row.detail.as_str().into(),
+            accent: row.accent,
+            ..HomeRow::default()
+        };
+        if matches!(pane, home::Pane::Liked | home::Pane::Playlists) {
+            displayed.cover_id = if row.kind == "track" { displayed.song_id.clone() } else { row.cover_id.as_str().into() };
+            displayed.duration = if row.duration_s > 0 {
+                queue::total_clock(row.duration_s).into()
+            } else if matches!(row.kind, "track" | "album" | "playlist") {
+                "—".into()
+            } else {
+                Default::default()
+            };
+            return displayed;
+        }
         // Polling the mix may change captions, not artwork. Keep live images even
         // after the bounded cache evicts them; missing art is not retried per poll.
         let prior = previous_rows.iter().position(|old| {
@@ -2678,17 +2724,9 @@ fn refresh_home(ui: &AppWindow, hub: &HubState, playing: bool) {
             let has_cover = cover.is_some();
             (cover.unwrap_or_default(), has_cover)
         };
-        HomeRow {
-            source: source as i32,
-            kind: row.kind.into(),
-            album_id: if row.kind == "album" { row.key.as_str() } else { "" }.into(),
-            song_id: row.song_id.as_str().into(),
-            title: row.title.as_str().into(),
-            detail: row.detail.as_str().into(),
-            accent: row.accent,
-            has_cover,
-            cover,
-        }
+        displayed.cover = cover;
+        displayed.has_cover = has_cover;
+        displayed
     }).collect();
     drop(previous_rows);
     let sections: Vec<HomeSection> = if pane == home::Pane::Home {
@@ -2953,59 +2991,53 @@ fn append_playables(queue: &RefCell<queue::Queue>, songs: &[hub::Playable]) {
     queue.extend(items.map(playable_item));
 }
 
-fn album_line(album: &navidrome::Album) -> String {
+fn album_detail(album: &navidrome::Album) -> String {
+    let mut parts = Vec::with_capacity(3);
+    if album.year > 0 { parts.push(album.year.to_string()); }
     if album.is_single {
-        return if album.artist.is_empty() { "Сингл".into() } else { format!("Сингл · {}", album.artist) };
+        parts.push("Сингл".into());
+    } else if album.song_count > 0 {
+        parts.push(home::songs_label(album.song_count));
     }
-    if album.song_count <= 1 {
-        return album.artist.clone();
-    }
-    if album.artist.is_empty() {
-        return album.song_count.to_string();
-    }
-    format!("{} · {}", album.artist, album.song_count)
+    if album.duration_s > 0 { parts.push(queue::total_clock(album.duration_s.into())); }
+    parts.join(" · ")
 }
 
 fn show_browser(ui: &AppWindow, browser: &mut Browser, hub: &HubState) {
     let name = browser.artist_name();
-    browser.visible_albums =
-        navidrome::albums_for_artist(&browser.shown.albums, &browser.artist_id, &name);
-    browser.visible_artists = browser.shown.artists.clone();
+    // Choosing an artist from search opens their releases, not just matching titles.
+    let source = if browser.artist_id.is_empty() || browser.catalog.albums.is_empty() {
+        &browser.shown.albums
+    } else {
+        &browser.catalog.albums
+    };
+    let (visible, primary) = navidrome::albums_for_artist(source, &browser.artist_id, &name, &browser.credits);
+    browser.visible_albums = visible;
     let mut artists = vec![ArtistItem {
-        id: String::new().into(),
         name: "Все".into(),
         current: browser.artist_id.is_empty(),
+        initial: Default::default(),
     }];
-    for artist in &browser.visible_artists {
+    for artist in &browser.shown.artists {
         artists.push(ArtistItem {
-            id: artist.id.clone().into(),
-            name: artist.name.clone().into(),
+            name: artist.name.as_str().into(),
+            initial: artist.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default().into(),
             current: artist.id == browser.artist_id,
         });
     }
-    let albums = browser
-        .visible_albums
-        .iter()
-        .map(|album| {
-            let cover = if hub.pane.get() == home::Pane::Library {
-                request_cover(hub, &album.cover_id)
-            } else {
-                hub.covers.borrow().images.get(&album.cover_id).cloned().flatten()
-            };
-            AlbumItem {
-                id: album.id.as_str().into(),
-                title: album.name.as_str().into(),
-                artist: album_line(album).into(),
-                starred: hub.marks.borrow().albums.contains(&album.id),
-                has_cover: cover.is_some(),
-                cover: cover.unwrap_or_default(),
-            }
-        })
-        .collect::<Vec<_>>();
-    ui.set_artists(slint::ModelRc::from(Rc::new(slint::VecModel::from(
-        artists,
-    ))));
-    ui.set_albums(slint::ModelRc::from(Rc::new(slint::VecModel::from(albums))));
+    let marks = hub.marks.borrow();
+    let albums = browser.visible_albums.iter().enumerate().map(|(index, album)| AlbumItem {
+        id: album.id.as_str().into(),
+        title: album.name.as_str().into(),
+        artist: album.artist.as_str().into(),
+        detail: album_detail(album).into(),
+        guest: index >= primary,
+        starred: marks.albums.contains(&album.id),
+        cover_id: album.cover_id.as_str().into(),
+    }).collect::<Vec<_>>();
+    ui.set_artist_name(name.into());
+    ui.set_artists(slint::ModelRc::new(slint::VecModel::from(artists)));
+    ui.set_albums(slint::ModelRc::new(slint::VecModel::from(albums)));
 }
 
 
@@ -3188,57 +3220,76 @@ fn take_queue_step(player: &mut Player, queue: &mut queue::Queue) -> bool {
     player.take_natural_end() && queue.next()
 }
 
-fn bind_queue_artwork(ui: &AppWindow, hub: &Rc<HubState>) {
-    let tiles = Rc::new(slint::VecModel::<QueueThumbnail>::default());
+fn bind_artwork(ui: &AppWindow, hub: &Rc<HubState>) {
+    let tiles = Rc::new(slint::VecModel::default());
     let artwork = ui.global::<QueueArtwork>();
     artwork.set_tiles(tiles.clone().into());
     let window = ui.as_weak();
-    let hub = hub.clone();
+    let state = hub.clone();
     artwork.on_request(move |first, end| {
         let Some(ui) = window.upgrade() else { return false };
-        let rows = ui.get_queue();
-        let first = first as usize;
-        let end = (end as usize).min(rows.row_count());
-        let count = end.saturating_sub(first);
-        ui.global::<QueueArtwork>().set_first(first as i32);
-        while tiles.row_count() > count {
-            tiles.remove(tiles.row_count() - 1);
-        }
-        let mut deferred = false;
-        for (slot, index) in (first..end).enumerate() {
-            let Some(row) = rows.row_data(index) else { continue };
-            let id = row.song_id.as_str();
-            let prior = tiles.row_data(slot);
-            let same = prior.as_ref().filter(|tile| tile.song_id == id);
-            if same.is_some_and(|tile| tile.cover.size().width > 0) {
-                continue;
-            }
-            // The cover worker also serves the player and library. Leave only
-            // a small batch in flight and reconsider the viewport before more.
-            let cache = hub.covers.borrow();
-            let cover = if id.is_empty() || cache.pending.contains(id) {
-                None
-            } else if let Some(image) = cache.images.get(id) {
-                image.clone()
-            } else if cache.pending.len() >= 8 {
-                deferred = true;
-                None
-            } else {
-                drop(cache);
-                request_cover(&hub, id)
-            };
-            if same.is_some() && cover.is_none() {
-                continue;
-            }
-            let tile = QueueThumbnail { song_id: row.song_id, cover: cover.unwrap_or_default() };
-            if prior.is_some() {
-                tiles.set_row_data(slot, tile);
-            } else {
-                tiles.push(tile);
-            }
-        }
-        deferred
+        ui.global::<QueueArtwork>().set_first(first);
+        fill_artwork(&tiles, &state, first, end, ui.get_queue(), |row| row.song_id)
     });
+
+    let tiles = Rc::new(slint::VecModel::default());
+    let artwork = ui.global::<CollectionArtwork>();
+    artwork.set_tiles(tiles.clone().into());
+    let window = ui.as_weak();
+    let state = hub.clone();
+    artwork.on_request(move |first, end, albums| {
+        let Some(ui) = window.upgrade() else { return false };
+        ui.global::<CollectionArtwork>().set_first(first);
+        if albums {
+            fill_artwork(&tiles, &state, first, end, ui.get_albums(), |row| row.cover_id)
+        } else {
+            fill_artwork(&tiles, &state, first, end, ui.get_home_rows(), |row| row.cover_id)
+        }
+    });
+}
+
+fn fill_artwork<T: 'static>(
+    tiles: &slint::VecModel<ArtworkTile>, hub: &HubState, first: i32, end: i32,
+    rows: slint::ModelRc<T>, cover_of: impl Fn(T) -> slint::SharedString,
+) -> bool {
+    let range = first as usize..(end as usize).min(rows.row_count());
+    while tiles.row_count() > range.len() {
+        tiles.remove(tiles.row_count() - 1);
+    }
+    let mut deferred = false;
+    for (slot, index) in range.enumerate() {
+        let Some(row) = rows.row_data(index) else { continue };
+        let cover_id = cover_of(row);
+        let id = cover_id.as_str();
+        let prior = tiles.row_data(slot);
+        let same = prior.as_ref().filter(|tile| tile.cover_id == id);
+        if same.is_some_and(|tile| tile.cover.size().width > 0) {
+            continue;
+        }
+        // Leave room for the player and reconsider the viewport before each batch.
+        let cache = hub.covers.borrow();
+        let cover = if id.is_empty() || cache.pending.contains(id) {
+            None
+        } else if let Some(image) = cache.images.get(id) {
+            image.clone()
+        } else if cache.pending.len() >= 8 {
+            deferred = true;
+            None
+        } else {
+            drop(cache);
+            request_cover(hub, id)
+        };
+        if same.is_some() && cover.is_none() {
+            continue;
+        }
+        let tile = ArtworkTile { cover_id, cover: cover.unwrap_or_default() };
+        if prior.is_some() {
+            tiles.set_row_data(slot, tile);
+        } else {
+            tiles.push(tile);
+        }
+    }
+    deferred
 }
 
 fn show_queue(ui: &AppWindow, queue: &queue::Queue, hub: &HubState) {
@@ -3325,34 +3376,23 @@ fn apply_home_cover(
 fn apply_cover(
     ui: &AppWindow,
     hub: &HubState,
-    browser: &Browser,
     queue: &queue::Queue,
     id: &str,
     image: &slint::Image,
 ) {
-    let tiles = ui.global::<QueueArtwork>().get_tiles();
-    for (slot, mut tile) in tiles.iter().enumerate() {
-        if tile.song_id == id {
-            tile.cover = image.clone();
-            tiles.set_row_data(slot, tile);
-        }
-    }
-    let rows = hub.rows.borrow();
-    apply_home_cover(&ui.get_home_rows(), &rows, id, image);
-    for section in ui.get_home_sections().iter() {
-        apply_home_cover(&section.items, &rows, id, image);
-    }
-    let albums = ui.get_albums();
-    for (index, album) in browser.visible_albums.iter().enumerate() {
-        if album.cover_id != id {
-            continue;
-        }
-        if let Some(mut displayed) = albums.row_data(index) {
-            if displayed.id == album.id.as_str() {
-                displayed.cover = image.clone();
-                displayed.has_cover = true;
-                albums.set_row_data(index, displayed);
+    for tiles in [ui.global::<QueueArtwork>().get_tiles(), ui.global::<CollectionArtwork>().get_tiles()] {
+        for (slot, mut tile) in tiles.iter().enumerate() {
+            if tile.cover_id == id {
+                tile.cover = image.clone();
+                tiles.set_row_data(slot, tile);
             }
+        }
+    }
+    if hub.pane.get() == home::Pane::Home {
+        let rows = hub.rows.borrow();
+        apply_home_cover(&ui.get_home_rows(), &rows, id, image);
+        for section in ui.get_home_sections().iter() {
+            apply_home_cover(&section.items, &rows, id, image);
         }
     }
     if hub.album_preview.borrow().as_ref().is_some_and(|album| album.cover_id == id) {
@@ -3446,18 +3486,38 @@ fn image_from_pixels(pixels: CoverPixels) -> slint::Image {
 mod tests {
     use super::*;
 
+    pub(super) fn offscreen_player() -> (AppWindow, impl Fn(u64)) {
+        use slint::platform::{self, Platform, WindowAdapter};
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+
+        struct Offscreen(Rc<std::cell::Cell<Duration>>);
+        impl Platform for Offscreen {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+            }
+            fn duration_since_start(&self) -> Duration { self.0.get() }
+        }
+        let clock = Rc::new(std::cell::Cell::new(Duration::ZERO));
+        platform::set_platform(Box::new(Offscreen(clock.clone()))).unwrap();
+        let advance = move |ms| {
+            clock.set(clock.get() + Duration::from_millis(ms));
+            platform::update_timers_and_animations();
+        };
+        let ui = AppWindow::new().unwrap();
+        ui.show().unwrap();
+        (ui, advance)
+    }
+
     #[test]
     fn late_cover_updates_only_current_identity_and_every_duplicate() {
         let rows = vec![
             home::Row {
                 kind: "album", key: "new".into(), title: "Same title".into(),
-                detail: String::new(), cover_id: "new-art".into(), accent: false,
-                song_id: String::new(),
+                cover_id: "new-art".into(), ..home::Row::default()
             },
             home::Row {
                 kind: "album", key: "old".into(), title: "Same title".into(),
-                detail: String::new(), cover_id: "old-art".into(), accent: false,
-                song_id: String::new(),
+                cover_id: "old-art".into(), ..home::Row::default()
             },
         ];
         let displayed = |source| HomeRow {

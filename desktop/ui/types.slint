@@ -25,8 +25,9 @@ export struct AlbumItem {
     title: string,
     artist: string,
     starred: bool,
-    cover: image,
-    has-cover: bool,
+    cover-id: string,
+    detail: string,
+    guest: bool,
 }
 
 export struct CatalogHit {
@@ -44,13 +45,15 @@ export struct CatalogHit {
 }
 
 export struct ArtistItem {
-    id: string,
+    initial: string,
     name: string,
     current: bool,
 }
 
 export struct HomeRow {
     source: int,
+    cover-id: string,
+    duration: string,
     cover: image,
     has-cover: bool,
     kind: string,
