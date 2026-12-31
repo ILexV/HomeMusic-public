@@ -6,13 +6,14 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use slint::ComponentHandle;
 use crate::feature_context::Context;
-use crate::player::{AudioTrack, Normalization};
+use crate::player::{AudioTrack, Normalization, Processing};
+use crate::AudioModes;
 
 struct AlbumJob {
-    token: u64, revision: u64, prefs: Arc<crate::recordings::Preferences>,
+    token: u64, next: bool, revision: u64, prefs: Arc<crate::recordings::Preferences>,
     item: crate::queue::Item, track: AudioTrack,
 }
-struct AlbumResult { token: u64, revision: u64, track: AudioTrack, tracks: Vec<AudioTrack> }
+struct AlbumResult { token: u64, next: bool, revision: u64, track: AudioTrack, tracks: Vec<AudioTrack> }
 
 pub(crate) struct State {
     ctx: Context,
@@ -24,6 +25,7 @@ pub(crate) struct State {
     token: Cell<Option<u64>>,
     revision: Cell<u64>,
     album_requested: Cell<bool>,
+    next_requested: Cell<Option<u64>>,
     jobs: mpsc::SyncSender<AlbumJob>,
     results: RefCell<mpsc::Receiver<AlbumResult>>,
     settings: Arc<Mutex<Option<String>>>,
@@ -68,7 +70,7 @@ pub(crate) fn bind(ctx: &Context, tools: &crate::ToolsWindow) -> Rc<State> {
                 if cache.len() == 16 { cache.pop_front(); }
                 cache.push_back((job.track.album.clone(), tracks.clone()));
             }
-            if output.send(AlbumResult { token: job.token, revision, track: job.track, tracks }).is_err() { break; }
+            if output.send(AlbumResult { token: job.token, next: job.next, revision, track: job.track, tracks }).is_err() { break; }
         }
     });
     let settings = std::fs::read(crate::paths::dir().join("audio-settings.json")).ok()
@@ -77,6 +79,14 @@ pub(crate) fn bind(ctx: &Context, tools: &crate::ToolsWindow) -> Rc<State> {
     let overlap = settings["overlap_album"].as_bool().unwrap_or(false);
     let beat_mix = settings["beat_mix"].as_bool().unwrap_or(false);
     let mode = mode_from_index(settings["normalization"].as_i64().unwrap_or(0) as i32);
+    let processing = Processing {
+        pure: settings["pure"].as_bool().unwrap_or(false),
+        night: settings["night"].as_bool().unwrap_or(false),
+        automatic: settings["automatic"].as_bool().unwrap_or(false),
+        trim: settings["trim"].as_bool().unwrap_or(false),
+    };
+    set_modes(tools, processing);
+    ctx.player.borrow_mut().set_processing(processing);
     tools.set_audio_crossfade(crossfade as f32);
     tools.set_audio_overlap_album(overlap);
     tools.set_audio_beat_mix(beat_mix);
@@ -87,9 +97,18 @@ pub(crate) fn bind(ctx: &Context, tools: &crate::ToolsWindow) -> Rc<State> {
     let state = Rc::new(State {
         ctx: ctx.clone(), tools: tools.as_weak(), timer: slint::Timer::default(),
         tick: Cell::new(0), token: Cell::new(None), revision: Cell::new(0), album_requested: Cell::new(false),
+        next_requested: Cell::new(None),
         meter: RefCell::default(), frame_timer: slint::Timer::default(),
         jobs, results: RefCell::new(results), crossfade: Cell::new(crossfade), overlap: Cell::new(overlap),
         settings: settings_pending, save_signal,
+    });
+    let weak = Rc::downgrade(&state);
+    tools.global::<AudioModes>().on_change(move |pure, night, automatic, trim| {
+        let Some(state) = weak.upgrade() else { return; };
+        let modes = Processing { pure, night, automatic, trim };
+        state.ctx.player.borrow_mut().set_processing(modes);
+        if let Some(tools) = state.tools.upgrade() { set_modes(&tools, modes); }
+        state.save();
     });
     let weak = Rc::downgrade(&state);
     tools.on_audio_set_crossfade(move |seconds| {
@@ -138,9 +157,20 @@ pub(crate) fn bind(ctx: &Context, tools: &crate::ToolsWindow) -> Rc<State> {
     state
 }
 
+fn set_modes(tools: &crate::ToolsWindow, modes: Processing) {
+    let audio = tools.global::<AudioModes>();
+    audio.set_pure(modes.pure);
+    audio.set_night(modes.night);
+    audio.set_automatic(modes.automatic);
+    audio.set_trim(modes.trim);
+}
+
 impl State {
     fn save(&self) {
+        if self.ctx.player.borrow().prepared_audio().is_none() { self.next_requested.set(None); }
+        let modes = self.ctx.player.borrow().processing();
         let value = serde_json::json!({
+            "pure": modes.pure, "night": modes.night, "automatic": modes.automatic, "trim": modes.trim,
             "crossfade": self.crossfade.get(), "overlap_album": self.overlap.get(),
             "beat_mix": self.ctx.player.borrow().beat_mix(),
             "normalization": mode_index(self.ctx.player.borrow().normalization()),
@@ -167,13 +197,16 @@ impl State {
                 if active { self.frame_timer.restart(); } else { self.frame_timer.stop(); }
             }
         }
-        if tick % 10 != 0 { return; }
+        if tick % 10 != 0 || self.ctx.player.borrow().promotion_pending() { return; }
         let token = self.ctx.queue.borrow().current_token();
         let revision = self.ctx.hub.recording_revision.get();
         let prefs = self.ctx.hub.recordings.borrow();
-        if self.revision.replace(revision) != revision || self.token.get() != token || self.ctx.player.borrow().needs_audio_context() {
+        let changed = self.revision.replace(revision) != revision;
+        if changed { self.ctx.player.borrow_mut().invalidate_audio_analysis(); }
+        if changed || self.token.get() != token || self.ctx.player.borrow().needs_audio_context() {
             self.token.set(token);
             self.album_requested.set(false);
+            self.next_requested.set(None);
             if let (Some(item), Some((target, cookie))) = (self.ctx.queue.borrow().current().cloned(), self.ctx.current_target()) {
                 self.ctx.player.borrow_mut().set_audio_context(AudioTrack {
                     key: media_key(&item, &prefs), target, cookie, album: String::new(),
@@ -181,21 +214,37 @@ impl State {
             }
         }
         while let Ok(result) = self.results.borrow_mut().try_recv() {
-            if Some(result.token) == token && result.revision == revision {
+            if result.revision != revision { continue; }
+            if result.next && Some(result.token) == self.ctx.queue.borrow().peek_next_token() {
+                self.ctx.player.borrow_mut().prepared_album(result.track, result.tracks);
+            } else if !result.next && Some(result.token) == token {
                 self.ctx.player.borrow_mut().set_audio_context(result.track, result.tracks);
             }
         }
-        if self.ctx.player.borrow().normalization() == Normalization::Album && !self.album_requested.get() {
+        let album = self.ctx.player.borrow().analyzes_album();
+        if album && !self.album_requested.get() {
             if let (Some(token), Some(item), Some((target, cookie))) =
                 (token, self.ctx.queue.borrow().current().cloned(), self.ctx.current_target()) {
                 let track = AudioTrack { key: media_key(&item, &prefs), target, cookie, album: String::new() };
-                if self.jobs.try_send(AlbumJob { token, revision, prefs: prefs.clone(), item, track }).is_ok() { self.album_requested.set(true); }
+                if self.jobs.try_send(AlbumJob { token, next: false, revision, prefs: prefs.clone(), item, track }).is_ok() {
+                    self.album_requested.set(true);
+                }
             }
         }
         let mut player = self.ctx.player.borrow_mut();
+        if album {
+            let queue = self.ctx.queue.borrow();
+            if let (Some(token), Some(item), Some(track)) = (queue.peek_next_token(), queue.peek_next(), player.prepared_audio()) {
+                if self.next_requested.get() != Some(token) {
+                    let job = AlbumJob { token, next: true, revision, prefs: prefs.clone(), item: item.clone(), track: track.clone() };
+                    if self.jobs.try_send(job).is_ok() { self.next_requested.set(Some(token)); }
+                }
+            } else { self.next_requested.set(None); }
+        }
         player.poll_normalization();
         if let Some(tools) = self.tools.upgrade() {
             tools.set_audio_status(player.normalization_status().into());
+            tools.global::<AudioModes>().set_detail(player.transition_status().into());
         }
     }
 }
@@ -206,17 +255,18 @@ fn mode_from_index(index: i32) -> Normalization {
 fn mode_index(mode: Normalization) -> i32 {
     match mode { Normalization::Off => 0, Normalization::Track => 1, Normalization::Album => 2 }
 }
-fn media_key(item: &crate::queue::Item, prefs: &crate::recordings::Preferences) -> String {
+pub(crate) fn media_key(item: &crate::queue::Item, prefs: &crate::recordings::Preferences) -> String {
     if let Some(file) = prefs.selected(item) { return file.into(); }
-    if !item.id.is_empty() { format!("nd:{}", item.id) }
-    else if !item.listen_ref.is_empty() { item.listen_ref.clone() }
+    if !item.listen_ref.is_empty() { item.listen_ref.clone() }
+    else if !item.id.is_empty() { format!("nd:{}", item.id) }
     else { format!("file:{}", item.path) }
 }
 
 fn resolve_album(config: &crate::navidrome::ServerConfig, hub: &Arc<crate::hub::Hub>, item: &crate::queue::Item,
                  track: &mut AudioTrack, prefs: &crate::recordings::Preferences, revision: u64) -> Option<Vec<AudioTrack>> {
-    if !item.id.is_empty() {
+    if !item.id.is_empty() && (item.listen_ref.is_empty() || item.listen_ref.starts_with("nd:")) {
         let (id, album) = crate::navidrome::song_album(config, &item.id).ok()?;
+        if !album.tracks.iter().any(|song| song.id == item.id) { return None; }
         track.album = format!("nd:{id}:{revision}");
         return Some(album.tracks.into_iter().map(|song| {
             let reference = format!("nd:{}", song.id);

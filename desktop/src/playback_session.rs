@@ -403,6 +403,60 @@ mod tests {
     }
 
     #[test]
+    fn no_repeats_reopens_after_a_jump_move_and_undo_without_replaying_or_skipping() {
+        use crate::queue::Shuffle;
+        let mut q = queue();
+        q.extend([Item::file("/music/four.flac", "Four"), Item::file("/music/five.flac", "Five")]);
+        q.set_shuffle(Shuffle::NoRepeats);
+        let selected = q.items()[4].title.clone();
+        q.select(4);
+        assert!(q.move_item(2, 0)); // an already heard occurrence moved behind the cursor
+        assert!(q.remove_with_undo(0));
+        assert!(q.undo_removal());
+        let expected = q.peek_next().cloned();
+        let bytes = encode("listener", &q, 17.25, "", None).unwrap();
+        assert!(decode(&bytes, "another listener").is_none());
+        let saved = decode(&bytes, "listener").unwrap();
+        assert_eq!(saved.position_s, 17.25);
+        let mut restored = saved.queue;
+        assert_eq!(restored.shuffle(), Shuffle::NoRepeats);
+        assert_eq!(restored.index(), q.index());
+        assert_eq!(restored.items(), q.items());
+        assert_eq!(restored.peek_next(), expected.as_ref());
+        let mut titles = Vec::new();
+        while restored.next() { titles.push(restored.current().unwrap().title.clone()); }
+        assert_eq!(titles, ["External", if selected == "Four" { "Five" } else { "Four" }, "One"]);
+        assert!(!decode(&encode("listener", &restored, 0.0, "", None).unwrap(), "listener")
+            .unwrap().queue.next());
+    }
+
+    #[test]
+    fn applied_analysis_reopens_without_reanalysis_and_off_restores_each_occurrence() {
+        use crate::queue::Shuffle;
+        for mode in [Shuffle::Musical, Shuffle::Forgotten, Shuffle::Rising] {
+            let mut q = queue();
+            q.extend([Item::file("/other", "Other")]);
+            q.select(1);
+            let original = q.items().to_vec();
+            let current = q.current_token();
+            q.set_shuffle(mode);
+            assert!(q.apply_smooth_order(q.revision(), &[0, 2, 1]));
+            assert_eq!(q.current_token(), current);
+            let bytes = encode("listener", &q, 15.0, "", None).unwrap();
+            let mut restored = decode(&bytes, "listener").unwrap();
+            assert_eq!(restored.position_s, 15.0);
+            assert_eq!(restored.queue.shuffle(), mode);
+            assert_eq!(restored.queue.requested(), None);
+            assert_eq!(restored.queue.index(), Some(1));
+            assert_eq!(restored.queue.items(), q.items());
+            assert_eq!(restored.queue.peek_next().unwrap().title, "Other");
+            restored.queue.set_shuffle(Shuffle::Off);
+            assert_eq!(restored.queue.items(), original);
+            assert_eq!(restored.queue.index(), Some(1));
+        }
+    }
+
+    #[test]
     fn round_trip_retains_duplicates_selection_local_paths_refs_and_safe_wave() {
         let fixture = Fixture::new();
         let config = config();

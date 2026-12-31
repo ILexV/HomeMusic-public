@@ -76,13 +76,10 @@ def _gen_block(offered: Counter, matched: list[tuple[str, Attempt]], liked: Coun
     return sorted(out.values(), key=lambda x: (-x["offered"], -x["started"], x["generator"]))
 
 
-def _adopted(h: History, kind: str, inside) -> int:
-    """Tracks first heard from the mix/wave, then liked or deliberately chosen at least twice."""
-    first: dict[str, Attempt] = {}
-    for a in h.attempts:
-        if a.heard_at is not None and a.key not in first:
-            first[a.key] = a
-    cohort = {key: a for key, a in first.items() if source(a) == kind and inside(a.heard_at)}
+def adopted_tracks(h: History, cohort: dict[str, Attempt]) -> dict[str, str]:
+    """Given the first hearing of each recommendation, identify subsequent likes or two manual returns."""
+    if not cohort:
+        return {}
     manual = Counter()
     for x in h.attempts:
         discovery = cohort.get(x.key)
@@ -90,9 +87,26 @@ def _adopted(h: History, kind: str, inside) -> int:
                 x.heard_outcome_at is not None and manual[x.key] < 2 and source(x) in SELF_SELECTED and
                 attempt_trigger(x.events) == "manual"):
             manual[x.key] += 1
-    return sum(manual[key] >= 2 or any(
-        m.kind == "like" and m.ts > a.heard_at and launches.mark_aliases(h, m) & a.aliases for m in h.marks
-    ) for key, a in cohort.items())
+    likes = {}
+    for m in h.marks:  # ordered by timestamp
+        if m.kind == "like" and m.target_type == "track":
+            for alias in launches.mark_aliases(h, m):
+                likes[alias] = m.ts
+    adopted = {}
+    for key, a in cohort.items():
+        if any(alias in likes and likes[alias] > a.heard_at for alias in a.aliases):
+            adopted[key] = "like"
+        elif manual[key] >= 2:
+            adopted[key] = "returns"
+    return adopted
+
+
+def _adopted(h: History, kind: str, inside) -> int:
+    first: dict[str, Attempt] = {}
+    for a in h.attempts:
+        if a.heard_at is not None and a.key not in first:
+            first[a.key] = a
+    return len(adopted_tracks(h, {key: a for key, a in first.items() if source(a) == kind and inside(a.heard_at)}))
 
 
 async def listening(s: AsyncSession, user: User, start: date, end: date, timezone: str, now: datetime,
@@ -335,4 +349,4 @@ async def overview(s: AsyncSession, users: list[tuple[User, bool]], start: date,
             "users": rows, "totals": {k: sum(r[k] for r in counted) for k in keys} | {"users": len(counted)}}
 
 
-__all__ = ["bounds", "listening", "overview", "period"]
+__all__ = ["adopted_tracks", "bounds", "listening", "local", "overview", "period", "source"]

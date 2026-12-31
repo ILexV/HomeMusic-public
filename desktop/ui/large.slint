@@ -1,4 +1,4 @@
-import { Button } from "std-widgets.slint";
+import { Button, ListView } from "std-widgets.slint";
 import { GenreWavePicker } from "genre-wave.slint";
 import { AlbumMenu, ItemActions, TrackList } from "item-menus.slint";
 import { DiscoveryLinks } from "similar.slint";
@@ -7,7 +7,7 @@ import { NowPlayingAudio, QualityBadge, TrackTitle } from "theme.slint";
 import { AlbumDetail } from "album.slint";
 import { QueueView } from "queue.slint";
 import { CollectionView } from "collection.slint";
-import { AlbumItem, AlbumSections, ArtistItem, CatalogHit, HomeRow, HomeSection, QueueItem } from "types.slint";
+import { AlbumItem, AlbumSections, ArtistItem, CatalogHit, HomeActions, HomeRow, HomeSection, QueueItem } from "types.slint";
 
 component NavigationItem inherits Rectangle {
     in property <string> label;
@@ -153,39 +153,178 @@ component FeatureCard inherits Rectangle {
     touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 
+component PinEditor inherits VerticalLayout {
+    in property <bool> library-busy;
+    in property <string> library-error;
+    changed library-busy => { if !root.library-busy && HomeActions.artists { HomeActions.search(); } }
+    spacing: 6px;
+    HorizontalLayout {
+        spacing: 6px;
+        for title[i] in ["Исполнители", "Плейлисты"] : Button {
+            text: title;
+            checked: HomeActions.artists == (i == 0);
+            clicked => {
+                HomeActions.artists = i == 0;
+                HomeActions.query = "";
+                HomeActions.manage();
+            }
+        }
+        SearchField {
+            hint: "Поиск";
+            text <=> HomeActions.query;
+            edited(value) => { HomeActions.search(); }
+        }
+    }
+    if HomeActions.choices.length == 0 : Text {
+        text: HomeActions.artists && root.library-busy ? "Загружаем исполнителей…" :
+            HomeActions.artists && root.library-error != "" ? root.library-error :
+            HomeActions.loading && !HomeActions.artists ? "Загружаем плейлисты…" :
+            HomeActions.query != "" ? "Ничего не найдено" :
+            HomeActions.artists ? "В библиотеке нет исполнителей" : "В библиотеке нет плейлистов";
+        color: Theme.muted; font-size: 12px;
+    }
+    if HomeActions.choices.length > 0 : ListView {
+        height: min(5, HomeActions.choices.length) * 38px;
+        for choice in HomeActions.choices : HorizontalLayout {
+            height: 38px; padding: 3px; spacing: 8px; cross-axis-alignment: center;
+            Glyph { kind: HomeActions.artists ? "vinyl" : "playlist"; tint: choice.pinned ? Theme.orange : Theme.dim; }
+            Text { text: choice.name; color: Theme.text; font-size: 13px; overflow: elide; horizontal-stretch: 1; }
+            Button {
+                text: choice.pinned ? "Открепить" : "Закрепить";
+                accessible-label: self.text + " · " + choice.name;
+                enabled: !HomeActions.saving;
+                clicked => { HomeActions.toggle(choice.id, HomeActions.artists); }
+            }
+        }
+    }
+}
+
 component HomeCard inherits Rectangle {
     in property <HomeRow> item;
     callback clicked();
-    width: root.item.kind == "radio" ? 160px : 136px;
-    height: root.item.kind == "radio" ? 64px : 190px;
-    border-radius: 9px;
-    background: touch.has-hover ? Theme.raised : Theme.panel;
-    if root.item.kind == "radio" : HorizontalLayout {
-        padding: 10px;
-        spacing: 10px;
-        cross-axis-alignment: center;
+    callback reveal();
+    private property <bool> pin: root.item.kind == "artist" || root.item.kind == "playlist";
+    private property <bool> compact: root.pin || root.item.kind == "resume" || root.item.kind == "radio";
+    private property <bool> active: touch.has-hover || keys.has-focus;
+    private property <bool> opens: root.item.kind == "album" || root.item.kind == "release" || root.pin;
+    border-radius: 10px;
+    background: root.active ? Theme.raised : Theme.panel;
+    border-width: keys.has-focus ? 1px : 0px;
+    border-color: Theme.orange;
+    accessible-role: button;
+    accessible-label: root.item.title + " · " + root.item.detail;
+    accessible-action-default => { root.clicked(); }
+    keys := FocusScope {
+        focus-gained => { root.reveal(); }
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                if !event.repeat { root.clicked(); }
+                return accept;
+            }
+            reject
+        }
+    }
+    if root.compact : HorizontalLayout {
+        padding: 8px; padding-right: root.pin ? 40px : 8px;
+        spacing: 9px; cross-axis-alignment: center;
         Rectangle {
-            width: 40px; height: 40px; border-radius: 20px;
-            background: Theme.orange.with-alpha(12%);
-            clip: true;
+            width: root.item.kind == "radio" ? 40px : 52px; height: self.width;
+            border-radius: root.item.kind == "artist" || root.item.kind == "radio" ? self.width / 2 : 7px;
+            background: Theme.orange.with-alpha(12%); clip: true;
             if root.item.has-cover : Image { source: root.item.cover; width: 100%; height: 100%; image-fit: cover; }
-            if !root.item.has-cover || touch.has-hover : Rectangle {
+            if !root.item.has-cover || root.active : Rectangle {
                 background: root.item.has-cover ? #0008 : transparent;
-                Glyph { kind: touch.has-hover ? "play" : "spectrum"; tint: Theme.orange; x: 12px; y: 12px; }
+                Glyph {
+                    kind: root.active ? (root.opens ? "chevron" : "play") :
+                        root.item.kind == "radio" ? "spectrum" : root.item.kind == "playlist" ? "playlist" :
+                        root.item.kind == "resume" ? "clock" : "vinyl";
+                    tint: root.item.has-cover ? white : Theme.orange;
+                    x: (parent.width - self.width) / 2; y: self.x;
+                }
             }
         }
-        Text { text: root.item.title; color: Theme.text; font-size: 12px; overflow: elide; horizontal-stretch: 1; }
+        VerticalLayout {
+            horizontal-stretch: 1; min-width: 0px; spacing: 3px; alignment: center;
+            Text { text: root.item.title; color: Theme.text; font-size: 13px; font-weight: 600; overflow: elide; }
+            if root.item.detail != "" : Text {
+                text: root.item.detail; color: root.item.kind == "resume" ? Theme.orange : Theme.muted;
+                font-size: 12px; overflow: elide;
+            }
+        }
     }
-    if root.item.kind != "radio" : VerticalLayout {
-        padding: 4px;
-        spacing: 5px;
-        CoverArt { width: 128px; height: 128px; cover: root.item.cover; has-cover: root.item.has-cover; mark: 36px; }
-        Text { text: root.item.title; color: root.item.accent ? Theme.orange : Theme.text; font-size: 13px; overflow: elide; }
-        Text { text: root.item.detail; color: Theme.muted; font-size: 11px; overflow: elide; }
+    if !root.compact : VerticalLayout {
+        padding: 5px; spacing: 4px;
+        CoverArt {
+            height: self.width; cover: root.item.cover; has-cover: root.item.has-cover; mark: 42px;
+            if root.active : Rectangle {
+                x: parent.width - 42px; y: parent.height - 42px;
+                width: 34px; height: 34px; border-radius: 17px; background: Theme.orange;
+                Glyph { kind: root.opens ? "chevron" : "play"; x: 9px; y: 9px; tint: Theme.on-accent; }
+            }
+        }
+        Text { text: root.item.title; color: root.item.accent ? Theme.orange : Theme.text; font-size: 13px; font-weight: 600; overflow: elide; }
+        Text { text: root.item.detail; color: Theme.muted; font-size: 12px; overflow: elide; }
         Rectangle { vertical-stretch: 1; }
     }
     touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
     if root.item.kind == "album" : AlbumMenu { album-id: root.item.album-id; }
+    if root.pin : Button {
+        width: 28px; height: 28px; x: parent.width - self.width - 6px; y: 20px;
+        text: "×"; accessible-label: "Открепить · " + root.item.title;
+        enabled: !HomeActions.saving;
+        clicked => { HomeActions.unpin(root.item.source); }
+        Tooltip { text: @markdown("Открепить"); }
+    }
+    Tooltip { text: @markdown("\{root.item.title}  \n\{root.item.detail}"); }
+}
+
+component HomeRail inherits VerticalLayout {
+    in property <HomeSection> section;
+    callback pick(int);
+    callback reveal();
+    private property <string> kind: root.section.items[0].kind;
+    private property <bool> pin: root.kind == "artist" || root.kind == "playlist";
+    private property <bool> featured: root.kind == "recommend" || root.kind == "discovery";
+    private property <length> card-width: root.kind == "radio" ? 160px : root.kind == "resume" ? 280px :
+        root.pin ? 220px : root.featured ? clamp((rail.width - 8px) / 2, 154px, 198px) : 144px;
+    private property <length> step: root.card-width + 8px;
+    private property <length> left-limit: min(0px, rail.width - rail.content-width);
+    spacing: 6px;
+    HorizontalLayout {
+        spacing: 5px; cross-axis-alignment: center;
+        Text {
+            text: root.section.title; color: Theme.text; font-size: 15px; font-weight: 600;
+            horizontal-stretch: 1; overflow: elide;
+        }
+        if root.left-limit < 0px : Button {
+            text: "‹"; accessible-label: "Назад · " + root.section.title; width: 30px; height: 26px;
+            enabled: rail.content-x < 0px;
+            clicked => { rail.content-x = min(0px, rail.content-x + root.step); }
+        }
+        if root.left-limit < 0px : Button {
+            text: "›"; accessible-label: "Вперёд · " + root.section.title; width: 30px; height: 26px;
+            enabled: rail.content-x > root.left-limit;
+            clicked => { rail.content-x = max(root.left-limit, rail.content-x - root.step); }
+        }
+    }
+    rail := Flickable {
+        height: root.kind == "radio" ? 58px : root.pin || root.kind == "resume" ? 68px : root.card-width + 48px;
+        content-height: self.height;
+        content-width: root.section.items.length * root.step - 8px;
+        for item[i] in root.section.items : HomeCard {
+            item: item;
+            width: root.card-width; height: rail.height;
+            x: i * root.step;
+            clicked => { root.pick(item.source); }
+            reveal => {
+                if self.x + rail.content-x < 0px { rail.content-x = -self.x; }
+                else if self.x + self.width + rail.content-x > rail.width {
+                    rail.content-x = rail.width - self.x - self.width;
+                }
+                root.reveal();
+            }
+        }
+    }
 }
 
 // New arrivals are scanned by name: keep covers small and use the available pane width for text.
@@ -437,11 +576,12 @@ export component Large inherits Rectangle {
                             else if root.album-open { root.close-album(); }
                         }
                     }
+                    NavigationItem { height: 32px; label: "Студия  ·  Ctrl+K"; clicked => { root.navigate("studio"); } }
                     Rectangle { vertical-stretch: 1; min-height: 4px; }
                     Text { height: 24px; text: "СЕЙЧАС ИГРАЕТ"; color: Theme.dim; font-size: 10px; font-weight: 600; }
                     NowPlayingArt {
                         width: 176px;
-                        height: 176px;
+                        min-height: 104px; preferred-height: 176px; max-height: 176px;
                         cover: root.cover;
                         visualizer-mode: root.visualizer-mode;
                         spectrum-levels: root.spectrum-levels;
@@ -539,7 +679,7 @@ export component Large inherits Rectangle {
                     album-download => { root.album-download(); }
                     album-play-row(index) => { root.album-play-row(index); }
                 }
-                if !root.album-open && !root.catalog-open && (root.library-busy || root.library-error != "") : Rectangle {
+                if !root.album-open && !root.catalog-open && (!root.home-open || root.home-page != "home") && (root.library-busy || root.library-error != "") : Rectangle {
                     vertical-stretch: 1;
                     EmptyNote { message: root.library-busy ? "Загрузка библиотеки…" : root.library-error; error: !root.library-busy; }
                 }
@@ -567,10 +707,10 @@ export component Large inherits Rectangle {
                         }
                     }
                 }
-                if !root.album-open && !root.library-busy && root.library-error == "" && !root.catalog-open && root.home-open && root.home-page == "home" : Rectangle {
+                if !root.album-open && !root.catalog-open && root.home-open && root.home-page == "home" : Rectangle {
                     vertical-stretch: 1;
                     min-height: 40px;
-                    ScrollPort {
+                    home-port := ScrollPort {
                         scroll-y <=> root.home-scroll-y;
                         VerticalLayout {
                             spacing: 16px;
@@ -583,34 +723,48 @@ export component Large inherits Rectangle {
                                     clicked => { root.pick-home(item.source); }
                                 }
                             }
-                            GenreWavePicker {
+                            HorizontalLayout {
+                                spacing: 6px;
+                                genres := Button { text: "Волна по жанру"; checkable: true; }
+                                Button {
+                                    text: HomeActions.opened ? "Готово" : "Закрепить на главной";
+                                    checked: HomeActions.opened;
+                                    clicked => {
+                                        HomeActions.opened = !HomeActions.opened;
+                                        if HomeActions.opened { HomeActions.manage(); }
+                                    }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            if genres.checked : GenreWavePicker {
                                 genres: root.wave-genres;
                                 busy: root.wave-start-busy;
                                 start(first, second, percent) => { root.start-genre-wave(first, second, percent); }
                             }
-                            for section in root.home-sections : VerticalLayout {
-                                spacing: 8px;
+                            if HomeActions.opened : PinEditor {
+                                library-busy: root.library-busy;
+                                library-error: root.library-error;
+                            }
+                            if HomeActions.status != "" : Text { text: HomeActions.status; color: Theme.orange; font-size: 12px; wrap: word-wrap; }
+                            for section in root.home-sections : shelf := VerticalLayout {
                                 if section.newest : NewArrivals {
                                     section: section;
                                     expanded <=> root.newest-expanded;
                                     open-album(index) => { root.pick-home(index); }
                                     all-albums => { root.navigate("albums"); }
                                 }
-                                if !section.newest : Text { text: section.title; color: Theme.text; font-size: 15px; font-weight: 600; }
-                                if !section.newest : Rectangle {
-                                    height: section.items[0].kind == "radio" ? 68px : 198px;
-                                    clip: true;
-                                    Flickable {
-                                        width: 100%;
-                                        height: 100%;
-                                        HorizontalLayout {
-                                            spacing: 8px;
-                                            alignment: start;
-                                            for item in section.items : HomeCard { item: item; clicked => { root.pick-home(item.source); } }
+                                if !section.newest : HomeRail {
+                                    section: section;
+                                    pick(index) => { root.pick-home(index); }
+                                    reveal => {
+                                        if shelf.y + home-port.scroll-y < 0px { home-port.scroll-y = -shelf.y; }
+                                        else if shelf.y + shelf.height + home-port.scroll-y > home-port.height {
+                                            home-port.scroll-y = home-port.height - shelf.y - shelf.height;
                                         }
                                     }
                                 }
                             }
+                            if HomeActions.notice != "" : Text { text: HomeActions.notice; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
                         }
                     }
                 }

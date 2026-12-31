@@ -1,5 +1,14 @@
 import { CheckBox, ComboBox, Slider } from "std-widgets.slint";
-import { Theme } from "theme.slint";
+import { Theme, ScrollPort } from "theme.slint";
+
+export global AudioModes {
+    in-out property <bool> pure;
+    in-out property <bool> night;
+    in-out property <bool> automatic;
+    in-out property <bool> trim;
+    in-out property <string> detail;
+    callback change(bool, bool, bool, bool);
+}
 
 export component AudioPanel inherits Rectangle {
     in property <float> audio-crossfade;
@@ -11,46 +20,79 @@ export component AudioPanel inherits Rectangle {
     callback audio-set-overlap-album(bool);
     callback audio-set-beat-mix(bool);
     callback audio-set-normalization(int);
+    private property <bool> blend: !AudioModes.pure && (AudioModes.automatic || root.audio-crossfade > 0);
     background: Theme.panel;
-    VerticalLayout {
-        padding: 24px;
-        spacing: 10px;
-        Text { text: "Звук и переходы"; color: Theme.text; font-size: 22px; font-weight: 600; }
-        Text { text: "Изменения применяются сразу."; color: Theme.muted; }
-        Text { text: "Плавный переход между треками"; color: Theme.text; font-size: 17px; }
-        Text { text: root.audio-crossfade == 0 ? "Без перекрытия" : "Перекрытие: " + round(root.audio-crossfade * 10) / 10 + " с"; color: Theme.muted; }
-        Slider {
-            minimum: 0; maximum: 12; step: 0.1; value: root.audio-crossfade;
-            changed(value) => { root.audio-set-crossfade(value); }
+    ScrollPort {
+        VerticalLayout {
+            alignment: start; padding: 20px; spacing: 9px;
+            Text { text: "Звук и переходы"; color: Theme.text; font-size: 22px; font-weight: 600; }
+            CheckBox {
+                text: "Чистый звук"; checked: AudioModes.pure;
+                toggled => { AudioModes.change(self.checked, AudioModes.night, AudioModes.automatic, AudioModes.trim); }
+            }
+            Text {
+                text: "Отключает EQ, анализ для визуализации, обработку и перекрытие. Настройки сохранятся. Громкость и таймер сна продолжают работать.";
+                color: Theme.muted; wrap: word-wrap;
+            }
+            Rectangle { height: 1px; background: Theme.line; }
+            Text { text: "Громкость"; color: Theme.text; font-size: 17px; font-weight: 600; }
+            HorizontalLayout {
+                spacing: 12px;
+                ComboBox {
+                    enabled: !AudioModes.pure;
+                    model: ["Без нормализации", "По треку", "По альбому"];
+                    current-index: root.audio-normalization;
+                    selected(value) => { root.audio-set-normalization(self.current-index); }
+                }
+                CheckBox {
+                    text: "Ночной режим"; enabled: !AudioModes.pure; checked: AudioModes.night;
+                    toggled => { AudioModes.change(AudioModes.pure, self.checked, AudioModes.automatic, AudioModes.trim); }
+                }
+            }
+            Text { text: root.audio-status; color: Theme.orange; wrap: word-wrap; }
+            Text {
+                text: "Цель — −18 LUFS с запасом для пиков. Для альбома уровень меняется целиком, чтобы тихие части остались тихими. Ночью компрессор смягчает резкие звуки.";
+                color: Theme.muted; wrap: word-wrap;
+            }
+            Rectangle { height: 1px; background: Theme.line; }
+            Text { text: "Переходы"; color: Theme.text; font-size: 17px; font-weight: 600; }
+            CheckBox {
+                text: "Подбирать длительность перекрытия автоматически";
+                enabled: !AudioModes.pure; checked: AudioModes.automatic;
+                toggled => { AudioModes.change(AudioModes.pure, AudioModes.night, self.checked, AudioModes.trim); }
+            }
+            if !AudioModes.automatic : HorizontalLayout {
+                spacing: 12px;
+                Slider {
+                    enabled: !AudioModes.pure;
+                    minimum: 0; maximum: 12; step: 0.1; value: root.audio-crossfade;
+                    changed(value) => { root.audio-set-crossfade(value); }
+                }
+                Text {
+                    text: root.audio-crossfade == 0 ? "Без перекрытия" : "Перекрытие: " + round(root.audio-crossfade * 10) / 10 + " с";
+                    color: Theme.muted; vertical-alignment: center;
+                }
+            }
+            CheckBox {
+                text: "Разрешить перекрытие внутри альбома";
+                enabled: root.blend; checked: root.audio-overlap-album;
+                toggled => { root.audio-set-overlap-album(self.checked); }
+            }
+            CheckBox {
+                text: "Сводить по битам на радио, в «Волне» и при перемешивании";
+                enabled: root.blend; checked: root.audio-beat-mix;
+                toggled => { root.audio-set-beat-mix(self.checked); }
+            }
+            CheckBox {
+                text: "Пропускать тишину в начале и конце трека";
+                enabled: !AudioModes.pure; checked: AudioModes.trim;
+                toggled => { AudioModes.change(AudioModes.pure, AudioModes.night, AudioModes.automatic, self.checked); }
+            }
+            if AudioModes.detail != "" : Text { text: AudioModes.detail; color: Theme.orange; wrap: word-wrap; }
+            Text {
+                text: "Анализ идёт в фоне. Если он не готов, автопереход учитывает длину треков, а тишина остаётся. Паузы внутри записи не пропускаются.";
+                color: Theme.muted; wrap: word-wrap;
+            }
         }
-        CheckBox {
-            text: "Разрешить перекрытие внутри альбома";
-            enabled: root.audio-crossfade > 0;
-            checked: root.audio-overlap-album;
-            toggled => { root.audio-set-overlap-album(self.checked); }
-        }
-        CheckBox {
-            text: "Сводить по битам на радио, в «Волне» и при перемешивании";
-            enabled: root.audio-crossfade > 0;
-            checked: root.audio-beat-mix;
-            toggled => { root.audio-set-beat-mix(self.checked); }
-        }
-        Text {
-            text: "Порядок треков не меняется. Для альбомов, при разном темпе или без анализа ритма останется обычный переход.";
-            color: Theme.muted; wrap: word-wrap;
-        }
-        Rectangle { height: 1px; background: Theme.line; }
-        Text { text: "Нормализация громкости"; color: Theme.text; font-size: 17px; }
-        ComboBox {
-            model: ["Выключена", "По треку", "По альбому"];
-            current-index: root.audio-normalization;
-            selected(value) => { root.audio-set-normalization(self.current-index); }
-        }
-        Text { text: root.audio-status; color: Theme.orange; wrap: word-wrap; }
-        Text {
-            text: "«По треку» выравнивает громкость песен. «По альбому» сохраняет разницу между ними. Без тегов громкости плеер анализирует запись в фоне.";
-            color: Theme.muted; wrap: word-wrap;
-        }
-        Rectangle { vertical-stretch: 1; }
     }
 }

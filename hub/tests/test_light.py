@@ -199,21 +199,25 @@ async def test_background_job_joined_by_a_request_goes_first(env, fake_encoder):
 
 def test_least_recently_used_copies_go_first(tmp_path):
     now = time.time()
+
+    def cached(name):
+        return tmp_path / f"{light.key_of(name)}.opus"
+
     for i, name in enumerate(["old", "mid", "new"]):
-        f = tmp_path / f"{name}.opus"
+        f = cached(name)
         f.write_bytes(b"x" * 100)
         os.utime(f, (now - 300 + i * 100, now - 300 + i * 100))
-    leftover = tmp_path / "dead.opus.part"
+    leftover = cached("dead").with_suffix(".opus.part")
     leftover.write_bytes(b"x")
     os.utime(leftover, (now - 7200, now - 7200))
-    writing = tmp_path / "busy.opus.part"
+    writing = cached("busy").with_suffix(".opus.part")
     writing.write_bytes(b"x")
     os.utime(writing, (now - 7200, now - 7200))
 
-    light.prune(tmp_path, 250, {"busy.opus.part"})
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["busy.opus.part", "mid.opus", "new.opus"]
-    light.prune(tmp_path, 100, {"busy.opus.part"})
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["busy.opus.part", "new.opus"]
+    light.prune(tmp_path, 250, {writing.name})
+    assert set(tmp_path.iterdir()) == {writing, cached("mid"), cached("new")}
+    light.prune(tmp_path, 100, {writing.name})
+    assert set(tmp_path.iterdir()) == {writing, cached("new")}
 
 
 async def test_copies_are_kept_within_the_limit_least_recently_used_out(env, fake_encoder, monkeypatch):

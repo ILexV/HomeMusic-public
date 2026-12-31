@@ -83,6 +83,7 @@ def create_app() -> FastAPI:
         admin,
         auth,
         catalog,
+        director,
         discography,
         download_pages,
         downloads,
@@ -90,22 +91,25 @@ def create_app() -> FastAPI:
         imports,
         insights,
         library,
+        library_care,
         listen,
         lyrics,
         medialib,
         mixes,
-        playlists,
+        personal_home,
         playback,
+        playlists,
         plays,
         recognition,
-        recommendations,
         recommendation_pauses,
+        recommendations,
         recording_feedback,
         recordings,
         releases,
         search,
-        smart_shuffle,
         smart_playlists,
+        smart_shuffle,
+        statistics,
         system,
         uploads,
         wave,
@@ -119,12 +123,15 @@ def create_app() -> FastAPI:
     app.state.recognition_limits = recognition.RecognitionLimits()
     app.add_middleware(UploadBodyLimitMiddleware)
     app.include_router(download_pages.router)
+    app.include_router(director.router)
+    app.include_router(library_care.router)
+    app.include_router(personal_home.router)
     app.include_router(recognition.router)
     app.include_router(recording_feedback.router)
     app.include_router(recordings.router)
     for r in (auth.router, search.router, catalog.router, discography.router, downloads.router, listen.router, library.router, medialib.router,
               uploads.router, playlists.router, plays.router, mixes.router, wave.router, smart_shuffle.router, imports.router, events.router, system.router, admin.router,
-              insights.router, lyrics.router, smart_playlists.router, playback.router,
+              insights.router, statistics.router, lyrics.router, smart_playlists.router, playback.router,
               recommendations.router, recommendation_pauses.router, releases.router):
         app.include_router(r)
     try:

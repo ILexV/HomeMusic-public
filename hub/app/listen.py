@@ -37,8 +37,8 @@ import hashlib
 import logging
 import math
 import os
-import shutil
 import re
+import shutil
 import stat
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
@@ -66,6 +66,7 @@ from app.jobs.downloads import (
 )
 from app.library.owned import find_existing
 from app.library.probe import ProbeError, probe
+from app.library.storage import MIB, read_limits
 from app.matching.select import rank_candidates
 from app.models import Track
 from app.net import Priority, in_background, make_client, priority_context
@@ -1420,24 +1421,38 @@ def _local_name(ref: str) -> str:
 
 
 def prune_local(root: Path, busy: set[str], now: float | None = None) -> None:
-    """Copies unused for `LOCAL_KEEP_S` go, and the least recently used ones while all of them take more than
-    `LOCAL_MAX_BYTES`. Copies being downloaded (`busy` folder names) stay."""
-    if not root.is_dir():
+    """Expire idle copies and enforce the stream budget (default LOCAL_MAX_BYTES), excluding active jobs."""
+    if root.parent.is_symlink() or root.is_symlink() or not root.is_dir():
         return
+    try:
+        policy = read_limits()
+    except (OSError, ValueError) as exc:
+        log.warning("Stream cache cleanup skipped: %s", type(exc).__name__)
+        return
+    budget = policy.stream_mib * MIB if policy else LOCAL_MAX_BYTES
     now = time.time() if now is None else now
     dirs: list[tuple[float, int, Path]] = []
     for d in root.iterdir():
-        if d.name in busy or not d.is_dir():
+        if d.name in busy or not re.fullmatch(r"[0-9a-f]{16}", d.name) or d.is_symlink() or not d.is_dir():
             continue
-        files = [f.stat() for f in d.iterdir() if f.is_file()]
-        used = max(d.stat().st_mtime, max((st.st_mtime for st in files), default=0.0))
+        try:
+            files = [f.lstat() for f in d.iterdir()]
+            if any(not stat.S_ISREG(st.st_mode) for st in files):
+                continue
+            used = max(d.stat().st_mtime, max((st.st_mtime for st in files), default=0.0))
+        except OSError:
+            continue  # a concurrent trim or download may have moved the copy
         dirs.append((used, sum(st.st_size for st in files), d))
     total = sum(size for _, size, _ in dirs)
     for used, size, d in sorted(dirs, key=lambda x: x[0]):
-        if now - used < LOCAL_KEEP_S and total <= LOCAL_MAX_BYTES:
+        if now - used < LOCAL_KEEP_S and total <= budget:
             break
         shutil.rmtree(d, ignore_errors=True)
         total -= size
+
+
+async def trim_cache() -> None:
+    await asyncio.to_thread(prune_local, get_settings().staging_dir / LOCAL_DIR, _busy_dirs())
 
 
 # --- server copies ---------------------------------------------------------------------------------------------

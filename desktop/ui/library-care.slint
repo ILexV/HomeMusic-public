@@ -1,0 +1,188 @@
+import { Button, ComboBox, ListView, SpinBox } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+export struct CareFinding {
+    title: string,
+    issue: string,
+    advice: string,
+    query: string,
+}
+
+export global LibraryCare {
+    in-out property <string> status;
+    in-out property <string> disk;
+    in-out property <string> warning;
+    in-out property <float> used;
+    in-out property <string> library;
+    in-out property <string> backups;
+    in-out property <string> stream;
+    in-out property <string> light;
+    in-out property <string> trash;
+    in-out property <int> stream-limit;
+    in-out property <int> light-limit;
+    in-out property <int> days;
+    in-out property <int> old-stream;
+    in-out property <int> old-light;
+    in-out property <int> old-days;
+    in-out property <bool> ready;
+    in-out property <bool> busy;
+    in-out property <bool> scanning;
+    in-out property <bool> resumable;
+    in-out property <string> progress;
+    in-out property <int> filter;
+    in-out property <[CareFinding]> rows;
+    callback refresh();
+    callback save();
+    callback scan(bool);
+    callback choose-filter(int);
+    callback search(string);
+    callback received();
+}
+
+component Meter inherits Rectangle {
+    in property <string> name;
+    in property <string> amount;
+    border-radius: 10px;
+    background: Theme.raised;
+    height: 64px;
+    horizontal-stretch: 1;
+    VerticalLayout {
+        padding: 9px;
+        Text { text: root.name; color: Theme.muted; font-size: 12px; overflow: elide; }
+        Text { text: root.amount; color: Theme.text; font-size: 16px; font-weight: 600; overflow: elide; }
+    }
+}
+
+component Storage inherits Rectangle {
+    private property <bool> confirming;
+    private property <bool> editable: !LibraryCare.busy && !root.confirming;
+    VerticalLayout {
+        spacing: 10px;
+        Text { text: LibraryCare.disk; font-size: 14px; color: Theme.text; wrap: word-wrap; }
+        Rectangle {
+            height: 7px; border-radius: 4px; background: Theme.line;
+            Rectangle { height: parent.height; width: parent.width * LibraryCare.used; border-radius: 4px; background: Theme.orange; }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            Meter { name: "Библиотека"; amount: LibraryCare.library; }
+            Meter { name: "Кэш потока"; amount: LibraryCare.stream; }
+            Meter { name: "Кэш Opus"; amount: LibraryCare.light; }
+            Meter { name: "Корзина"; amount: LibraryCare.trash; }
+            Meter { name: "Копии базы"; amount: LibraryCare.backups; }
+        }
+        Text { text: "Хранение на Хабе"; color: Theme.text; font-size: 17px; font-weight: 600; }
+        HorizontalLayout {
+            spacing: 16px;
+            VerticalLayout {
+                spacing: 5px;
+                Text { text: "Поток, МиБ"; color: Theme.muted; font-size: 13px; }
+                SpinBox { accessible-label: "Лимит кэша потока, МиБ"; minimum: 64; maximum: 65536; value <=> LibraryCare.stream-limit; enabled: root.editable; }
+            }
+            VerticalLayout {
+                spacing: 5px;
+                Text { text: "Мобильный Opus, МиБ"; color: Theme.muted; font-size: 13px; }
+                SpinBox { accessible-label: "Лимит кэша Opus, МиБ"; minimum: 64; maximum: 65536; value <=> LibraryCare.light-limit; enabled: root.editable; }
+            }
+            VerticalLayout {
+                spacing: 5px;
+                Text { text: "Корзина, дней"; color: Theme.muted; font-size: 13px; }
+                SpinBox { accessible-label: "Срок хранения корзины, дней"; minimum: 1; maximum: 3650; value <=> LibraryCare.days; enabled: root.editable; }
+            }
+        }
+        Text {
+            text: "Лимиты действуют для всех. При пополнении кэша и ежедневной очистке Хаб убирает старые копии. Записи в библиотеке не затрагиваются.";
+            wrap: word-wrap; font-size: 13px; color: Theme.muted;
+        }
+        if root.confirming: Text {
+            text: "Поток: \{LibraryCare.old-stream} → \{LibraryCare.stream-limit} МиБ. Opus: \{LibraryCare.old-light} → \{LibraryCare.light-limit} МиБ. Корзина: \{LibraryCare.old-days} → \{LibraryCare.days} дн. При ежедневной очистке файлы в корзине старше этого срока удалятся навсегда.";
+            font-size: 13px; font-weight: 600; color: Theme.text; wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 8px; alignment: start;
+            if !root.confirming: Button {
+                text: "Изменить лимиты…";
+                enabled: root.editable && (LibraryCare.old-stream != LibraryCare.stream-limit || LibraryCare.old-light != LibraryCare.light-limit || LibraryCare.old-days != LibraryCare.days);
+                clicked => { root.confirming = true; }
+            }
+            if root.confirming: Button { text: "Отмена"; clicked => { root.confirming = false; } }
+            if root.confirming: Button { text: "Подтвердить изменения"; enabled: !LibraryCare.busy; clicked => { root.confirming = false; LibraryCare.save(); } }
+            if !root.confirming: Button { text: "Обновить данные"; enabled: !LibraryCare.busy; clicked => { LibraryCare.refresh(); } }
+        }
+        Rectangle { vertical-stretch: 1; }
+    }
+}
+
+component Inspection inherits Rectangle {
+    VerticalLayout {
+        spacing: 8px;
+        Text {
+            text: "Хаб сравнивает аудиоотпечатки, проверяет декодирование, обложки и локальные тексты. До 15 минут и 500 МиБ на запись. Это подсказки: файлы не меняются.";
+            wrap: word-wrap; font-size: 13px; color: Theme.muted;
+        }
+        HorizontalLayout {
+            spacing: 8px; alignment: start;
+            if !LibraryCare.scanning: Button {
+                text: LibraryCare.progress == "" ? "Проверить библиотеку" : "Начать заново";
+                enabled: !LibraryCare.busy;
+                clicked => { LibraryCare.scan(false); }
+            }
+            if !LibraryCare.scanning && LibraryCare.resumable: Button {
+                text: "Продолжить"; enabled: !LibraryCare.busy; clicked => { LibraryCare.scan(true); }
+            }
+            if LibraryCare.scanning: Button {
+                text: "Пауза после группы"; clicked => { LibraryCare.scanning = false; }
+            }
+            ComboBox {
+                model: ["Все замечания", "Возможные дубли", "Низкое качество", "Проблемы с файлом", "Нет обложки", "Нет текста", "Не проверены"];
+                current-index: LibraryCare.filter;
+                selected(value) => { LibraryCare.choose-filter(self.current-index); }
+            }
+            Text { text: "Показано: \{LibraryCare.rows.length}"; color: Theme.muted; font-size: 13px; vertical-alignment: center; }
+        }
+        Text { text: LibraryCare.progress; color: Theme.text; font-size: 13px; wrap: word-wrap; }
+        ListView {
+            vertical-stretch: 1;
+            for row[index] in LibraryCare.rows: Rectangle {
+                height: 86px; background: mod(index, 2) == 0 ? Theme.raised : Theme.panel;
+                HorizontalLayout {
+                    padding: 8px; spacing: 8px;
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text { text: row.title; color: Theme.text; font-size: 14px; font-weight: 600; overflow: elide; }
+                        Text { text: row.issue; color: Theme.muted; font-size: 13px; overflow: elide; }
+                        Text { text: row.advice; color: Theme.text; font-size: 12px; overflow: elide; }
+                    }
+                    if row.query != "": Button { text: "Искать замену"; clicked => { LibraryCare.search(row.query); } }
+                }
+                Tooltip { text: @markdown("\{row.title}\n\n\{row.issue}\n\n\{row.advice}"); }
+            }
+        }
+    }
+}
+
+export component LibraryCarePanel inherits Rectangle {
+    private property <bool> inspect;
+    background: Theme.panel;
+    init => { if !LibraryCare.busy { LibraryCare.refresh(); } }
+    VerticalLayout {
+        padding: 16px; spacing: 10px;
+        HorizontalLayout {
+            spacing: 8px;
+            Text { text: "Библиотека Хаба"; color: Theme.text; font-size: 20px; font-weight: 600; horizontal-stretch: 1; }
+            Button { text: "Диск и хранение"; checked: !root.inspect; clicked => { root.inspect = false; } }
+            Button { text: "Проверка музыки"; checked: root.inspect; clicked => { root.inspect = true; } }
+        }
+        if LibraryCare.warning != "": Text {
+            text: LibraryCare.warning; color: Theme.light ? #a12d00 : #ffb574; font-weight: 600; font-size: 13px; wrap: word-wrap;
+        }
+        if LibraryCare.status != "": Text { text: LibraryCare.status; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
+        if LibraryCare.ready && !root.inspect: Storage { vertical-stretch: 1; }
+        if LibraryCare.ready && root.inspect: Inspection { vertical-stretch: 1; }
+        if !LibraryCare.ready: HorizontalLayout {
+            alignment: start;
+            Button { text: "Запросить данные Хаба"; enabled: !LibraryCare.busy; clicked => { LibraryCare.refresh(); } }
+        }
+        if !LibraryCare.ready: Rectangle { vertical-stretch: 1; }
+    }
+}

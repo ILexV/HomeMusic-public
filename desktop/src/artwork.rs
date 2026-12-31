@@ -4,6 +4,7 @@ use slint::{Color, ComponentHandle, Image};
 use crate::{AppWindow, Appearance, ExploreWindow, Theme, ToolsWindow};
 
 pub(super) fn bind(ui: &AppWindow, tools: &ToolsWindow, explore: &ExploreWindow, look: Appearance) {
+    crate::visualizer::bind_previews(ui, tools);
     let player = ui.as_weak();
     let browser = explore.as_weak();
     tools.on_change_appearance(move |look| {

@@ -23,6 +23,8 @@ export global SimilarBrowser {
     in-out property <string> action-note;
     in-out property <[SimilarRow]> rows;
     callback browse(DiscoveryMode);
+    in property <string> sample-id;
+    callback sample(SimilarRow);
     callback choose(SimilarRow, bool); // true: play now; false: insert next
     callback start-wave();
 }
@@ -149,6 +151,15 @@ component SimilarCard inherits Rectangle {
                 Tooltip { text: @markdown("\{root.item.title}  \n\{root.credit}"); }
             }
             Text { text: root.item.duration; color: Theme.muted; font-size: 12px; horizontal-stretch: 0; }
+            DiscoveryButton {
+                private property <bool> sampling: SimilarBrowser.sample-id != "" && SimilarBrowser.sample-id ==
+                    (root.item.track-ref == "" ? "nd:" + root.item.song-id : root.item.track-ref);
+                width: root.compact ? 48px : 66px;
+                label: sampling ? "Стоп" : "30 с"; selected: sampling;
+                tip: sampling ? "Остановить фрагмент" : "Послушать до 30 секунд, не меняя очередь. Основной трек останется на паузе.";
+                clicked => { SimilarBrowser.sample(root.item); }
+                reveal => { root.reveal(); }
+            }
             DiscoveryButton {
                 width: root.compact ? 34px : 100px;
                 primary: true; icon: "play"; label: root.compact ? "" : "Слушать";

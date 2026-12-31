@@ -1,5 +1,90 @@
-import { ArtFade, Glyph, NowPlayingAudio, QualityBadge, SeekBar, Theme, TrackTitle, TransportButton, VolumeBar } from "theme.slint";
-import { LyricLine, LyricsList } from "lyrics.slint";
+import { ArtFade, Glyph, NowPlayingArt, NowPlayingAudio, QualityBadge, SeekBar, StereoLevels, Theme, TrackTitle, TransportButton, VisualizationMode, VisualizerButton, VolumeBar } from "theme.slint";
+import { LyricLine, LyricsList, LyricsRow } from "lyrics.slint";
+import { LyricTranslation } from "translation.slint";
+
+export global Stage {
+    in property <string> next-title;
+    in property <string> next-artist;
+    in-out property <int> activity;
+    in-out property <bool> pressed;
+}
+
+component StageButton inherits Rectangle {
+    in property <string> label;
+    in property <string> tip;
+    in property <bool> selected;
+    in property <bool> enabled: true;
+    callback clicked();
+    width: caption.preferred-width + 24px;
+    height: 34px;
+    border-radius: 17px;
+    border-width: keys.has-focus ? 2px : 1px;
+    border-color: keys.has-focus ? Theme.text : root.selected ? Theme.orange.with-alpha(64%) : Theme.text.with-alpha(13%);
+    background: root.selected ? Theme.orange.with-alpha(touch.has-hover ? 32% : 19%)
+        : Theme.text.with-alpha(touch.has-hover ? 18% : 6%);
+    accessible-role: button;
+    accessible-label: root.tip;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    forward-focus: keys;
+    keys := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                if !event.repeat { root.clicked(); }
+                return accept;
+            }
+            return reject;
+        }
+    }
+    caption := Text {
+        text: root.label; color: Theme.text; font-size: 14px;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
+    Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+// Anchor by the actual wrapped height, including a translation arriving mid-verse.
+// Move one line at a time but never fly through a whole song after a seek.
+component SyncedLyrics inherits Rectangle {
+    in property <[LyricLine]> lines;
+    in property <int> active;
+    in property <bool> playing;
+    in property <bool> seekable;
+    callback seek(int);
+    clip: true;
+    private property <int> centered: -1;
+    private property <bool> glide;
+    private property <length> anchor;
+    animate anchor { duration: root.glide && root.playing ? 380ms * Theme.motion : 0ms; easing: ease-in-out; }
+    function center(index: int, point: length) {
+        if index != root.centered {
+            root.glide = root.centered >= 0 && index == root.centered + 1;
+            root.centered = index;
+        }
+        root.anchor = point;
+    }
+    VerticalLayout {
+        y: root.height * 0.42 - root.anchor;
+        height: self.preferred-height;
+        width: root.width;
+        spacing: 8px;
+        for line[index] in root.lines : LyricsRow {
+            text: line.text;
+            translation: index < LyricTranslation.lines.length ? LyricTranslation.lines[index] : "";
+            stage: true;
+            synced: true;
+            current: index == root.active;
+            clickable: root.seekable;
+            seek => { root.seek(index); }
+            private property <length> point: index == max(0, root.active)
+                ? self.y + min(self.height / 2, root.height * 0.42) : 0px;
+            init => { if self.point > 0px { root.center(index, self.point); } }
+            changed point => { if self.point > 0px { root.center(index, self.point); } }
+        }
+    }
+}
 
 export component MusicView inherits Rectangle {
     in property <image> cover;
@@ -18,6 +103,13 @@ export component MusicView inherits Rectangle {
     in property <float> duration;
     in property <bool> seek-enabled;
     in property <float> volume;
+    in-out property <VisualizationMode> visualizer-mode;
+    in property <[float]> spectrum-levels;
+    in property <[float]> scope-samples;
+    in property <image> visualizer-image;
+    in property <StereoLevels> levels;
+    in property <float> energy;
+    callback report-vectorscope-edge(length);
     callback close();
     callback seek-line(int);
     callback play-pause();
@@ -30,112 +122,254 @@ export component MusicView inherits Rectangle {
     height: 100%;
     clip: true;
     background: Theme.bg;
-    private property <length> gutter: min(96px, root.width * 0.06);
-    private property <bool> lyrics: root.lines.length > 0;
+    private property <bool> running: root.playing && root.playback-message == "";
     private property <bool> narrow: root.width < 760px;
-    private property <length> edge: max(40px, min((root.lyrics ? 0.35 : 0.55) * root.width, root.height - 338px));
+    private property <length> gutter: min(96px, root.width * (root.narrow ? 0.035 : 0.055));
+    private property <length> top: min(86px, root.height * 0.12);
+    private property <length> space: max(50px, root.height - root.top - 182px);
+    private property <bool> plot: root.visualizer-mode != VisualizationMode.cover;
+    private property <bool> zoom;
+    private property <bool> hide-lyrics;
+    private property <bool> lyrics: !root.zoom && !root.hide-lyrics && root.lines.length > 0;
+    private property <bool> timed: root.lines.length > 0 && root.lines[0].timed;
+    private property <bool> manual;
+    private property <bool> split: root.lyrics || root.plot;
+    private property <length> edge: max(32px, min(art.width, root.space - 98px));
+    private property <length> plot-height: !root.plot ? 0px : root.lyrics ? root.space * 0.32 : root.space;
+    private property <float> pulse: root.running && Theme.motion > 0 ? clamp(root.energy, 0, 1) : 0;
+    private property <float> left: root.duration - root.position;
+    private property <bool> preview: root.running && root.left > 0 && root.left <= min(12, root.duration * 0.24)
+        && (Stage.next-title != "" || Stage.next-artist != "");
 
-    // Move only with the playhead. The tiny blurred image is produced once per cover.
+    // The stage has no input shield. Native input reaches the underlying
+    // controls, and a stationary held pointer must not lose its slider.
+    private property <int> activity: Stage.activity;
+    private property <bool> menu-open: picker.menu-open;
+    private property <string> translation-status: LyricTranslation.status;
+    private property <float> controls: !root.running || Stage.pressed || root.menu-open || idle.running ? 1 : 0;
+    animate controls { duration: 220ms * Theme.motion; easing: ease-out; }
+    idle := Timer { running: false; interval: 4200ms; triggered => { self.stop(); } }
+    function wake() { if idle.running { idle.restart(); } else { idle.start(); } }
+    changed activity => { root.wake(); }
+    changed running => { root.wake(); }
+    changed menu-open => { root.wake(); }
+    changed translation-status => { root.wake(); }
+    changed visualizer-mode => { root.zoom = false; root.wake(); }
+    changed lines => { root.manual = false; }
+
+    // Only the tiny pre-blurred image moves. Accumulate time at the previous
+    // speed on a pause or preference change, not on seeks or decoder ticks.
+    private property <float> speed: root.running && root.backdrop.width > 0 && Theme.motion > 0 ? 1 / Theme.motion : 0;
+    private property <float> previous-speed;
+    private property <duration> started;
+    private property <float> elapsed;
+    private property <float> phase: root.elapsed + (root.speed > 0 ? (animation-tick() - root.started) / 1s * root.speed : 0);
+    init => {
+        Stage.pressed = false;
+        root.wake();
+        root.started = animation-tick();
+        root.previous-speed = root.speed;
+    }
+    changed speed => {
+        root.elapsed += (animation-tick() - root.started) / 1s * root.previous-speed;
+        root.started = animation-tick();
+        root.previous-speed = root.speed;
+    }
     ArtFade {
         source: root.backdrop;
-        width: root.width * 1.25;
-        height: root.height * 1.25;
-        x: (parent.width - self.width) * (0.5 + 0.5 * cos(root.position * 4deg));
-        y: (parent.height - self.height) * (0.5 + 0.5 * sin(root.position * 3deg));
-        animate x, y { duration: 260ms * Theme.motion; }
+        width: root.width * 1.38;
+        height: root.height * 1.38;
+        x: (root.width - self.width) * (0.5 + 0.49 * cos(root.phase * 4deg));
+        y: (root.height - self.height) * (0.5 + 0.49 * sin(root.phase * 3deg));
     }
     Rectangle {
-        background: @linear-gradient(90deg, Theme.orange.with-alpha(13%), Theme.bg.with-alpha(63%));
+        background: @linear-gradient(112deg, Theme.orange.with-alpha(18%), Theme.bg.with-alpha(54%));
     }
     Rectangle {
-        property <color> shade: Theme.light ? #fafafa : #08090b;
-        background: @linear-gradient(180deg, self.shade.with-alpha(67%), self.shade.with-alpha(96%));
+        private property <color> shade: Theme.light ? #fafafa : #08090b;
+        background: @linear-gradient(180deg, self.shade.with-alpha(78%), self.shade.with-alpha(46%) 40%, self.shade.with-alpha(92%));
+    }
+
+    art := Rectangle {
+        visible: !root.zoom;
+        width: root.split ? (root.width - 3 * root.gutter) * 0.46 : root.width - 2 * root.gutter;
+        height: root.edge + 98px;
+        x: root.gutter; y: root.top + (root.space - self.height) / 2;
+        Rectangle {
+            width: root.edge; height: self.width;
+            x: (parent.width - self.width) / 2; y: 0px;
+            // Layered falloff also works on the software renderer, without blur passes.
+            if root.cover.width > 0 && Theme.look.preset != 1 : Rectangle {
+                for i in 9 : Rectangle {
+                    private property <length> spread: min(76px, root.edge * 0.16) * (i + 1) / 9;
+                    x: -self.spread; y: -self.spread;
+                    width: parent.width + 2 * self.spread; height: self.width;
+                    border-radius: 6px + self.spread;
+                    background: Theme.orange.with-alpha((9 - i) * (0.005 + root.pulse * 0.011));
+                }
+            }
+            ArtFade { source: root.cover; mark: min(110px, root.edge / 3); }
+        }
+        Rectangle {
+            y: root.edge + 18px; height: 44px; width: 100%;
+            private property <length> size: clamp(root.width / 44, 20px, 36px);
+            if root.running : TrackTitle { text: root.track-title; centered: true; size: parent.size; }
+            if !root.running : Text {
+                text: root.track-title; color: Theme.text; font-size: parent.size; font-weight: 700;
+                horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+                Tooltip { text: @markdown("\{root.track-title}"); }
+            }
+        }
+        Text {
+            y: root.edge + 62px; height: 30px; width: 100%;
+            text: root.track-artist + (root.track-artist != "" && root.track-album != "" ? "  ·  " : "") + root.track-album;
+            horizontal-alignment: center; color: Theme.text.with-alpha(82%); overflow: elide;
+            font-size: root.narrow ? 15px : 20px;
+        }
+    }
+    side := Rectangle {
+        x: root.zoom ? root.gutter : art.x + art.width + root.gutter;
+        y: root.top;
+        width: max(1px, root.width - self.x - root.gutter);
+        height: root.space;
+        if root.lyrics : Rectangle {
+            y: 0px;
+            height: max(1px, parent.height - root.plot-height - (root.plot ? 20px : 0px));
+            if root.timed && !root.manual : SyncedLyrics {
+                lines: root.lines; active: root.active; playing: root.running;
+                seekable: root.seek-enabled;
+                seek(index) => { root.seek-line(index); }
+            }
+            if !root.timed || root.manual : LyricsList {
+                lines: root.lines; active: root.active; stage: true; following: false;
+                seekable: root.seek-enabled;
+                seek(index) => { root.manual = false; root.seek-line(index); }
+            }
+        }
+        if root.plot : NowPlayingArt {
+            y: side.height - self.height;
+            height: root.plot-height;
+            cover: root.cover;
+            visualizer-mode: root.visualizer-mode;
+            spectrum-levels: root.spectrum-levels;
+            scope-samples: root.scope-samples;
+            visualizer-image: root.visualizer-image;
+            levels: root.levels;
+            expanded: root.zoom;
+            toggle-expanded => { root.zoom = !root.zoom; }
+            report-vectorscope-edge(edge) => { root.report-vectorscope-edge(edge); }
+        }
     }
 
     HorizontalLayout {
         x: root.gutter; y: 18px;
         width: root.width - 2 * root.gutter; height: 36px;
-        spacing: 12px; cross-axis-alignment: center;
-        Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Theme.orange; }
-        Text { text: "HomeMusic"; color: Theme.text; font-size: 16px; font-weight: 700; }
+        visible: root.controls > 0; opacity: root.controls;
+        spacing: root.narrow ? 6px : 12px; cross-axis-alignment: center;
+        if !root.narrow : Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Theme.orange; }
+        if !root.narrow : Text { text: "HomeMusic"; color: Theme.text; font-size: 16px; font-weight: 700; }
         Text {
             text: root.playback-message != "" ? root.playback-message : root.playing ? "Сейчас играет" : "Пауза";
-            color: Theme.text.with-alpha(78%); font-size: 14px; overflow: elide; horizontal-stretch: 1;
+            color: Theme.text.with-alpha(80%); font-size: 14px; overflow: elide; horizontal-stretch: 1; min-width: 0px;
         }
-        if !root.narrow && NowPlayingAudio.label != "" : QualityBadge { }
-        Rectangle {
-            width: 110px; height: 34px; border-radius: 17px;
-            background: Theme.text.with-alpha(exit-touch.has-hover ? 19% : 8%);
-            accessible-role: button;
-            accessible-label: "Вернуться к плееру";
-            accessible-action-default => { root.close(); }
-            Text {
-                text: "Выйти · Esc"; color: Theme.text; font-size: 14px;
-                horizontal-alignment: center; vertical-alignment: center;
+        if root.width > 980px && NowPlayingAudio.label != "" : QualityBadge { }
+        if root.zoom : StageButton {
+            label: "К обложке"; tip: "Вернуть обложку и текст";
+            clicked => { root.zoom = false; }
+        }
+        if root.lyrics && root.timed : StageButton {
+            label: root.manual ? "К строке" : "Весь текст";
+            tip: root.manual ? "Вернуться к текущей строке" : "Прокручивать текст вручную";
+            clicked => { root.manual = !root.manual; }
+        }
+        if root.lyrics : StageButton {
+            selected: LyricTranslation.lines.length > 0;
+            enabled: !LyricTranslation.busy;
+            label: LyricTranslation.busy ? "Перевод…" : self.selected ? "Скрыть перевод" : "Перевести · ИИ";
+            tip: self.selected ? "Скрыть перевод" : "Перевести на русский: текст песни будет отправлен внешнему ИИ";
+            clicked => { LyricTranslation.toggle(); }
+        }
+        if root.lines.length > 0 && !root.zoom : StageButton {
+            label: "Текст"; selected: root.lyrics;
+            tip: root.lyrics ? "Скрыть текст песни" : "Показать текст песни";
+            clicked => { root.hide-lyrics = !root.hide-lyrics; }
+        }
+        StageButton {
+            label: root.narrow ? "Esc" : "Выйти · Esc"; tip: "Вернуться к плееру";
+            clicked => { root.close(); }
+        }
+    }
+    if root.lyrics && root.translation-status != "" : Text {
+        x: root.gutter; y: 55px; height: 22px;
+        width: root.width - 2 * root.gutter;
+        visible: root.controls > 0; opacity: root.controls;
+        text: root.translation-status; color: Theme.text; font-size: 13px;
+        horizontal-alignment: right; vertical-alignment: center; overflow: elide;
+        Tooltip { text: @markdown("\{root.translation-status}"); }
+    }
+    if root.preview : Rectangle {
+        width: min(root.width - 2 * root.gutter, 410px); height: 52px;
+        x: (root.width - self.width) / 2; y: root.height - 78px - root.controls * 96px;
+        border-radius: 14px; border-width: 1px; border-color: Theme.orange.with-alpha(36%);
+        background: Theme.panel.with-alpha(90%);
+        HorizontalLayout {
+            padding-left: 16px; padding-right: 16px; spacing: 14px; cross-axis-alignment: center;
+            Text { text: "Далее · \{ceil(root.left)} с"; color: Theme.orange; font-weight: 600; }
+            VerticalLayout {
+                horizontal-stretch: 1; alignment: center;
+                Text {
+                    text: Stage.next-title == "" ? Stage.next-artist : Stage.next-title;
+                    color: Theme.text; font-weight: 700; font-size: 15px; overflow: elide;
+                }
+                if Stage.next-title != "" && Stage.next-artist != "" : Text {
+                    text: Stage.next-artist; color: Theme.muted; font-size: 13px; overflow: elide;
+                }
             }
-            exit-touch := TouchArea { mouse-cursor: pointer; clicked => { root.close(); } }
         }
     }
-
-    art := Rectangle {
-        width: root.lyrics ? root.width * 0.4 : root.width - 2 * root.gutter;
-        height: root.edge + 100px;
-        x: root.gutter;
-        y: (root.height - self.height - 88px) / 2;
-        ArtFade {
-            width: root.edge; height: self.width;
-            x: (parent.width - self.width) / 2; y: 0px;
-            source: root.cover;
-            mark: min(110px, root.edge / 3);
-            glow: true;
+    Rectangle {
+        y: root.height - 174px; height: 174px;
+        visible: root.controls > 0; opacity: root.controls;
+        if !root.preview && (root.lyrics || root.lines.length == 0) : Text {
+            x: root.gutter; y: 6px; height: 42px;
+            width: root.width - 2 * root.gutter;
+            text: root.note; color: Theme.text.with-alpha(76%); font-size: 14px; wrap: word-wrap;
+            horizontal-alignment: center; vertical-alignment: center;
         }
-        TrackTitle {
-            y: root.edge + 18px; height: 44px; width: 100%;
-            text: root.track-title; centered: true; size: min(34px, max(20px, root.width / 46));
+        HorizontalLayout {
+            x: root.gutter; y: 62px; height: 28px;
+            width: root.width - 2 * root.gutter;
+            spacing: 16px; cross-axis-alignment: center;
+            Text { text: root.time-label; color: Theme.text; }
+            SeekBar {
+                position: root.position; duration: root.duration;
+                playing: root.running;
+                seek-enabled: root.seek-enabled;
+                seek(value) => { root.seek(value); }
+            }
+            Text { text: root.duration-label; color: Theme.text; }
         }
-        Text {
-            y: root.edge + 62px; height: 30px; width: 100%;
-            text: root.track-artist + (root.track-artist != "" && root.track-album != "" ? "  ·  " : "") + root.track-album;
-            horizontal-alignment: center; color: Theme.text.with-alpha(80%); overflow: elide;
-            font-size: root.narrow ? 15px : 20px;
+        HorizontalLayout {
+            x: (root.width - self.width) / 2; y: 100px;
+            width: 156px; height: 40px; cross-axis-alignment: center; spacing: 26px;
+            TransportButton { kind: "prev"; clicked => { root.prev(); } }
+            TransportButton { kind: root.playing ? "pause" : "play"; primary: true; clicked => { root.play-pause(); } }
+            TransportButton { kind: "next"; clicked => { root.next(); } }
         }
-    }
-    if root.lyrics : LyricsList {
-        x: art.x + art.width + root.gutter; y: 84px;
-        width: root.width - self.x - root.gutter; height: max(40px, root.height - 250px);
-        lines: root.lines; active: root.active; stage: true; seekable: root.seek-enabled;
-        seek(index) => { root.seek-line(index); }
-    }
-    Text {
-        x: root.gutter; y: root.height - 160px; height: 42px;
-        width: root.width - 2 * root.gutter;
-        text: root.note; color: Theme.text.with-alpha(76%); font-size: 14px; wrap: word-wrap;
-        horizontal-alignment: center; vertical-alignment: center;
-    }
-    HorizontalLayout {
-        x: root.gutter; y: root.height - 112px; height: 28px;
-        width: root.width - 2 * root.gutter;
-        spacing: 16px; cross-axis-alignment: center;
-        Text { text: root.time-label; color: Theme.text; }
-        SeekBar {
-            position: root.position; duration: root.duration;
-            playing: root.playing && root.playback-message == "";
-            seek-enabled: root.seek-enabled;
-            seek(value) => { root.seek(value); }
+        if !root.narrow : HorizontalLayout {
+            x: root.gutter; y: 100px;
+            width: 162px; height: 40px; spacing: 10px; cross-axis-alignment: center;
+            Glyph { kind: "speaker"; tint: Theme.text; }
+            VolumeBar { width: 136px; volume: root.volume; set-volume(value) => { root.set-volume(value); } }
         }
-        Text { text: root.duration-label; color: Theme.text; }
-    }
-    HorizontalLayout {
-        x: (root.width - self.width) / 2; y: root.height - 74px;
-        width: 156px; height: 40px; cross-axis-alignment: center; spacing: 26px;
-        TransportButton { kind: "prev"; clicked => { root.prev(); } }
-        TransportButton { kind: root.playing ? "pause" : "play"; primary: true; clicked => { root.play-pause(); } }
-        TransportButton { kind: "next"; clicked => { root.next(); } }
-    }
-    if !root.narrow : HorizontalLayout {
-        x: root.width - root.gutter - self.width; y: root.height - 74px;
-        width: 162px; height: 40px; spacing: 10px; cross-axis-alignment: center;
-        Glyph { kind: "speaker"; tint: Theme.text; }
-        VolumeBar { width: 136px; volume: root.volume; set-volume(value) => { root.set-volume(value); } }
+        if !root.narrow : Text {
+            x: picker.x - self.width - 6px; y: 100px; width: 155px; height: 40px;
+            color: Theme.text.with-alpha(85%); font-size: 14px;
+            text: "Визуализация"; horizontal-alignment: right; vertical-alignment: center;
+        }
+        picker := VisualizerButton {
+            x: root.width - root.gutter - self.width; y: 105px;
+            mode <=> root.visualizer-mode;
+        }
     }
 }

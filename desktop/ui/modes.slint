@@ -25,9 +25,10 @@ export component ModesPanel inherits Rectangle {
     callback add(int);
     callback hide(int);
     background: Theme.panel;
+    ScrollPort {
     VerticalLayout {
         padding: 16px;
-        spacing: 12px;
+        spacing: 10px;
         Text { text: "Режимы воспроизведения"; color: Theme.text; font-size: 20px; }
         Text { text: "Повтор"; color: Theme.muted; }
         HorizontalLayout {
@@ -46,8 +47,33 @@ export component ModesPanel inherits Rectangle {
             Button { text: "Обычное"; checked: root.shuffle-mode == 1; clicked => { root.set-shuffle(1); } }
             Button { text: "Умное"; checked: root.shuffle-mode == 2; enabled: root.can-smart; clicked => { root.set-shuffle(2); } }
         }
-        CheckBox { text: "Разрешать умное перемешивание"; checked: root.smart-enabled; toggled => { root.enable-smart(self.checked); } }
-        Text { text: "Умное перемешивание доступно для очереди, запущенной из плейлиста или понравившихся. Выключение удаляет только ещё не сыгранные рекомендации."; wrap: word-wrap; color: Theme.dim; font-size: 12px; }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Button { text: "Музыкальное"; checked: root.shuffle-mode == 3; clicked => { root.set-shuffle(3); } }
+            Button { text: "Без повторов"; checked: root.shuffle-mode == 4; clicked => { root.set-shuffle(4); } }
+            Button { text: "Забытое любимое"; checked: root.shuffle-mode == 5; clicked => { root.set-shuffle(5); } }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Button { text: "Разнообразное"; checked: root.shuffle-mode == 6; clicked => { root.set-shuffle(6); } }
+            Button { text: "По нарастающей"; checked: root.shuffle-mode == 7; clicked => { root.set-shuffle(7); } }
+        }
+        Text {
+            text: root.shuffle-mode == 3 ? "Подбираем переходы по темпу, тональности и настроению. Треки без анализа остаются на месте."
+                : root.shuffle-mode == 4 ? "Сначала разные песни, затем их дубли. Прогресс сохраняется после перезапуска. Явный выбор песни и повтор одного трека важнее."
+                : root.shuffle-mode == 5 ? "Сначала любимые песни, которые вы слушали давно или редко. Учитывается история вашего аккаунта."
+                : root.shuffle-mode == 6 ? "Ставим песни одного исполнителя как можно дальше друг от друга."
+                : root.shuffle-mode == 7 ? "От спокойных песен к энергичным. Треки без анализа остаются на месте."
+                : root.shuffle-mode == 2 ? "К песням плейлиста или понравившимся добавляются рекомендации. Выключение уберёт только ещё не сыгранные рекомендации."
+                : root.shuffle-mode == 1 ? "Случайный порядок. Выключите перемешивание, чтобы вернуться к исходному списку."
+                : "Выберите порядок очереди. Умное перемешивание доступно для плейлистов и понравившихся.";
+            wrap: word-wrap;
+            color: Theme.muted;
+            font-size: 13px;
+        }
+        CheckBox { text: "Разрешать умное перемешивание с рекомендациями"; checked: root.smart-enabled; enabled: !root.smoothing; toggled => { root.enable-smart(self.checked); } }
         HorizontalLayout {
             spacing: 10px;
             Button {
@@ -56,17 +82,13 @@ export component ModesPanel inherits Rectangle {
                 clicked => { root.smooth(); }
             }
             Text {
-                text: "По темпу, тональности и энергии. Меняет только следующие песни, без перемешивания. В Миксе дня — подъём и спад.";
+                text: root.smoothing ? "Воспроизведение продолжается. Новый порядок применится после анализа." : "Разовая сортировка без перемешивания. В Миксе дня — подъём и спад.";
                 wrap: word-wrap; color: Theme.dim; font-size: 12px; horizontal-stretch: 1;
             }
         }
         Text { text: root.status; wrap: word-wrap; color: Theme.orange; }
         Text { text: "Рекомендации в очереди"; color: Theme.text; font-size: 16px; }
-        Rectangle {
-            vertical-stretch: 1;
-            min-height: 80px;
-        ScrollPort {
-            for rec[index] in root.recommendations : Rectangle {
+        for rec[index] in root.recommendations : Rectangle {
                 height: 94px;
                 background: rec.current ? Theme.raised : Theme.panel;
                 VerticalLayout {
@@ -82,8 +104,7 @@ export component ModesPanel inherits Rectangle {
                     }
                 }
             }
-            if root.recommendations.length == 0 : Text { text: "Рекомендаций пока нет"; color: Theme.dim; }
-        }
-        }
+        if root.recommendations.length == 0 : Text { text: "Рекомендаций пока нет"; color: Theme.dim; }
+    }
     }
 }

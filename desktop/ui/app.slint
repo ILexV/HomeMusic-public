@@ -4,13 +4,24 @@ import { Medium } from "medium.slint";
 import { Mini } from "mini.slint";
 import { Ultra } from "ultra.slint";
 export { FloatingLyrics } from "lyrics.slint";
+export { LyricTranslation } from "translation.slint";
+import { WaveSteering, WaveSteeringPanel } from "wave-steering.slint";
+export { WaveSteering }
+export { HomeActions, HomeChoice } from "types.slint";
+export { VolumeWheel } from "theme.slint";
+export { StudioWindow, QuickRow } from "studio.slint";
+export { ListeningStats, StatDay, StatPoint, StatRow } from "statistics.slint";
+export { MusicDirector, DirectorRow } from "director.slint";
+export { LibraryCare, CareFinding } from "library-care.slint";
+export { AudioModes } from "audio.slint";
 import { ArtFade, Equalizer, ModeSwitch, NowPlayingArt, StereoLevels, Theme, TitleButton, VisualizationMode } from "theme.slint";
 export { VisualizationMode, Theme }
 export { NowPlayingAudio } from "theme.slint";
-export { Appearance } from "theme.slint";
+export { Appearance, VisualStyle } from "theme.slint";
 export { TrackNotice } from "track-notice.slint";
 export { ListeningHistory, HistoryRow } from "history.slint";
-import { MusicView } from "music-view.slint";
+import { MusicView, Stage } from "music-view.slint";
+export { Stage }
 
 export { ItemActions, TrackList, TrackPlacement } from "item-menus.slint";
 import { QueueArtwork, CollectionArtwork, ArtworkTile } from "queue.slint";
@@ -105,13 +116,14 @@ export component AppWindow inherits Window {
     changed cover => { root.refresh-art(); }
     changed music-mode => { root.ultra-action = 0; keys.focus(); }
     in-out property <VisualizationMode> visualizer-mode: VisualizationMode.cover;
+    in-out property <VisualizationMode> stage-mode: root.visualizer-mode;
+    in-out property <float> stage-energy;
     in-out property <[float]> spectrum-levels: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     in-out property <[float]> scope-samples;
     in-out property <image> visualizer-image;
     out property <bool> visualizer-expanded: expanded-view.is-open;
     private property <length> reported-plot-edge;
-    out property <length> vectorscope-edge: root.visualizer-mode == VisualizationMode.vectorscope
-        || root.visualizer-mode == VisualizationMode.stereo-bloom ? root.reported-plot-edge : 0px;
+    out property <length> vectorscope-edge: root.reported-plot-edge;
     private property <string> splash-title;
     private property <string> splash-artist;
     in-out property <float> meter-left;
@@ -239,6 +251,7 @@ export component AppWindow inherits Window {
     callback shortcut(string, bool, bool, bool, bool) -> bool;
 
     callback open-tools();
+    callback open-studio(int);
 
     function player-key(event: KeyEvent) -> EventResult {
         if root.tucked { root.wake-ultra(); }
@@ -261,6 +274,10 @@ export component AppWindow inherits Window {
         }
         if !root.music-mode && event.modifiers.control && (event.text == "u" || event.text == "U") {
             if !event.repeat { root.set-mode(root.mode == Mode.ultra ? 0 : 3); }
+            return accept;
+        }
+        if event.text == Key.F6 && WaveSteering.active && (root.music-mode || root.mode != Mode.ultra) {
+            if !event.repeat { steer-popup.show(); }
             return accept;
         }
         if event.text == Key.F11 || (event.text == Key.Escape && root.music-mode) {
@@ -298,6 +315,16 @@ export component AppWindow inherits Window {
             root.splash-title = "";
             root.splash-artist = "";
         }
+    }
+
+    steer-popup := PopupWindow {
+        width: min(410px, root.width);
+        height: 148px;
+        x: (root.width - self.width) / 2;
+        y: min(30px, max(0px, root.height - self.height));
+        close-policy: close-on-click-outside;
+        forward-focus: steering-panel;
+        steering-panel := WaveSteeringPanel { dismiss => { steer-popup.close(); } }
     }
 
     // Winit embeds this popup in the player and restores the previous focus
@@ -502,6 +529,12 @@ export component AppWindow inherits Window {
                                 }
                                 TitleButton { glyph: "×"; tip: "Скрыть уведомление"; clicked => { root.release-notice-action(false); } }
                             }
+                            if WaveSteering.active : TitleButton {
+                                glyph: "≈"; tip: "Управление волной (F6)";
+                                accessible-role: button; accessible-label: self.tip;
+                                accessible-action-default => { steer-popup.show(); }
+                                clicked => { steer-popup.show(); }
+                            }
                             TitleButton { icon: "fullscreen"; tip: "На весь экран с текстом (F11)"; clicked => { root.toggle-music(); } }
                             TitleButton { icon: "settings"; tip: "Настройки плеера и подключение"; clicked => { root.open-tools(); } }
                             ModeSwitch {
@@ -528,7 +561,7 @@ export component AppWindow inherits Window {
                         spectrum-levels: root.spectrum-levels;
                         scope-samples: root.scope-samples;
                         visualizer-image: root.visualizer-image;
-                        draw-visualizer: !root.visualizer-expanded;
+                        draw-visualizer: !root.music-mode && !root.visualizer-expanded;
                         expand-visualizer => { expanded-view.show(); }
                         report-vectorscope-edge(edge) => { root.reported-plot-edge = edge; }
                         levels: root.levels;
@@ -569,7 +602,7 @@ export component AppWindow inherits Window {
                         spectrum-levels: root.spectrum-levels;
                         scope-samples: root.scope-samples;
                         visualizer-image: root.visualizer-image;
-                        draw-visualizer: !root.visualizer-expanded;
+                        draw-visualizer: !root.music-mode && !root.visualizer-expanded;
                         expand-visualizer => { expanded-view.show(); }
                         report-vectorscope-edge(edge) => { root.reported-plot-edge = edge; }
                         levels: root.levels;
@@ -699,7 +732,7 @@ export component AppWindow inherits Window {
                         spectrum-levels: root.spectrum-levels;
                         scope-samples: root.scope-samples;
                         visualizer-image: root.visualizer-image;
-                        draw-visualizer: !root.visualizer-expanded;
+                        draw-visualizer: !root.music-mode && !root.visualizer-expanded;
                         expand-visualizer => { expanded-view.show(); }
                         report-vectorscope-edge(edge) => { root.reported-plot-edge = edge; }
                         levels: root.levels;
@@ -740,7 +773,7 @@ export component AppWindow inherits Window {
                         wave-genres: root.wave-genres;
                         wave-start-busy: root.wave-start-busy;
                         start-genre-wave(first, second, percent) => { root.start-genre-wave(first, second, percent); }
-                        navigate(page) => { root.navigate(page); }
+                        navigate(page) => { if page == "studio" { root.open-studio(0); } else { root.navigate(page); } }
                         pick-home(index) => { root.pick-home(index); }
                     }
 
@@ -797,6 +830,13 @@ export component AppWindow inherits Window {
             }
         }
         if root.music-mode : MusicView {
+            visualizer-mode <=> root.stage-mode;
+            spectrum-levels: root.spectrum-levels;
+            scope-samples: root.scope-samples;
+            visualizer-image: root.visualizer-image;
+            levels: root.levels;
+            energy: root.stage-energy;
+            report-vectorscope-edge(edge) => { root.reported-plot-edge = edge; }
             cover: root.cover;
             backdrop: root.backdrop;
             track-title: root.track-title;
@@ -845,6 +885,7 @@ export component PlayerTray inherits SystemTrayIcon {
     callback toggle-lyrics();
     callback toggle-ultra();
     callback open-tools();
+    callback open-studio();
     callback show-window();
     callback hide-window();
     callback quit();
@@ -886,6 +927,10 @@ export component PlayerTray inherits SystemTrayIcon {
             title: root.ultra ? "Компактный вид" : "Ультракомпактный вид";
             enabled: !root.music-mode;
             activated => { root.show-window(); root.toggle-ultra(); }
+        }
+        MenuItem {
+            title: "Студия · Поиск и закладки";
+            activated => { root.open-studio(); }
         }
         MenuItem {
             title: "Настройки";

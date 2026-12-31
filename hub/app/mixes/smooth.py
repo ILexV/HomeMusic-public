@@ -15,7 +15,7 @@ from sqlalchemy import select
 from app import listen, recording_feedback
 from app.config import get_settings
 from app.db import session_scope
-from app.mixes import rhythm
+from app.mixes import embedder, rhythm
 from app.models import Track
 
 SLICE_S = 1.5
@@ -62,13 +62,16 @@ def _arc(indices: list[int], songs: dict[int, Features], anchor: int | None) -> 
     return left + right[::-1]
 
 
-def order(count: int, songs: dict[int, Features], *, daily: bool, keep_first: bool) -> list[int]:
+def order(count: int, songs: dict[int, Features], *, daily: bool, keep_first: bool,
+          mode: str = "smooth", mood: dict[int, float] | None = None) -> list[int]:
     result = list(range(count))
     slots = [i for i in range(int(keep_first), count) if i in songs]
     if len(slots) < 2:
         return result
     anchor = 0 if keep_first and 0 in songs else None
-    if daily:
+    if mode == "rising":
+        chosen = sorted(slots, key=lambda i: (songs[i].energy, songs[i].bpm))
+    elif daily and mode == "smooth":
         chosen = _arc(slots, songs, anchor)
     else:
         # Bound the search window on large playlists. Stable ties preserve the listener's order.
@@ -78,7 +81,20 @@ def order(count: int, songs: dict[int, Features], *, daily: bool, keep_first: bo
         window = list(itertools.islice(pending, 96))
         while window:
             current = songs[prev]
-            prev = min(window, key=lambda i: distance(current, songs[i]))
+
+            def transition(i: int, current=current, prev=prev) -> float:
+                candidate = songs[i]
+                cost = distance(current, candidate)
+                if mode == "musical":
+                    # The text/audio model estimates valence; without a matched pair,
+                    # use continuity of major/minor colour and dynamics, never title tags.
+                    if mood and prev in mood and i in mood:
+                        cost += min(0.8, 3 * abs(mood[prev] - mood[i]))
+                    elif current.camelot[-1] != candidate.camelot[-1]:
+                        cost += 0.18
+                return cost
+
+            prev = min(window, key=transition)
             window.remove(prev)
             chosen.append(prev)
             if (following := next(pending, None)) is not None:
@@ -132,6 +148,27 @@ async def sources(user_id: int, refs: list[str | None]) -> dict[str, Source]:
     return await asyncio.to_thread(_sources, paths)
 
 
+async def _moods(keys: list[str]) -> dict[str, float]:
+    if len(keys) < 2 or not embedder.configured():
+        return {}
+    from app.mixes.wave import audio_contrasts
+
+    # /text returns at most 500 results. Never compare contrasts from different models.
+    model = None
+    mood: dict[str, float] = {}
+    try:
+        async with asyncio.timeout(8):
+            for start in range(0, len(keys), 500):
+                current, axes = await audio_contrasts(keys[start:start + 500], ["mood"])
+                if model and current != model:
+                    return {}
+                model = current
+                mood.update(axes["mood"])
+    except (TimeoutError, embedder.EmbedderDown):
+        return {}
+    return mood
+
+
 @dataclass
 class Plan:
     refs: list[str | None]
@@ -143,6 +180,7 @@ class Plan:
     processed: int = 0
     measured: dict[Source, Features | None] = field(default_factory=dict)
     busy: bool = False
+    mode: str = "smooth"
 
     async def advance(self) -> None:
         # Polling drives the work. Closing the panel leaves at most this slice, not a library scan.
@@ -158,11 +196,25 @@ class Plan:
                 break
 
     async def finish(self, user_id: int) -> dict:
+        mood = {}
+        if self.mode == "musical":
+            # Only known library versions have a verified correspondence to an nd: vector.
+            root = get_settings().library_dir.resolve()
+            keys = [ref for ref, source in self.files.items() if ref.startswith("nd:")
+                    and source.path.is_relative_to(root) and self.measured.get(source)]
+            mood = await _moods(keys)
         # The user may have changed versions or an importer may have replaced a file between slices.
         current = await sources(user_id, self.refs)
         songs = {}
         for i, ref in enumerate(self.refs):
             if ref and (source := current.get(ref)) and (data := self.measured.get(source)):
                 songs[i] = data
-        permutation = await asyncio.to_thread(order, len(self.refs), songs, daily=self.daily, keep_first=self.keep_first)
-        return {'order': permutation, 'features': [songs.get(i) for i in range(len(self.refs))]}
+        valence = {i: mood[ref] for i, ref in enumerate(self.refs) if ref and ref in mood and i in songs} if mood else {}
+        permutation = await asyncio.to_thread(order, len(self.refs), songs, daily=self.daily, keep_first=self.keep_first,
+                                              mode=self.mode, mood=valence)
+        result = {'order': permutation, 'features': [songs.get(i) for i in range(len(self.refs))]}
+        if self.mode != "smooth":
+            result["mode"] = self.mode
+        if self.mode == "musical":
+            result["mood_count"] = len(valence)
+        return result

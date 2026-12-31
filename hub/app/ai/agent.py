@@ -21,9 +21,9 @@ from openai import AsyncOpenAI
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.llm import completion_limit
 from app.api.schemas import DownloadIn, RetryIn, TrackOut
 from app.catalog.models import split_ref
-from app.ai.llm import completion_limit
 from app.config import get_settings
 from app.events import bus
 from app.library.owned import annotate_albums, annotate_tracks
@@ -592,7 +592,13 @@ def _error(e: Exception) -> str:
 async def run_chat(s: AsyncSession, user: User, messages: list[dict[str, str]],
                    images: list[tuple[bytes, str]] | None = None) -> dict[str, Any]:
     """One user turn. Returns {"reply", "done", "cost_usd", "actions", "task_id"?, "confirm_token"?, "summary"?}."""
+    from app.ai.director_intent import is_request
     from app.ai.llm import LLMUsage, configured, image_part, is_openrouter, usage_of
+
+    if messages and not images and is_request(messages[-1]["content"]):
+        from app.ai.director import compose
+
+        return (await compose(s, user, messages[-1]["content"])).chat_reply()
 
     if not configured():
         return {"reply": "ИИ не настроен: добавьте LLM_API_KEY в .env.", "actions": [], "done": []}

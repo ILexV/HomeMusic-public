@@ -50,7 +50,8 @@ async def wave_out(s: AsyncSession, b: wave.Batch, user_id: int) -> WaveOut:
         recorded = PlayEventsOut(accepted=r.accepted, duplicates=r.duplicates, rejected=r.rejected)
     return WaveOut(session_id=b.session_id, title=b.title, mode=b.mode,  # type: ignore[arg-type]
                    seed=b.seed, tracks=tracks, pending=b.pending, recorded=recorded,
-                   preferences=b.preferences, preferences_status=b.preferences_status, preparation=b.preparation)
+                   preferences=b.preferences, preferences_status=b.preferences_status, preparation=b.preparation,
+                   only_new=b.only_new)
 
 
 @router.get("/similar", response_model=list[SimilarTrackOut])
@@ -128,7 +129,7 @@ async def next_(session_id: str, body: WaveNextIn, user: User = Depends(current_
                 s: AsyncSession = Depends(get_session, scope="function")):
     """The events since the last call; the next 5 tracks, picked again with them (they replace `queued`)."""
     try:
-        b = await wave.next_batch(user, session_id, body.played, body.queued,
+        b = await wave.next_batch(user, session_id, body.played, body.queued, steer=body.steer,
                                  preferences=body.preferences.model_dump() if body.preferences is not None else None)
     except wave.WaveError as e:
         raise HTTPException(e.status, str(e)) from e

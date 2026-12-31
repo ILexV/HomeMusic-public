@@ -66,6 +66,10 @@ impl Entry {
 
     fn at(&self) -> u64 { self.header["at"].as_u64().unwrap() }
 
+    fn snapshot_key(&self) -> String {
+        format!("{}:{}", self.slot.unwrap(), self.at())
+    }
+
     fn row(&self, today: i32) -> HistoryRow {
         let item = &self.header["item"];
         let title = item["title"].as_str().filter(|s| !s.is_empty()).unwrap_or("Без названия");
@@ -88,6 +92,45 @@ impl Entry {
         };
         HistoryRow { title: title.into(), detail: detail.into(), date: date.into() }
     }
+}
+
+// The home page uses the same account-bound previews as the history panel. Never
+// address the rotating archive by list offset: a checkpoint may have just arrived.
+fn resume_rows(entries: &VecDeque<Arc<Entry>>) -> Vec<crate::home::Row> {
+    let mut seen = std::collections::HashSet::new();
+    entries.iter().filter_map(|entry| {
+        let header = &entry.header;
+        let context = header["context"].as_str().unwrap_or("");
+        let name = header["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("Очередь");
+        let item = &header["item"];
+        let artist = item["artist"].as_str().unwrap_or("");
+        // Two ad-hoc queues can have exactly the same display name. Merge only
+        // known collections and named albums, keeping the newest checkpoint.
+        let collection = match context {
+            "album" => Some((context, name, artist)),
+            "liked" => Some((context, "", "")),
+            c if c.starts_with("playlist:") || c.starts_with("mix:") => Some((c, "", "")),
+            _ => None,
+        };
+        if collection.is_some_and(|key| !seen.insert(key)) { return None; }
+        let label = match context.split(':').next() {
+            Some("album") => "Альбом",
+            Some("playlist") => "Плейлист",
+            Some("mix" | "liked") => "Подборка",
+            _ => "Очередь",
+        };
+        let title = item["title"].as_str().unwrap_or("");
+        let position = crate::clock(header["position"].as_f64().unwrap() as f32);
+        let index = header["index"].as_u64().unwrap() + 1;
+        Some(crate::home::Row {
+            kind: "resume",
+            title: name.into(),
+            detail: format!("{label} · {index}/{} · {position} · {title}", header["count"]),
+            key: entry.snapshot_key(),
+            cover_id: item["id"].as_str().unwrap_or("").into(),
+            ..Default::default()
+        })
+    }).take(12).collect()
 }
 
 struct Capture {
@@ -140,7 +183,7 @@ impl Recorder {
                 (bytes.len() <= MAX_QUEUE).then_some(bytes)
             }
         };
-        let header = json!({"schema": 1, "at": now(), "name": queue.name(),
+        let header = json!({"schema": 1, "at": now(), "name": queue.name(), "context": queue.context(),
             "item": session::encode_item(queue.current().unwrap())?, "count": queue.items().len(),
             "index": queue.index(), "position": position});
         let command = Command::Capture(Capture { instance: queue.instance(), started, header, body });
@@ -344,6 +387,7 @@ pub(super) struct State {
     next_clock: Cell<Instant>,
     today: Cell<i32>,
     pending: Cell<Option<(u64, u64, bool)>>,
+    from_home: Cell<bool>,
 }
 
 pub(super) fn bind(ctx: &Context, tools: &ToolsWindow, remote: Rc<remote_playback::State>) -> Rc<State> {
@@ -358,6 +402,7 @@ pub(super) fn bind(ctx: &Context, tools: &ToolsWindow, remote: Rc<remote_playbac
         worker: Some(worker), sender, replies, tracks: RefCell::default(),
         queues: RefCell::default(), visible: RefCell::default(), dirty: Cell::new(true),
         next_clock: Cell::new(Instant::now()), today: Cell::new(0), pending: Cell::new(None),
+        from_home: Cell::new(false),
     });
     let ui = tools.global::<ListeningHistory>();
     let weak = Rc::downgrade(&state);
@@ -415,13 +460,9 @@ impl State {
         }
         let Some(entry) = self.visible.borrow().get(index as usize).cloned() else { return; };
         if entry.slot.is_some() {
-            if self.sender.try_send(Command::Restore(entry)).is_err() {
-                ui.set_status(BUSY.into());
-                return;
+            if let Err(message) = self.request_queue(&tools, entry, false) {
+                ui.set_status(message.into());
             }
-            self.pending.set(Some(self.guard()));
-            ui.set_busy(true);
-            ui.set_status("Открываем очередь…".into());
         } else if let Some(item) = session::decode_item(&entry.header["item"]) {
             if let Some(window) = self.ctx.ui.upgrade() { window.set_queue_search("".into()); }
             let mut queue = Queue::from_tracks("Из истории", vec![item]);
@@ -432,7 +473,31 @@ impl State {
         }
     }
 
-    fn restore(&self, result: Result<SavedPlayback, &'static str>) -> Result<(), String> {
+    pub(super) fn resume(&self, key: &str) -> Result<(), &'static str> {
+        let tools = self.tools.upgrade().ok_or(BUSY)?;
+        let (slot, at) = key.split_once(':').ok_or(READ_ERROR)?;
+        let slot = slot.parse::<usize>().map_err(|_| READ_ERROR)?;
+        let at = at.parse::<u64>().map_err(|_| READ_ERROR)?;
+        let entry = self.queues.borrow().iter().find(|e| e.slot == Some(slot) && e.at() == at).cloned()
+            .ok_or("Снимок обновился. Выберите очередь ещё раз.")?;
+        self.request_queue(&tools, entry, true)
+    }
+
+    fn request_queue(&self, tools: &ToolsWindow, entry: Arc<Entry>, from_home: bool) -> Result<(), &'static str> {
+        let ui = tools.global::<ListeningHistory>();
+        if ui.get_busy() { return Err(BUSY); }
+        if !self.remote.can_compare() {
+            return Err("Дождитесь завершения команды или передачи на другое устройство.");
+        }
+        self.sender.try_send(Command::Restore(entry)).map_err(|_| BUSY)?;
+        self.pending.set(Some(self.guard()));
+        self.from_home.set(from_home);
+        ui.set_busy(true);
+        ui.set_status("Открываем очередь…".into());
+        Ok(())
+    }
+
+    fn restore(&self, result: Result<SavedPlayback, &'static str>, paused: bool) -> Result<(), String> {
         if self.pending.take() != Some(self.guard()) || !self.remote.can_compare() {
             return Err("Воспроизведение изменилось. Выберите очередь ещё раз.".into());
         }
@@ -445,7 +510,7 @@ impl State {
         self.ctx.replace_queue(saved.queue, None);
         *self.ctx.hub.album_id.borrow_mut() = saved.album_id;
         self.ctx.player.borrow_mut().stop();
-        let result = self.ctx.play_current_at(saved.position_s, true);
+        let result = self.ctx.play_current_at(saved.position_s, paused);
         self.ctx.hub.playback_store.borrow_mut().resume_at(&self.ctx.queue.borrow(), saved.position_s);
         crate::push_playback(&ui, &self.ctx.player.borrow().snapshot());
         result
@@ -454,6 +519,7 @@ impl State {
     fn tick(&self) {
         let Some(tools) = self.tools.upgrade() else { return; };
         let ui = tools.global::<ListeningHistory>();
+        let mut refresh_home = false;
         while let Ok(reply) = self.replies.try_recv() {
             match reply {
                 Reply::Tracks(rows) => {
@@ -461,15 +527,23 @@ impl State {
                     if !ui.get_queues() { self.dirty.set(true); }
                 }
                 Reply::Queues(rows) => {
+                    self.ctx.hub.personal.resumes.replace(resume_rows(&rows));
+                    refresh_home = true;
                     *self.queues.borrow_mut() = rows;
                     if ui.get_queues() { self.dirty.set(true); }
                 }
                 Reply::Restored(result) => {
                     ui.set_busy(false);
-                    match self.restore(result) {
+                    let home = self.from_home.replace(false);
+                    match self.restore(result, !home) {
+                        Ok(()) if home => ui.set_status("Прослушивание продолжено в плеере.".into()),
                         Ok(()) => ui.set_status("Очередь восстановлена на паузе. Нажмите воспроизведение в плеере.".into()),
-                        Err(error) => ui.set_status(error.into()),
+                        Err(error) => {
+                            ui.set_status(error.as_str().into());
+                            if home { *self.ctx.hub.hub_note.borrow_mut() = error; }
+                        }
                     }
+                    refresh_home |= home;
                 }
                 Reply::Cleared(ok) => {
                     ui.set_busy(false);
@@ -477,6 +551,11 @@ impl State {
                     self.dirty.set(true);
                 }
                 Reply::Error(message) => ui.set_status(message.into()),
+            }
+        }
+        if refresh_home && self.ctx.hub.pane.get() == crate::home::Pane::Home {
+            if let Some(window) = self.ctx.ui.upgrade() {
+                crate::refresh_home(&window, &self.ctx.hub, self.ctx.player.borrow().snapshot().playing);
             }
         }
         if !tools.window().is_visible() || tools.get_active_panel() != PANEL { return; }
@@ -597,6 +676,26 @@ mod tests {
         let latest = reopened.restore(&reopened.queues[0]).unwrap();
         assert_eq!(latest.queue.index(), Some(1));
         assert_eq!(latest.position_s, 31.5);
+    }
+
+    #[test]
+    fn home_resumes_latest_cursor_per_playlist_not_by_title_or_ring_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut archive = Archive::new(dir.path().into(), ACCOUNT.into());
+        for (idx, id) in ["one", "two", "one"].iter().enumerate() {
+            let mut queue = queue();
+            queue.set_context(format!("playlist:{id}"));
+            archive.capture(capture(&queue, TODAY + idx as u64, 60.0 + idx as f32)).unwrap();
+        }
+        let rows = resume_rows(&archive.queues);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].detail.contains("Плейлист · 3/3 · 1:02"));
+        let entry = archive.queues.iter().find(|e| e.snapshot_key() == rows[1].key).unwrap();
+        let restored = archive.restore(entry).unwrap();
+        assert_eq!(restored.queue.context(), "playlist:two");
+        assert_eq!(restored.position_s, 61.0);
+        assert!(archive.clear());
+        assert!(resume_rows(&archive.queues).is_empty());
     }
 
     #[test]

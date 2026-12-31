@@ -189,3 +189,36 @@ async def test_provider_timeout_is_graceful_authenticated_response(monkeypatch, 
     assert response.status_code == 200
     assert response.json()["status"] == "unavailable"
     assert response.json()["lines"] == []
+
+
+async def test_translation_keeps_repeated_and_silent_cues_and_refuses_incomplete_results(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    from fastapi import HTTPException
+
+    from app import db
+    from app.ai import llm
+
+    @asynccontextmanager
+    async def session():
+        yield None
+
+    async def fetch(meta):
+        return api.LyricsOut(status="plain", lines=[api.LyricLine(text=t) for t in ["Moon", "", "Rain", "Moon"]])
+
+    answer = {"1": "Дождь", "0": "Луна"}
+
+    async def translate_lines(self, **kw):
+        return answer, None
+
+    monkeypatch.setattr(db, "session_scope", session)
+    monkeypatch.setattr(api, "fetch_lyrics", fetch)
+    monkeypatch.setattr(llm, "configured", lambda: True)
+    monkeypatch.setattr(llm.LLMClient, "call_tool", translate_lines)
+    body = api.LyricsIn(title="Moon", artist="Rain")
+    user = SimpleNamespace(id=1, is_admin=True)
+    assert (await api.translate(body, user))["lines"] == ["Луна", "", "Дождь", "Луна"]
+    del answer["0"]
+    with pytest.raises(HTTPException) as error:
+        await api.translate(body, user)
+    assert error.value.status_code == 502

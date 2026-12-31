@@ -23,9 +23,7 @@ pub(crate) fn bind(ctx: &Context, window: &ExploreWindow) -> Rc<State> {
     window.global::<SimilarBrowser>().on_choose(move |row, play_now| {
         let Some(state) = weak.upgrade() else { return };
         let Some(window) = state.window.upgrade() else { return };
-        let item = queue::Item { id: row.song_id.to_string(), listen_ref: row.track_ref.to_string(),
-            title: row.title.to_string(), artist: row.artist.to_string(), album: row.album.to_string(),
-            duration_s: row.seconds.max(0) as u32, path: String::new(), meta: String::new() };
+        let item = row_item(&row);
         context_actions::place_next(&state.ctx, item, play_now);
         window.global::<SimilarBrowser>().set_action_note(if play_now {
             Default::default()
@@ -41,6 +39,83 @@ pub(crate) fn bind(ctx: &Context, window: &ExploreWindow) -> Rc<State> {
         if !reference.is_empty() && state.launch(reference.to_string()) { let _ = window.hide(); }
     });
     state
+}
+
+fn row_item(row: &SimilarRow) -> queue::Item {
+    queue::Item { id: row.song_id.to_string(), listen_ref: row.track_ref.to_string(),
+        title: row.title.to_string(), artist: row.artist.to_string(), album: row.album.to_string(),
+        duration_s: row.seconds.max(0) as u32, path: String::new(), meta: String::new() }
+}
+
+/// The audition deck has no queue entry and never resumes the foreground deck on its own.
+pub(crate) fn bind_sample(ctx: &Context, window: &ExploreWindow, tools: &crate::ToolsWindow,
+                          remote: Rc<crate::remote_playback::State>) -> slint::Timer {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+    let timer = slint::Timer::default();
+    let playing = Rc::new(Cell::new(None));
+    let active = playing.clone();
+    let weak = window.as_weak();
+    let state = ctx.clone();
+    let session = remote.clone();
+    window.global::<SimilarBrowser>().on_sample(move |row| {
+        let Some(w) = weak.upgrade() else { return };
+        let panel = w.global::<SimilarBrowser>();
+        let item = row_item(&row);
+        let Some((mut url, cookie)) = crate::item_target(&item, &state.config, &state.hub, false) else {
+            panel.set_action_note("Поток недоступен".into()); return;
+        };
+        let Some(id) = track_ref(item) else { return };
+        let mut player = state.player.borrow_mut();
+        let same = panel.get_sample_id().as_str() == id;
+        if active.take().is_some() {
+            player.stop_audition();
+            panel.set_sample_id(Default::default());
+            panel.set_action_note(Default::default());
+            if same { return; }
+        }
+        if !session.can_compare() || player.sample_position().is_some() {
+            panel.set_action_note("Дождитесь завершения передачи или сравнения".into());
+            return;
+        }
+        if !cookie.is_empty() { url.push_str("&sample=1"); }
+        match player.audition(&url, &cookie) {
+            Ok(()) => {
+                active.set(Some((panel.get_request_id(), Instant::now())));
+                panel.set_sample_id(id.into());
+                panel.set_action_note(format!("Фрагмент · {}", row.title).into());
+            }
+            Err(error) => panel.set_action_note(error.into()),
+        }
+    });
+    let weak = window.as_weak();
+    let tools = tools.as_weak();
+    let player = ctx.player.clone();
+    timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
+        let Some((request, since)) = playing.get() else { return };
+        let Some(w) = weak.upgrade() else { return };
+        let panel = w.global::<SimilarBrowser>();
+        let other = tools.upgrade().is_some_and(|t| !t.get_recording_audition().is_empty()
+            || t.global::<crate::SoundProfiles>().get_playing() != 0);
+        let mut player = player.borrow_mut();
+        let mut error = None;
+        if !other {
+            if w.window().is_visible() && w.get_similar() && panel.get_request_id() == request
+                && remote.can_compare() && since.elapsed() < Duration::from_secs(60) {
+                match player.poll_audition() {
+                    Ok(true) => return,
+                    Err(e) => error = Some(e),
+                    Ok(false) => (),
+                }
+            } else { player.stop_audition(); }
+        }
+        playing.set(None);
+        panel.set_sample_id(Default::default());
+        if panel.get_request_id() == request && panel.get_action_note().starts_with("Фрагмент ·") {
+            panel.set_action_note(error.unwrap_or_default().into());
+        }
+    });
+    timer
 }
 
 impl State {

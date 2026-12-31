@@ -69,3 +69,24 @@ export struct HomeSection {
     newest: bool,
     items: [HomeRow],
 }
+
+export struct HomeChoice {
+    id: string,
+    name: string,
+    pinned: bool,
+}
+
+export global HomeActions {
+    in-out property <[HomeChoice]> choices;
+    in-out property <bool> opened;
+    in-out property <bool> artists: true;
+    in-out property <string> query;
+    in-out property <string> notice;
+    in-out property <string> status;
+    in-out property <bool> saving: true;
+    in-out property <bool> loading;
+    callback manage();
+    callback search();
+    callback toggle(string, bool);
+    callback unpin(int);
+}

@@ -46,6 +46,11 @@ mod connection_settings;
 mod recommendations;
 mod recordings;
 mod listening_events;
+mod studio;
+mod statistics;
+mod library_care;
+mod director;
+mod stage;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -121,6 +126,7 @@ enum HubEvent {
     },
     Home(hub::HomeFeed),
     HomeError(String),
+    Personal(home::Event),
     Mix(mix_actions::Event),
     WaveStarted {
         ticket: u64,
@@ -178,6 +184,7 @@ struct HubState {
     user_name: String,
     pane: Cell<home::Pane>,
     feed: RefCell<hub::HomeFeed>,
+    personal: home::Personal,
     mix: RefCell<hub::MixSnapshot>,
     rows: RefCell<Vec<home::Row>>,
     covers: RefCell<CoverCache>,
@@ -255,6 +262,7 @@ impl HubState {
             user_name: config.user.clone(),
             pane: Cell::new(home::Pane::Home),
             feed: RefCell::new(hub::HomeFeed::default()),
+            personal: home::Personal::default(),
             mix: RefCell::new(hub::MixSnapshot::default()),
             rows: RefCell::new(Vec::new()),
             covers: RefCell::new(CoverCache::default()),
@@ -446,8 +454,15 @@ fn main() -> Result<(), slint::PlatformError> {
     let _lyrics = lyrics::bind(&feature_context, &tools);
     let _smart_playlists = smart_playlists::bind(&feature_context, &tools);
     let remote_playback = remote_playback::bind(&feature_context, &tools);
+    let _samples = similar_tracks::bind_sample(&feature_context, &explore, &tools, remote_playback.clone());
+    let studio_window = StudioWindow::new()?;
+    let _statistics = statistics::bind(&feature_context, &studio_window);
+    let _library_care = library_care::bind(&feature_context, &studio_window);
+    let _director = director::bind(&feature_context, &studio_window);
+    let _studio = studio::bind(&feature_context, &browser, &tools, studio_window);
     let _sound = sound::bind(&feature_context, &tools, remote_playback.clone());
     let _history = history::bind(&feature_context, &tools, remote_playback.clone());
+    let _personal_home = home::bind(&feature_context, &browser);
     let _recordings = recordings::bind(&feature_context, &tools, remote_playback, startup);
     let _connection_settings = connection_settings::bind(&feature_context, &tools);
     let _recommendations = recommendations::bind(&feature_context, &tools);
@@ -816,9 +831,9 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Some(t) = tools.upgrade() { t.invoke_recommendations_preview_wave(); }
         }
     };
-    commands::bind_navigation(ui.window(), preview(), Some(ui.as_weak()));
-    commands::bind_navigation(tools.window(), preview(), None);
-    commands::bind_navigation(explore.window(), preview(), None);
+    commands::bind_navigation(ui.window(), preview(), Some(ui.as_weak()), ui.as_weak());
+    commands::bind_navigation(tools.window(), preview(), None, ui.as_weak());
+    commands::bind_navigation(explore.window(), preview(), None, ui.as_weak());
 
     let ui_nav = ui.as_weak();
     let hub_nav = hub_state.clone();
@@ -851,6 +866,9 @@ fn main() -> Result<(), slint::PlatformError> {
     let config_pick = config.clone();
     let status_pick = config_status.clone();
     let waves_pick = waves.clone();
+    let browser_home = browser.clone();
+    let context_home = feature_context.clone();
+    let history_home = Rc::downgrade(&_history);
     ui.on_pick_home(move |index| {
         if index < 0 {
             return;
@@ -861,6 +879,46 @@ fn main() -> Result<(), slint::PlatformError> {
         let Some(ui) = ui_pick.upgrade() else {
             return;
         };
+        match row.kind {
+            "resume" => {
+                if let Some(history) = history_home.upgrade() {
+                    *hub_pick.hub_note.borrow_mut() = history.resume(&row.key).err().unwrap_or("").into();
+                    refresh_home(&ui, &hub_pick, player_pick.borrow().snapshot().playing);
+                }
+                return;
+            }
+            "artist" => {
+                if hub_pick.catalog_loading.get() {
+                    ui.set_home_notice("Библиотека ещё загружается.".into());
+                    return;
+                }
+                let index = browser_home.borrow().catalog.artists.iter().position(|artist| artist.id == row.key);
+                if let Some(index) = index {
+                    navigate(&ui, &hub_pick, &browser_home, &queue_pick, "artists", player_pick.borrow().snapshot().playing);
+                    ui.invoke_pick_artist(index as i32 + 1);
+                } else {
+                    ui.set_home_notice("Исполнителя больше нет в библиотеке.".into());
+                }
+                return;
+            }
+            "release" => {
+                album_view::show_explore_album(&context_home, &row.key, true, &row.title, &row.detail);
+                return;
+            }
+            "recommend" => {
+                let Ok(index) = row.key.parse::<usize>() else { return };
+                let mix = hub_pick.mix.borrow();
+                let mut queue = queue_from_playables(&mix.title, &mix.tracks);
+                if queue.select(index) {
+                    queue.set_context(format!("mix:{}", mix.id));
+                    drop(mix);
+                    ui.set_queue_search("".into());
+                    context_home.launch_queue(queue, Start::Manual);
+                }
+                return;
+            }
+            _ => {}
+        }
         pick_home_row(
             &ui,
             &hub_pick,
@@ -1287,6 +1345,10 @@ fn main() -> Result<(), slint::PlatformError> {
     let media_watch = Rc::new(RefCell::new(MediaWatch::default()));
     let media_watch_tick = media_watch.clone();
     let tray = PlayerTray::new()?;
+    let studio_owner = ui.as_weak();
+    tray.on_open_studio(move || {
+        if let Some(ui) = studio_owner.upgrade() { ui.invoke_open_studio(0); }
+    });
     tray.set_tray_icon(tray_icon());
     let mut shell = windows_shell::bind(&ui, &tray);
     let lyric_tools = tools.as_weak();
@@ -2404,10 +2466,13 @@ fn apply_hub_events(
             HubEvent::Home(feed) => {
                 *hub.feed.borrow_mut() = feed;
                 hub.home_error.borrow_mut().clear();
+                home::fetch_personal(hub);
             }
             HubEvent::HomeError(message) => {
                 *hub.home_error.borrow_mut() = message;
+                home::fetch_personal(hub);
             }
+            HubEvent::Personal(event) => home::apply(ui, hub, browser, event),
             HubEvent::Mix(event) => mix_actions::apply_event(ui, hub, event),
             HubEvent::WaveStartFailed { ticket, message } => {
                 if ticket == hub.queue_generation.get() {
@@ -2674,7 +2739,7 @@ fn refresh_home(ui: &AppWindow, hub: &HubState, playing: bool) {
     let caption = home::wave_caption(hub.wave_busy.get(), personal, playing);
     let mut rows = match pane {
         home::Pane::Library => unreachable!(),
-        home::Pane::Home => home::home_rows(caption, &hub.mix.borrow(), &hub.feed.borrow()),
+        home::Pane::Home => home::home_rows(caption, &hub.mix.borrow(), &hub.feed.borrow(), &hub.personal, home::local_hour()),
         home::Pane::Playlists => home::playlist_rows(&hub.playlists.borrow()),
         home::Pane::Liked => home::liked_rows(&hub.liked_songs.borrow(), &hub.liked_albums.borrow()),
         home::Pane::Mix => home::mix_rows(&hub.mix.borrow()),
@@ -2697,6 +2762,14 @@ fn refresh_home(ui: &AppWindow, hub: &HubState, playing: bool) {
     }
     let previous = ui.get_home_rows();
     let previous_rows = hub.rows.borrow();
+    // Collections use virtual artwork slots, so only the home page can provide
+    // reusable covers. A matching playlist ID in a collection has no image here.
+    let mut prior_art = HashMap::new();
+    if pane == home::Pane::Home && previous_rows.first().is_some_and(|row| row.kind == "wave") {
+        for (i, row) in previous_rows.iter().enumerate() {
+            if !row.cover_id.is_empty() { prior_art.insert(row.cover_id.as_str(), i); }
+        }
+    }
     let model: Vec<HomeRow> = rows.iter().enumerate().map(|(source, row)| {
         let mut displayed = HomeRow {
             source: source as i32,
@@ -2721,13 +2794,11 @@ fn refresh_home(ui: &AppWindow, hub: &HubState, playing: bool) {
         }
         // Polling the mix may change captions, not artwork. Keep live images even
         // after the bounded cache evicts them; missing art is not retried per poll.
-        let prior = previous_rows.iter().position(|old| {
-            old.kind == row.kind && old.key == row.key && old.cover_id == row.cover_id
-        }).and_then(|index| previous.row_data(index));
+        let prior = prior_art.get(row.cover_id.as_str()).and_then(|index| previous.row_data(*index));
         let (cover, has_cover) = if let Some(prior) = prior {
             (prior.cover, prior.has_cover)
         } else {
-            let cover = request_cover(hub, &row.cover_id);
+            let cover = home::request_art(hub, &row.cover_id);
             let has_cover = cover.is_some();
             (cover.unwrap_or_default(), has_cover)
         };
@@ -2803,6 +2874,12 @@ fn pick_home_row(
             }
         }
         "playlist" => open_saved_playlist(ui, hub, config, &row.key),
+        "discovery" | "repeat" | "forgotten" => {
+            let Some(index) = row.key.parse::<usize>().ok() else { return };
+            hub.personal.with_songs(row.kind, |title, songs| {
+                play_songs(ui, hub, player, queue, config, status, waves, title, songs, index, Start::Manual);
+            });
+        }
         "track" => {
             let index = row.key.parse::<usize>().unwrap_or(usize::MAX);
             let (name, songs) = if hub.pane.get() == home::Pane::Mix {
@@ -3300,6 +3377,7 @@ fn fill_artwork<T: 'static>(
 }
 
 fn show_queue(ui: &AppWindow, queue: &queue::Queue, hub: &HubState) {
+    stage::show_queue(ui, queue);
     ui.set_has_track(queue.current().is_some());
     ui.set_queue_undo_available(queue.has_undo());
     if !queue.is_empty() {

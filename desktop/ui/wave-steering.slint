@@ -1,0 +1,129 @@
+import { Theme } from "theme.slint";
+
+export global WaveSteering {
+    in property <bool> active;
+    in property <bool> busy;
+    in property <bool> only-new;
+    in property <[string]> targets;
+    in-out property <int> target;
+    in-out property <string> message;
+    callback steer(int);
+}
+
+// The popup is embedded by Winit. Keep every action reachable in the 150px mini player.
+export component WaveSteeringPanel inherits FocusScope {
+    callback dismiss();
+    private property <bool> active: WaveSteering.active;
+    changed active => { if !root.active { root.dismiss(); } }
+    private property <int> highlighted;
+    private property <[string]> labels: [
+        "Больше такого", "Сменить настроение", "Поэнергичнее", "Спокойнее",
+        "Только новое", "Не сейчас", "Без этого исполнителя", "Закрыть"
+    ];
+    private property <[string]> hints: [
+        "Ориентироваться на звучание выбранной песни",
+        "Плавно перейти к другому направлению вкуса",
+        "Постепенно повышать энергию следующих песен",
+        "Плавно перейти к мягкому звучанию",
+        WaveSteering.only-new ? "Вернуть обычный подбор в этой волне" : "Не предлагать знакомые записи в этой волне",
+        "Не предлагать песню один час · без дизлайка",
+        "Убрать основного исполнителя до конца волны",
+        "Закрыть · Esc"
+    ];
+    pure function available(i: int) -> bool {
+        return i == 7 || (WaveSteering.active && !WaveSteering.busy && (i == 4 || WaveSteering.targets.length > 0));
+    }
+    function choose(i: int) {
+        if i == 7 { root.dismiss(); }
+        else if root.available(i) { WaveSteering.steer(i); }
+    }
+    function cycle(step: int) {
+        if !WaveSteering.busy && WaveSteering.targets.length > 1 {
+            WaveSteering.target = mod(WaveSteering.target + WaveSteering.targets.length + step, WaveSteering.targets.length);
+            WaveSteering.message = "";
+        }
+    }
+    key-pressed(event) => {
+            if event.text == Key.Escape { root.dismiss(); }
+            else if event.text == Key.Return || event.text == " " {
+                if !event.repeat { root.choose(root.highlighted); }
+            } else if event.text == Key.RightArrow || event.text == Key.LeftArrow {
+                root.highlighted += mod(root.highlighted, 2) == 0 ? 1 : -1;
+            } else if event.text == Key.DownArrow || event.text == Key.UpArrow {
+                root.highlighted = mod(root.highlighted + (event.text == Key.DownArrow ? 2 : 6), 8);
+            } else if event.text == Key.Tab {
+                root.highlighted = mod(root.highlighted + (event.modifiers.shift ? 7 : 1), 8);
+            } else if event.text == Key.PageUp || event.text == Key.PageDown {
+                root.cycle(event.text == Key.PageDown ? 1 : -1);
+            } else { return reject; }
+            return accept;
+    }
+    Rectangle {
+        background: Theme.panel;
+        border-width: 1px;
+        border-color: Theme.dim;
+        border-radius: 7px;
+        for step in [-1, 1] : Rectangle {
+            x: step < 0 ? 4px : parent.width - self.width - 4px;
+            y: 2px; width: 30px; height: 22px;
+            background: arrows.has-hover ? Theme.raised : transparent;
+            accessible-role: button;
+            accessible-label: step < 0 ? "Предыдущая песня для действия" : "Следующая песня для действия";
+            accessible-action-default => { root.cycle(step); }
+            Text {
+                text: step < 0 ? "‹" : "›";
+                color: arrows.enabled ? Theme.orange : Theme.dim;
+                font-size: 18px;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+            arrows := TouchArea {
+                enabled: !WaveSteering.busy && WaveSteering.targets.length > 1;
+                mouse-cursor: pointer;
+                clicked => { root.cycle(step); }
+            }
+            Tooltip { text: @markdown("Выбрать песню для действия · PgUp / PgDn"); }
+        }
+        Rectangle {
+            x: 36px; y: 2px; width: parent.width - 72px; height: 22px;
+            chosen := Text {
+                text: WaveSteering.targets.length == 0 ? "Нет песен волны в очереди" : WaveSteering.targets[WaveSteering.target];
+                color: Theme.text; font-size: 12px; font-weight: 600;
+                horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+            }
+            Tooltip { text: @markdown("\{chosen.text}"); }
+        }
+        for label[index] in root.labels : row := Rectangle {
+            width: (parent.width - 12px) / 2; height: 24px;
+            x: 5px + mod(index, 2) * (self.width + 2px);
+            y: 25px + floor(index / 2) * 25px;
+            border-radius: 4px;
+            background: root.highlighted == index ? Theme.raised : transparent;
+            accessible-role: button;
+            accessible-label: caption.text + ". " + root.hints[index];
+            accessible-action-default => { root.choose(index); }
+            caption := Text {
+                text: (index == 4 && WaveSteering.only-new ? "✓  " : "") + label;
+                font-size: 13px;
+                color: !root.available(index) ? Theme.dim : root.highlighted == index || (index == 4 && WaveSteering.only-new) ? Theme.orange : Theme.text;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+            TouchArea {
+                mouse-cursor: root.available(index) ? pointer : default;
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.move { root.highlighted = index; }
+                }
+                clicked => { root.choose(index); }
+            }
+            Tooltip { text: @markdown("\{root.hints[index]}"); }
+        }
+        Rectangle {
+            x: 7px; y: 125px; width: parent.width - 14px; height: 20px;
+            note := Text {
+                text: WaveSteering.message != "" ? WaveSteering.message : root.hints[root.highlighted];
+                color: WaveSteering.message == "" ? Theme.muted : Theme.orange;
+                font-size: 12px; overflow: elide; horizontal-alignment: center; vertical-alignment: center;
+            }
+            Tooltip { text: @markdown("\{note.text}"); }
+        }
+    }
+}

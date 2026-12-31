@@ -8,7 +8,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import CatalogCache, MixItem, PlayEvent, Track, WaveItem
+from app.models import CatalogCache, Mix, MixItem, PlayEvent, Track, WaveItem
 
 UNKNOWN = "Неизвестный трек"
 CHUNK = 500
@@ -52,9 +52,11 @@ def _track_name(raw: Any) -> tuple[str, str] | None:
 
 
 async def resolve(s: AsyncSession, pairs: Iterable[tuple[str | None, str | None]],
-                  known: dict[tuple[str | None, str | None], tuple[str, str]] | None = None) -> dict[str, Name]:
+                  known: dict[tuple[str | None, str | None], tuple[str, str]] | None = None, *,
+                  user_id: int | None = None) -> dict[str, Name]:
     """(ref, nd_song_id) -> `Name`, keyed by `Name.key` of the pair as given (nd:<song>, else the ref). `known` —
-    names the caller already has (the taste profile's), trusted after the library."""
+    names the caller already has (the taste profile's), trusted after the library. Personal views must restrict
+    private metadata fallbacks to their account, even for an identical catalog key."""
     pairs = {(r or None, n or None) for r, n in pairs if r or n}
     songs = sorted({n for _, n in pairs if n})
     refs = sorted({r for r, _ in pairs if r})
@@ -93,8 +95,13 @@ async def resolve(s: AsyncSession, pairs: Iterable[tuple[str | None, str | None]
             found[pair] = (*name, source)
 
     want = set(missing)
-    by_ref = {r: [p for p in missing if p[0] == r] for r in want_refs}
-    by_nd = {n: [p for p in missing if p[1] == n] for n in want_songs}
+    by_ref: dict[str, list] = {}
+    by_nd: dict[str, list] = {}
+    for pair in missing:
+        if pair[0]:
+            by_ref.setdefault(pair[0], []).append(pair)
+        if pair[1]:
+            by_nd.setdefault(pair[1], []).append(pair)
 
     def targets(ref, nd):
         return [*(by_ref.get(ref, []) if ref else []), *(by_nd.get(nd, []) if nd else [])]
@@ -103,7 +110,8 @@ async def resolve(s: AsyncSession, pairs: Iterable[tuple[str | None, str | None]
     for column, values in ((PlayEvent.ref, want_refs), (PlayEvent.nd_song_id, want_songs)):
         for chunk in _chunks(values):
             rows = (await s.execute(select(PlayEvent.ref, PlayEvent.nd_song_id, PlayEvent.track_metadata)
-                                    .where(column.in_(chunk), PlayEvent.track_metadata.is_not(None))
+                                    .where(column.in_(chunk), PlayEvent.track_metadata.is_not(None),
+                                           True if user_id is None else PlayEvent.user_id == user_id)
                                     .order_by(PlayEvent.ts.desc(), PlayEvent.id.desc()))).all()
             for ref, nd, data in rows:
                 for pair in targets(ref, nd):
@@ -115,17 +123,19 @@ async def resolve(s: AsyncSession, pairs: Iterable[tuple[str | None, str | None]
             if isinstance(raw, dict) and raw.get("ref") in by_ref:
                 for pair in by_ref[raw["ref"]]:
                     take(pair, _track_name(raw), "catalog")
+    own_mix = True if user_id is None else MixItem.mix_id.in_(select(Mix.id).where(Mix.user_id == user_id))
     for column, values in ((MixItem.ref, want_refs), (MixItem.nd_song_id, want_songs)):
         for chunk in _chunks(values):
             for ref, nd, features in (await s.execute(select(MixItem.ref, MixItem.nd_song_id, MixItem.features_json)
-                                                      .where(column.in_(chunk)).order_by(MixItem.id.desc()))).all():
+                                                      .where(column.in_(chunk), own_mix).order_by(MixItem.id.desc()))).all():
                 for pair in targets(ref, nd):
                     take(pair, _track_name((features or {}).get("track")), "mix")
     for column, values in ((WaveItem.ref, want_refs), (WaveItem.nd_song_id, want_songs)):
         for chunk in _chunks(values):
             for ref, nd, artist, title in (await s.execute(
                     select(WaveItem.ref, WaveItem.nd_song_id, WaveItem.artist, WaveItem.title)
-                    .where(column.in_(chunk), func.length(WaveItem.title) > 0)
+                    .where(column.in_(chunk), func.length(WaveItem.title) > 0,
+                           True if user_id is None else WaveItem.user_id == user_id)
                     .order_by(WaveItem.id.desc()))).all():
                 for pair in targets(ref, nd):
                     take(pair, (artist, title) if artist and title else None, "wave")

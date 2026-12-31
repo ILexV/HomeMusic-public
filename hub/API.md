@@ -234,6 +234,17 @@ After the first listen the Hub checks the file on its track page (hitmoz: Explic
 explicit track) is replaced, for the next listen, by a download-grade pick. Importing the track drops the pick (not a file's: it
 stays that file).
 
+`GET /api/listen/stream?ref=…&sample=1` streams a recommendation for a brief audition. The desktop stops the sample after 30 seconds. This does not trigger economy imports, bind recording feedback or signal a wave listen. `audition=1` remains restricted to individual file references.
+
+## Desktop Studio
+
+`GET /api/personal-home` returns `repeat` and `forgotten` based on the signed-in listener's history and favorites. `GET /api/personal-home/discoveries` returns `SimilarTrackOut[]` for weekly discoveries. Releases use `/api/releases?period=month`. Pins, bookmarks and position snapshots stay on the client.
+
+
+- `GET /api/statistics?period=today|week|month|year&offset=0` — the signed-in listener's calendar period, listening totals, rankings, discoveries, adopted recommendations and comparison with the preceding period. Positive offsets go back in time. `GET /api/statistics/map` projects this listener's measured recordings, not other accounts.
+- `POST /api/assistant/director` with `{text}` (up to 5,000 characters) returns `summary`, `target_s`, `duration_s`, `notes`, `cost_usd` and ordered `tracks` with `phase` and `reason`. Uses one assistant request. The result contains up to 120 existing library songs for a target of at most six hours; inspect `notes` for shortfalls. It neither starts playback nor schedules downloads.
+- Administrators only: `GET /api/admin/library-care/disk` reports usage and retention. `POST /api/admin/library-care/scan` with `{}` starts a read-only check; pass the returned `cursor` in subsequent requests until empty. `POST /api/admin/library-care/limits` requires `{previous, limits, confirm: "apply-retention"}`. Each limits object has `stream_mib` and `light_mib` (64–65536), and `trash_days` (1–3650). Retention applies to temporary copies and trash, not original music.
+
 ## Lyrics
 
 `POST /api/lyrics` requires authentication. Supply one canonical `ref` or `nd_song_id`, or local metadata `{title, artist, album?, duration_s?}`. Canonical requests resolve server-side metadata; submitted names cannot override a different canonical recording. Local paths and streaming URLs are not accepted.
@@ -241,6 +252,8 @@ stays that file).
 The response distinguishes `synced`, `plain`, `instrumental`, and `unavailable`; `lines` contain text and optional `time_s`. Only timed lines support seeking. LRCLIB results must match full title, artist, album when provided, and duration within two seconds. Version qualifiers are retained. Insufficient evidence or unavailable lyrics is not an audio playback error. Provider requests and response sizes are bounded; the process-local cache keeps at most 128 entries (24 hours for successful results, five minutes for unavailable results).
 
 Enhanced LRC uses `<mm:ss.xx>` timestamps for individual words. The API removes those markers from synced text and uses the line's `[mm:ss.xx]` timestamp for seeking; it does not provide word-level highlighting.
+
+`POST /api/lyrics/translate` takes the same track identifiers as `/api/lyrics`. An explicit request submits the provider's lyrics, not client-authored prompts, to the Hub's configured AI and consumes one assistant message. At most 200 unique non-empty lines and 8,000 characters after deduplication. The `original` and Russian `lines` arrays preserve the timing indices and blank cues. Clients reject a translation if `original` has changed. Missing lyrics, unavailable AI and incomplete answers leave the original intact.
 
 ## Smart playlists
 
@@ -391,6 +404,9 @@ Navidrome outage; publication retries through `mix_sync` without holding the loc
 An ambiguous playlist creation is reconciled against its temporary remote name, never blindly duplicated.
 
 ## «Моя волна» (MIXES.md 7)
+
+`POST /api/wave/{id}/next` accepts an optional `steer` object: `action` (`more`, `change`, `energetic`, `calm`, `new`, `not_now`, `no_artist`), `ref` from this session (optional for `new`), `enabled` (only for `new`, default true). `only_new` reports strict history filtering. Direction and energy change over four tracks; `preferences_status` reports missing evidence. `not_now` snoozes a recording for an hour across waves, `no_artist` excludes the credited artists for this session only. Neither creates a dislike. Replace upcoming recommendations, not the currently playing song or hand-picked rows.
+
 An endless stream for the user's taste: the Hub hands out 5 tracks at a time and picks again after every action.
 | Method | Path | Body → Response |
 |---|---|---|
@@ -557,6 +573,9 @@ Future/invalid dates are excluded; album versions retain distinct identities. Op
 seen, never likes/downloads it. Use the existing catalog album, queue and download APIs explicitly.
 
 ## «Умное перемешивание» (MIXES.md 8)
+
+For reordering an existing queue, `POST /api/mixes/smooth` also accepts `mode` (`smooth` by default, `musical` or `rising`). The new variants report `mode`, and `musical` also reports `mood_count`. `POST /api/smart-shuffle/forgotten` takes `{refs, keep_first}` and returns `{mode, order, liked}`. Orders are permutations of **occurrence indices**, not sets of refs: repeated entries remain distinct.
+
 A playlist or «Понравившиеся» in the shuffle with recommendations "in the mood of the list" between its songs (Spotify's
 Smart Shuffle). The Hub keeps the order and the picks; a client shows them and plays. Capability `smart_shuffle_v1` in
 `/healthz`. The playlist itself is never changed.

@@ -84,6 +84,14 @@ pub(crate) fn bind(ctx: &Context, tools: &ToolsWindow, remote: Rc<remote_playbac
     ui.on_choose(handler(|s, t, i| s.route(t, |bank, o| bank.choose(i as usize, o))));
     let auto = handler(|s, t, on| s.route(t, |bank, o| { bank.automatic = on != 0; bank.select(o); }));
     ui.on_switch_auto(move |on| auto(i32::from(on)));
+    let volume = handler(|s, t, on| {
+        s.profiles.remember_volume = on != 0;
+        s.capture_volume();
+        s.commit(t, "");
+    });
+    ui.on_remember_volume(move |on| volume(i32::from(on)));
+    let pause = handler(|s, t, on| s.route(t, |bank, _| bank.pause_headphones = on != 0));
+    ui.on_pause_headphones(move |on| pause(i32::from(on)));
     let forget = handler(|s, t, _| s.route(t, |bank, o| { if let Some(o) = o { bank.forget(o); } }));
     ui.on_forget(move || forget(0));
     let enable = handler(|s, t, on| {
@@ -159,6 +167,8 @@ impl State {
         ui.set_output(slint::format!("Системный выход: {}", name));
         ui.set_assigned(self.output.as_ref().is_some_and(|o| bank.assigned(o)));
         ui.set_automatic(bank.automatic);
+        ui.set_volume_memory(bank.remember_volume);
+        ui.set_headphone_pause(bank.pause_headphones);
         ui.set_profile(bank.active as i32);
         ui.set_eq_on(curve.enabled);
         ui.set_model(bank.curves[bank.active].model.as_str().into());
@@ -308,15 +318,36 @@ impl State {
         }
     }
 
+    fn capture_volume(&mut self) {
+        if !self.profiles.remember_volume { return; }
+        let Some(o) = &self.output else { return };
+        let volume = self.ctx.player.borrow().snapshot().volume;
+        if self.profiles.volumes.get(&o.id) != Some(&volume) {
+            self.profiles.volumes.insert(o.id.clone(), volume);
+            self.dirty = Some(Instant::now());
+        }
+    }
+
     fn tick(&mut self, t: &ToolsWindow) {
         self.capture(t);
+        self.capture_volume();
         let visible = t.get_active_panel() == PANEL && t.window().is_visible();
-        if (visible || self.profiles.automatic) && Instant::now() >= self.next_probe {
+        if (visible || self.profiles.automatic || self.profiles.remember_volume || self.profiles.pause_headphones)
+            && Instant::now() >= self.next_probe {
             let _ = self.probe.try_send(());
-            self.next_probe = Instant::now() + Duration::from_secs(2);
+            let delay = if self.profiles.pause_headphones { 500 } else { 2000 };
+            self.next_probe = Instant::now() + Duration::from_millis(delay);
         }
         if let Ok(output) = self.detected.try_recv() {
             if self.output != output {
+                if self.profiles.disconnected(self.output.as_ref(), output.as_ref()) {
+                    self.ctx.player.borrow_mut().set_paused(true);
+                }
+                if self.profiles.remember_volume {
+                    if let Some(&volume) = output.as_ref().and_then(|o| self.profiles.volumes.get(&o.id)) {
+                        self.ctx.player.borrow_mut().set_volume(volume);
+                    }
+                }
                 self.output = output;
                 let active = self.profiles.active;
                 self.profiles.select(self.output.as_ref());
@@ -346,6 +377,7 @@ impl State {
 impl Drop for State {
     fn drop(&mut self) {
         if let Some(job) = self.saving.take() { let _ = job.join(); }
+        self.capture_volume();
         if let Some(path) = &self.path {
             let current = self.ctx.player.borrow().eq();
             if self.dirty.is_some() || self.curve() != current {

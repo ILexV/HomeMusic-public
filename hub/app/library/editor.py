@@ -170,16 +170,21 @@ async def trash_track(s: AsyncSession, track: Track) -> None:
 
 def purge_trash(days: int) -> int:
     root = get_settings().trash_dir
-    if not root.is_dir():
+    if days < 1 or root.is_symlink() or not root.is_dir():
         return 0
     cutoff = datetime.now().timestamp() - days * 86400
+    cutoff_day = datetime.fromtimestamp(cutoff).date()
     n = 0
     for d in root.iterdir():
         try:
+            # A restored timestamp must never shorten the full retention period of a day's bucket.
+            day = datetime.strptime(d.name, "%Y-%m-%d").date()
+            if day.isoformat() != d.name or day >= cutoff_day or d.is_symlink():
+                continue
             if d.is_dir() and d.stat().st_mtime < cutoff:
-                shutil.rmtree(d, ignore_errors=True)
+                shutil.rmtree(d)
                 n += 1
-        except OSError:
+        except (OSError, ValueError):
             continue
     return n
 

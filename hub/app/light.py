@@ -12,7 +12,7 @@ finished in the background, and that answer is flagged ("pending"). Bytes of the
 one cache entry of a client, so for `STICKY_S` after such an answer the same source keeps getting the original.
 
 ffmpeg runs a few at a time (`ENCODERS`), at a low CPU priority, and a background encode yields to one a user waits
-for (`app.net.PrioritySemaphore`). The copies are kept least recently used out, up to `MAX_BYTES`.
+for (`app.net.PrioritySemaphore`). Copies are evicted least recently used first (default budget: `MAX_BYTES`).
 """
 
 from __future__ import annotations
@@ -21,12 +21,14 @@ import asyncio
 import hashlib
 import logging
 import os
+import re
 import shutil
 import time
 from pathlib import Path
 
 from app.config import get_settings
 from app.library.probe import ProbeError, ffmpeg_bin, probe
+from app.library.storage import MIB, read_limits
 from app.net import Priority, PrioritySemaphore, in_background, priority_context
 
 log = logging.getLogger(__name__)
@@ -188,8 +190,21 @@ async def _encode(src: Path, key: str) -> Path:
             raise
         log.info("light %s: %d → %d KB (%.1f s)", src.name, src.stat().st_size // 1024, dest.stat().st_size // 1024,
                  time.monotonic() - t0)
-    await asyncio.to_thread(prune, root(), MAX_BYTES, {k + SUFFIX for k in _jobs} | {dest.name})
+    await trim_cache()
     return dest
+
+
+async def trim_cache() -> None:
+    busy = {k + SUFFIX for k in _jobs}
+
+    def trim() -> None:
+        try:
+            policy = read_limits()
+            prune(root(), policy.light_mib * MIB if policy else MAX_BYTES, busy)
+        except (OSError, ValueError) as exc:
+            log.warning("Light cache cleanup skipped: %s", type(exc).__name__)
+
+    await asyncio.to_thread(trim)
 
 
 def ffmpeg_args(src: Path, out: Path) -> list[str]:
@@ -219,16 +234,16 @@ async def _ffmpeg(src: Path, out: Path) -> None:
 def prune(folder: Path, max_bytes: int, busy: set[str] | None = None) -> None:
     """Least recently used copies go while all of them take more than `max_bytes`; leftovers of an interrupted
     encode go too. `busy`: file names to leave alone (being written, just made)."""
-    if not folder.is_dir():
+    if folder.parent.is_symlink() or folder.is_symlink() or not folder.is_dir():
         return
     files: list[tuple[float, int, Path]] = []  # what may go
     total = 0
     for f in folder.iterdir():
-        if not f.is_file():
+        if not re.fullmatch(r"[0-9a-f]{24}\.opus(?:\.part)?", f.name) or f.is_symlink() or not f.is_file():
             continue
         st = f.stat()
         if f.name.endswith(".part"):
-            if f.name not in (busy or ()) and time.time() - st.st_mtime > 3600:
+            if f.name not in (busy or ()) and f.stem not in (busy or ()) and time.time() - st.st_mtime > 3600:
                 f.unlink(missing_ok=True)
             continue
         total += st.st_size

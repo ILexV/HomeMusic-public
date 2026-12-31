@@ -2,7 +2,7 @@
 //! A file that only has `x` and `y` still loads.
 
 use std::path::{Path, PathBuf};
-use crate::{Appearance, VisualizationMode};
+use crate::{visualizer::{style, EFFECTS}, Appearance, VisualStyle, VisualizationMode};
 use slint::winit_030::winit::{self, dpi::{PhysicalPosition, PhysicalSize}};
 
 pub(super) fn work_area(monitor: &winit::monitor::MonitorHandle) -> (PhysicalPosition<i32>, PhysicalSize<u32>) {
@@ -21,6 +21,7 @@ pub(super) fn work_area(monitor: &winit::monitor::MonitorHandle) -> (PhysicalPos
     (monitor.position(), monitor.size())
 }
 
+impl Copy for VisualStyle {}
 impl Copy for Appearance {}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -136,7 +137,7 @@ fn save_at(path: &Path, place: Place) -> std::io::Result<bool> {
             if eq_open { "true" } else { "false" }
         ));
     }
-    let look = place.appearance;
+    let mut look = place.appearance;
     if look.auto_hide {
         body.push_str("ultra-auto-hide = true\n");
     }
@@ -153,6 +154,12 @@ fn save_at(path: &Path, place: Place) -> std::io::Result<bool> {
             "lyrics-size = {}\nlyrics-color = {}\nlyrics-opacity = {}\n",
             look.lyrics_size, look.lyrics_color, look.lyrics_opacity,
         ));
+        for (mode, key) in EFFECTS {
+            let effect = *style(&mut look, mode).unwrap();
+            if effect != VisualStyle::default() {
+                body.push_str(&format!("effect-{key} = \"{},{},{}\"\n", effect.glow, effect.trail_ms, effect.palette));
+            }
+        }
     }
     match place.visualizer_mode {
         VisualizationMode::Cover => {}
@@ -166,6 +173,10 @@ fn save_at(path: &Path, place: Place) -> std::io::Result<bool> {
         VisualizationMode::Vinyl => body.push_str("visualizer = \"vinyl\"\n"),
         VisualizationMode::AnalogVu => body.push_str("visualizer = \"analog-vu\"\n"),
         VisualizationMode::CircularSpectrum => body.push_str("visualizer = \"circular-spectrum\"\n"),
+        mode => {
+            let (_, key) = EFFECTS.iter().find(|&&(m, _)| m == mode).unwrap();
+            body.push_str(&format!("visualizer = \"{key}\"\n"));
+        }
     }
     if let Some(preamp) = place.preamp {
         body.push_str(&format!("preamp = {preamp}\n"));
@@ -270,8 +281,16 @@ pub fn parse(text: &str) -> Option<Place> {
                 "stereo" => VisualizationMode::Stereo,
                 // Earlier versions saved the L/R toggle as a boolean.
                 _ if parse_bool(value) == Some(true) => VisualizationMode::Stereo,
-                _ => VisualizationMode::Cover,
+                key => EFFECTS.iter().find(|&&(_, name)| name == key)
+                    .map_or(VisualizationMode::Cover, |&(mode, _)| mode),
             },
+            key if key.starts_with("effect-") => {
+                if let Some(&(mode, _)) = EFFECTS.iter().find(|&&(_, name)| name == &key[7..]) {
+                    if let Some(effect) = parse_effect(value) {
+                        *style(&mut appearance, mode).unwrap() = effect;
+                    }
+                }
+            }
             "preamp" => preamp = parse_f32(value).map(crate::eq::clamp_db),
             "bands" => bands = parse_bands(value),
             _ => {}
@@ -316,6 +335,15 @@ fn read_setting(value: &str, target: &mut i32, range: std::ops::RangeInclusive<i
     if let Some(n) = value.parse::<i32>().ok().filter(|n| range.contains(n)) {
         *target = n;
     }
+}
+
+fn parse_effect(value: &str) -> Option<VisualStyle> {
+    let mut parts = value.split(',');
+    let mut take = |range: std::ops::RangeInclusive<i32>| {
+        parts.next()?.trim().parse().ok().filter(|n| range.contains(n))
+    };
+    let effect = VisualStyle { glow: take(0..=100)?, trail_ms: take(0..=1500)?, palette: take(0..=5)? };
+    parts.next().is_none().then_some(effect)
 }
 
 fn parse_f32(value: &str) -> Option<f32> {
@@ -384,6 +412,34 @@ mod tests {
             save_at(&path, place).unwrap();
             assert_eq!(parse(&std::fs::read_to_string(&path).unwrap()), Some(place));
         }
+    }
+
+    #[test]
+    fn visual_effects_keep_independent_palettes_and_zero_trail_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("window-place.toml");
+        let mut place = bare(80.0, 60.0);
+        for (i, (mode, _)) in EFFECTS.into_iter().enumerate() {
+            place.visualizer_mode = mode;
+            *style(&mut place.appearance, mode).unwrap() = VisualStyle {
+                glow: i as i32 * 20, trail_ms: i as i32 * 300, palette: i as i32,
+            };
+            save_at(&path, place).unwrap();
+            assert_eq!(parse(&std::fs::read_to_string(&path).unwrap()), Some(place));
+        }
+        place.appearance.aurora = VisualStyle::default();
+        assert!(save_at(&path, place).unwrap());
+        assert_eq!(parse(&std::fs::read_to_string(&path).unwrap()), Some(place));
+    }
+
+    #[test]
+    fn bad_effect_values_do_not_corrupt_other_modes() {
+        let place = parse("x=1\ny=2\nvisualizer=scope-3d\neffect-aurora=10,0,4\neffect-orbit=101,1,2\n\
+            effect-scope-3d=40,-1,0\neffect-plasma=60,1501,0\neffect-galaxy=50,250,6\neffect-liquid-metal=1,2,3,4").unwrap();
+        assert_eq!(place.visualizer_mode, VisualizationMode::ScopeDepth);
+        assert_eq!(place.appearance, Appearance {
+            aurora: VisualStyle { glow: 10, trail_ms: 0, palette: 4 }, ..Appearance::default()
+        });
     }
 
     #[test]

@@ -1,5 +1,8 @@
-//! Rows of the site's «Главная» for the large window.
-//! The Hub still builds the wave and the mix. This module only turns that into lines.
+//! Personal shelves and their actions for the large window.
+
+mod personal;
+mod pins;
+pub(super) use personal::{apply, bind, fetch_personal, request_art, Event, Personal};
 
 use std::collections::HashSet;
 
@@ -39,7 +42,7 @@ pub fn sections(rows: &[Row]) -> Vec<(&str, std::ops::Range<usize>)> {
                 }
             }
             heading = Some((row.title.as_str(), index + 1));
-        } else if row.kind != "radio" && row.kind != "album" {
+        } else if matches!(row.kind, "note" | "wave" | "mix") {
             if let Some((title, start)) = heading.take() {
                 if start < index {
                     groups.push((title, start..index));
@@ -109,7 +112,7 @@ pub fn wave_caption(busy: bool, personal: bool, playing: bool) -> &'static str {
 
 pub(super) const NEWEST_TITLE: &str = "Новое в библиотеке";
 
-pub fn home_rows(wave_line: &str, mix: &MixSnapshot, feed: &HomeFeed) -> Vec<Row> {
+pub(super) fn home_rows(wave_line: &str, mix: &MixSnapshot, feed: &HomeFeed, personal: &Personal, hour: u32) -> Vec<Row> {
     let mut rows = Vec::new();
     rows.push(Row {
         kind: "wave",
@@ -126,6 +129,7 @@ pub fn home_rows(wave_line: &str, mix: &MixSnapshot, feed: &HomeFeed) -> Vec<Row
         key: "mix".into(),
         ..Row::default()
     });
+    personal.append(&mut rows, mix, hour);
     push_albums(&mut rows, NEWEST_TITLE, &feed.newest);
     if !feed.radio.is_empty() {
         rows.push(section("Радиостанции"));
@@ -412,7 +416,7 @@ mod tests {
         });
         feed.recent.push(album("same", "Недавний"));
         feed.frequent.push(album("same", "Частый"));
-        let mut rows = home_rows("", &MixSnapshot::default(), &feed);
+        let mut rows = home_rows("", &MixSnapshot::default(), &feed, &Personal::default(), 9);
         rows.insert(0, note("Ошибка обновления"));
         let groups = sections(&rows);
         assert_eq!(groups.len(), 3);

@@ -1037,12 +1037,27 @@ class WavePreviewIn(WaveStartIn):
         default_factory=list, max_length=50)
 
 
+class WaveSteerIn(BaseModel):
+    """Change this wave's upcoming selection, never a like, skip or permanent block."""
+
+    action: Literal["more", "change", "energetic", "calm", "new", "not_now", "no_artist"]
+    ref: str | None = Field(default=None, min_length=1, max_length=128)
+    enabled: bool = Field(default=True, strict=True)  # "new" is a switch, not a non-idempotent toggle
+
+    @model_validator(mode="after")
+    def _target(self) -> WaveSteerIn:
+        if self.action != "new" and (not self.ref or not self.enabled):
+            raise ValueError("a track action requires a reference and cannot be disabled")
+        return self
+
+
 class WaveNextIn(BaseModel):
     # the events since the previous call (`PlayEventIn` each, validated one by one); stored with context wave:<id>
     played: list[Any] = Field(default_factory=list, max_length=500)
     # refs (as `tracks[].ref`) of the wave's tracks the client still has ahead, not started: the answer replaces them
     queued: list[str] = Field(default_factory=list, max_length=50)
     preferences: WavePreferences | None = None
+    steer: WaveSteerIn | None = None
 
 
 class WaveTrackOut(TrackOut):
@@ -1068,6 +1083,7 @@ class WaveOut(BaseModel):
     preferences: WavePreferences = Field(default_factory=WavePreferences)
     preferences_status: str | None = None
     preparation: WavePreparation = Field(default_factory=WavePreparation)
+    only_new: bool = False  # session switch, stricter than the discovery preference
 
 
 # --- smart shuffle (MIXES.md 8) ------------------------------------------------------------------------------------

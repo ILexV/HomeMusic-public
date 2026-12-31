@@ -2,6 +2,7 @@
 mod mood;
 mod preview;
 mod releases;
+mod steering;
 
 use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
@@ -18,7 +19,7 @@ enum Job {
     Pause, Undo,
     Prune { generation: u64, rows: Vec<u64> },
     Explain { target: String },
-    Wave { session: String, instance: u64, current: Option<u64>, played: Vec<Value> },
+    Wave { session: String, instance: u64, current: Option<u64>, played: Vec<Value>, steering: Option<&'static str> },
     Download { ticket: u64 },
     Seen,
     ArtistSearch { generation: u64 },
@@ -40,6 +41,7 @@ pub(crate) struct State {
     artist_target: RefCell<String>,
     starting: Cell<bool>,
     mood: RefCell<mood::Editor>,
+    steering_rows: RefCell<Vec<u64>>,
     preview: RefCell<Option<preview::Draft>>,
     notices: RefCell<releases::Notices>,
     recording: RefCell<Option<(u64, String)>>,
@@ -51,7 +53,8 @@ pub(crate) fn bind(ctx: &Context, tools: &ToolsWindow) -> Rc<State> {
         tx, rx, requests: Cell::new(0), revision: Cell::new(0), selected: RefCell::new(Vec::new()), active: Cell::new(false),
         view_generation: Cell::new(0), policy_refresh: Cell::new(None), policy_generation: Cell::new(0),
         artist_target: RefCell::default(), displayed_current: Cell::new(None), starting: Cell::new(false),
-        mood: RefCell::default(), preview: RefCell::default(), notices: RefCell::default(), recording: RefCell::new(None) });
+        mood: RefCell::default(), steering_rows: RefCell::default(), preview: RefCell::default(),
+        notices: RefCell::default(), recording: RefCell::new(None) });
     let weak = Rc::downgrade(&state);
     tools.on_recommendations_preview_wave(move || { if let Some(s) = weak.upgrade() { s.preview_wave(); } });
     let weak = Rc::downgrade(&state);
@@ -115,6 +118,8 @@ pub(crate) fn bind(ctx: &Context, tools: &ToolsWindow) -> Rc<State> {
         else { s.status("Текущая песня изменилась. Выберите сообщённый трек в очереди."); }
     } });
     if let Some(ui) = ctx.ui.upgrade() {
+        let weak = Rc::downgrade(&state);
+        ui.global::<crate::WaveSteering>().on_steer(move |index| { if let Some(s) = weak.upgrade() { s.steer(index); } });
         let weak = Rc::downgrade(&state);
         ui.on_album_download(move || { if let Some(s) = weak.upgrade() { s.download_album(); } });
         let weak = Rc::downgrade(&state);
@@ -310,6 +315,7 @@ impl State {
         self.poll_mood();
         let q = self.ctx.queue.borrow();
         if self.revision.replace(q.revision()) != q.revision() {
+            self.refresh_steering(&q);
             self.displayed_current.set(q.current_token());
             let mut targets = vec![q.current().map(|item| SharedString::from(format!("Сейчас: {} — {}", item.artist, item.title)))
                 .unwrap_or_else(|| SharedString::from("Выберите песню"))];
@@ -339,6 +345,7 @@ impl State {
             self.apply(reply, &t);
         }
         self.poll_preview(&t, active && t.get_recommendations_page() == 0);
+        self.update_steering(&self.ctx.hub.wave.borrow());
         t.set_recommendations_busy(self.requests.get() != 0 || self.ctx.hub.wave_busy.get() || self.mood.borrow().waiting());
     }
     fn apply(&self, reply: Reply, t: &ToolsWindow) {
@@ -452,22 +459,33 @@ impl State {
                     }
                 }
             }
-            Job::Wave { session, instance, current, mut played } => {
+            Job::Wave { session, instance, current, mut played, steering } => {
                 if self.ctx.hub.wave.borrow().id != session || self.ctx.queue.borrow().instance() != instance { return; }
                 self.ctx.hub.wave.borrow_mut().asking = false;
                 match reply.result.and_then(|value| {
                     let batch = hub::parse_wave(&value);
-                    if batch.session_id == session { Ok(batch) }
-                    else { Err("Сервер вернул другую сессию; очередь не изменена".into()) }
+                    if batch.session_id != session {
+                        return Err("Сервер вернул другую сессию; очередь не изменена".into());
+                    }
+                    if value["tracks"].as_array().is_none_or(|rows| rows.len() != batch.tracks.len()) {
+                        return Err("Хаб вернул неполный список песен. Очередь не изменена.".into());
+                    }
+                    if let Some(action) = steering { self.steering_result(action, &value, &batch)?; }
+                    Ok(batch)
                 }) {
                     Err(error) => {
                         let mut wave = self.ctx.hub.wave.borrow_mut();
                         played.append(&mut wave.pending);
                         wave.pending = played;
+                        if steering.is_some() { self.steering_error(&error); }
                         if !self.mood.borrow().waiting() { self.status(&error); }
                     },
                     Ok(batch) => {
                         if self.mood.borrow_mut().superseded(&batch.preferences) { return; }
+                        if steering.is_some() {
+                            self.ctx.hub.wave.borrow_mut().preferences.clone_from(&batch.preferences);
+                            self.load_wave();
+                        }
                         if self.ctx.queue.borrow().current_token() != current || self.policy_refresh.get() == Some(instance) {
                             // The old anchor or policy is stale. Include new playback events before replacing any rows.
                             self.mood.borrow_mut().schedule(batch.preferences);
@@ -482,13 +500,7 @@ impl State {
                             wave.exhausted = batch.tracks.is_empty() && !batch.pending;
                             wave.retry_at = Some(std::time::Instant::now() + Duration::from_secs(3));
                         }
-                        let at_end = {
-                            let mut q = self.ctx.queue.borrow_mut();
-                            let at_end = q.index().is_some_and(|i| i + 1 == q.items().len());
-                            replace_upcoming(&mut q);
-                            at_end
-                        };
-                        crate::append_playables(&self.ctx.queue, &batch.tracks);
+                        let at_end = replace_upcoming(&self.ctx.queue, &batch.tracks);
                         self.ctx.refresh_queue();
                         if at_end && self.ctx.player.borrow().snapshot().phase == crate::player::PlaybackPhase::Ended {
                             let moved = {
@@ -560,11 +572,27 @@ fn prune_blocked(q: &mut crate::queue::Queue, rows: &[u64], result: &Value) -> b
     changed
 }
 
-fn replace_upcoming(q: &mut crate::queue::Queue) {
+fn replace_upcoming(queue: &RefCell<crate::queue::Queue>, tracks: &[hub::Playable]) -> bool {
+    let mut q = queue.borrow_mut();
     let start = q.index().map_or(0, |i| i + 1);
+    let at_end = start == q.items().len();
+    // Refill the old wave slots first. Handpicked rows keep their tokens, order and
+    // positions even when interspersed with recommendations during an HTTP request.
+    let mut slots = Vec::new();
     for i in (start..q.items().len()).rev() {
-        if q.row_source(i).is_none() { q.remove(i); }
+        if q.row_source(i).is_none() {
+            q.remove(i);
+            slots.push(i);
+        }
     }
+    let first_new = q.items().len();
+    drop(q);
+    crate::append_playables(queue, tracks);
+    let mut q = queue.borrow_mut();
+    for (from, to) in (first_new..q.items().len()).zip(slots.into_iter().rev()) {
+        if from != to { q.move_item(from, to); }
+    }
+    at_end
 }
 fn optional(value: &str) -> Option<&str> { (!value.is_empty()).then_some(value) }
 fn text<'a>(value: &'a Value, key: &str) -> &'a str { value[key].as_str().unwrap_or("") }
@@ -700,13 +728,36 @@ mod tests {
         assert!(!prune_blocked(&mut other, &rows, &result));
     }
     #[test]
+    fn reranking_fills_only_wave_slots_between_manual_rows() {
+        use crate::queue::{Item, Queue};
+        let mut q = Queue::from_tracks("wave", vec![Item::file("old", "Прежняя"); 5]);
+        q.set_context("wave:s");
+        q.select(0);
+        q.set_source(2..3, "search");
+        q.set_source(4..5, "search");
+        let manual = [q.row_token(2), q.row_token(4)];
+        let playing = q.current_token();
+        let queue = RefCell::new(q);
+        let fresh = ["dz:1", "dz:2", "dz:3"].map(|reference| hub::Playable {
+            reference: reference.into(), nd_song_id: String::new(), title: "Новая".into(),
+            album: String::new(), artist: "Артист".into(), duration_s: 200,
+        });
+        assert!(!replace_upcoming(&queue, &fresh));
+        let q = queue.borrow();
+        assert_eq!(q.current_token(), playing);
+        assert_eq!(manual, [q.row_token(2), q.row_token(4)]);
+        assert_eq!([1, 3, 5].map(|i| q.items()[i].listen_ref.as_str()), ["dz:1", "dz:2", "dz:3"]);
+    }
+    #[test]
     fn reranking_preserves_current_occurrence_and_history() {
         let mut q = crate::queue::Queue::from_tracks("wave", vec![crate::queue::Item::file("a", "A"), crate::queue::Item::file("b", "B"), crate::queue::Item::file("c", "C")]);
         q.select(1); let token = q.current_token(); let instance = q.instance();
         q.insert_next(crate::queue::Item::file("d", "Вручную"));
         q.set_source(2..3, "search");
         let manual = q.row_token(2);
-        replace_upcoming(&mut q);
+        let queue = RefCell::new(q);
+        replace_upcoming(&queue, &[]);
+        let q = queue.borrow();
         assert_eq!(q.current_token(), token); assert_eq!(q.instance(), instance);
         assert_eq!(q.index(), Some(1)); assert_eq!(q.items().len(), 3); assert_eq!(q.current().unwrap().title, "B");
         assert_eq!(q.row_token(2), manual);

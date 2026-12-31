@@ -10,23 +10,28 @@ pub fn bind_navigation(
     window: &slint::Window,
     mut preview: impl FnMut() + 'static,
     player: Option<slint::Weak<crate::AppWindow>>,
+    studio: slint::Weak<crate::AppWindow>,
 ) {
     use slint::winit_030::{winit, EventResult, WinitWindowAccessor};
     use winit::event::{ElementState, MouseButton, WindowEvent};
     use winit::keyboard::{Key, NamedKey};
 
-    let mut modified = false;
+    use slint::ComponentHandle;
+    use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+    let mut modifiers = ModifiersState::empty();
     let mut wheel = 0.0;
     window.on_winit_window_event(move |_, event| {
         let player = player.as_ref().and_then(|p| p.upgrade());
         if let Some(ui) = &player {
+            if ui.get_music_mode() { crate::stage::activity(ui, event); }
             match event {
                 WindowEvent::CursorEntered { .. } => {
                     ui.set_ultra_hover(true);
                     if ui.get_tucked() { ui.invoke_wake_ultra(); }
                 }
                 WindowEvent::CursorLeft { .. } => ui.set_ultra_hover(false),
-                WindowEvent::MouseWheel { delta, .. } if ui.get_mode() == crate::Mode::Ultra && !ui.get_music_mode() => {
+                WindowEvent::MouseWheel { delta, .. }
+                    if matches!(ui.get_mode(), crate::Mode::Ultra | crate::Mode::Mini) && !ui.get_music_mode() => {
                     use winit::event::MouseScrollDelta;
                     wheel += match delta {
                         MouseScrollDelta::LineDelta(_, y) => *y,
@@ -35,7 +40,7 @@ pub fn bind_navigation(
                     let steps = wheel.trunc();
                     wheel -= steps;
                     if steps != 0.0 {
-                        ui.invoke_set_volume((ui.get_volume() + steps * VOLUME_STEP).clamp(0.0, 1.0));
+                        ui.global::<crate::VolumeWheel>().invoke_adjust(steps);
                     }
                     return EventResult::PreventDefault;
                 }
@@ -43,10 +48,17 @@ pub fn bind_navigation(
             }
         }
         match event {
-            WindowEvent::ModifiersChanged(keys) => modified = !keys.state().is_empty(),
-            WindowEvent::Focused(false) => modified = false,
+            WindowEvent::ModifiersChanged(keys) => modifiers = keys.state(),
+            WindowEvent::Focused(false) => modifiers = ModifiersState::empty(),
             WindowEvent::KeyboardInput { event, .. }
-                if !modified && event.logical_key == Key::Named(NamedKey::F5) => {
+                if modifiers == ModifiersState::CONTROL && event.physical_key == PhysicalKey::Code(KeyCode::KeyK) => {
+                if event.state == ElementState::Pressed && !event.repeat {
+                    if let Some(ui) = studio.upgrade() { ui.invoke_open_studio(0); }
+                }
+                return EventResult::PreventDefault;
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if modifiers.is_empty() && event.logical_key == Key::Named(NamedKey::F5) => {
                 if event.state == ElementState::Pressed && !event.repeat { preview(); }
                 return EventResult::PreventDefault;
             }

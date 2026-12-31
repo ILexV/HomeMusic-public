@@ -1,14 +1,40 @@
 //! The playing queue. Next and previous stay inside this list.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use serde_json::{json, Value};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Repeat { #[default] Off, All, One }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Shuffle { #[default] Off, Ordinary, Smart }
+pub enum Shuffle {
+    #[default] Off = 0, Ordinary = 1, Smart = 2,
+    Musical = 3, NoRepeats = 4, Forgotten = 5, Diverse = 6, Rising = 7,
+}
+
+impl Shuffle {
+    pub(crate) fn from_code(code: u64) -> Self {
+        match code {
+            1 => Self::Ordinary, 2 => Self::Smart, 3 => Self::Musical, 4 => Self::NoRepeats,
+            5 => Self::Forgotten, 6 => Self::Diverse, 7 => Self::Rising, _ => Self::Off,
+        }
+    }
+
+    pub(crate) fn custom(self) -> bool {
+        !matches!(self, Self::Off | Self::Ordinary | Self::Smart)
+    }
+
+    pub(crate) fn analysis(self) -> Option<&'static str> {
+        match self {
+            Self::Musical => Some("musical"),
+            Self::Forgotten => Some("forgotten"),
+            Self::Rising => Some("rising"),
+            _ => None,
+        }
+    }
+}
 
 /// The action that started this attempt, not a property of the queued track.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +101,7 @@ struct RemovedRow {
     source: Option<std::sync::Arc<str>>,
     playback_error: Option<String>,
     was_current: bool,
+    played: bool,
 }
 
 pub struct Queue {
@@ -94,6 +121,11 @@ pub struct Queue {
     removed: Option<RemovedRow>,
     repeat: Repeat,
     shuffle: Shuffle,
+    // An analysis is not an applied mode until a validated permutation arrives.
+    requested: Option<Shuffle>,
+    played: HashSet<u64>,
+    // Preloading asks repeatedly, even when there was no edit or selection.
+    next_unplayed: std::cell::Cell<(u64, Option<usize>)>,
     smart_enabled: bool,
     context: String,
 }
@@ -110,6 +142,9 @@ impl Queue {
             removed: None,
             repeat: Repeat::Off,
             shuffle: Shuffle::Off,
+            requested: None,
+            played: HashSet::new(),
+            next_unplayed: std::cell::Cell::default(),
             smart_enabled: true,
             context: String::new(),
             name: name.into(),
@@ -163,7 +198,11 @@ impl Queue {
         if index >= self.items.len() {
             return false;
         }
+        if self.played.len() == self.rows.len() && (self.index != Some(index) || self.repeat == Repeat::All) {
+            self.played.clear();
+        }
         self.index = Some(index);
+        self.played.insert(self.rows[index]);
         self.revision = next_revision();
         self.current_token = Some(self.revision);
         true
@@ -231,6 +270,9 @@ impl Queue {
             return false;
         }
         let removed_current = self.index == Some(index);
+        let successor = if removed_current && self.shuffle == Shuffle::NoRepeats {
+            self.unplayed().filter(|&i| i != index).map(|i| if i < index { i } else { i - 1 })
+        } else { None };
         let item = self.items.remove(index);
         let row = self.rows.remove(index);
         let recommendation = self.recommendations.remove(&row);
@@ -243,6 +285,7 @@ impl Queue {
         });
         self.removed = undoable.then_some(RemovedRow {
             item, row, index, original_index, recommendation, source, playback_error, was_current: removed_current,
+            played: self.played.remove(&row),
         });
         self.index = self.index.and_then(|current| {
             if current > index {
@@ -251,7 +294,7 @@ impl Queue {
                 if self.items.is_empty() {
                     None
                 } else {
-                    Some(index.min(self.items.len() - 1))
+                    Some(successor.unwrap_or(index.min(self.items.len() - 1)))
                 }
             } else {
                 Some(current)
@@ -260,6 +303,7 @@ impl Queue {
         self.revision = next_revision();
         if removed_current {
             self.current_token = self.index.map(|_| self.revision);
+            if let Some(i) = self.index { self.played.insert(self.rows[i]); }
         }
         true
     }
@@ -277,6 +321,7 @@ impl Queue {
         let at = removed.index.min(self.items.len());
         self.items.insert(at, removed.item);
         self.rows.insert(at, removed.row);
+        if removed.played { self.played.insert(removed.row); }
         if let (Some(order), Some(index)) = (&mut self.original, removed.original_index) {
             order.insert(index.min(order.len()), removed.row);
         }
@@ -331,10 +376,61 @@ impl Queue {
         self.select(at)
     }
 
+    fn unplayed(&self) -> Option<usize> {
+        let (revision, next) = self.next_unplayed.get();
+        if revision == self.revision { return next; }
+        let next = self.unplayed_except(None);
+        self.next_unplayed.set((self.revision, next));
+        next
+    }
+
+    pub(crate) fn unplayed_except(&self, failed: Option<&HashSet<u64>>) -> Option<usize> {
+        let exhausted = self.played.len() == self.rows.len();
+        if exhausted && self.repeat != Repeat::All { return None; }
+        // Start with distinct recordings, then second occurrences, etc. Never lose a
+        // duplicate, and don't infer "heard" from the cursor after a jump or move.
+        let counts = if exhausted { HashMap::new() } else { self.play_counts() };
+        let current = self.index.map(|i| self.identity(i));
+        let start = if exhausted { 0 } else { self.index.map_or(0, |i| i + 1) };
+        let mut best = None;
+        let mut score = (usize::MAX, true);
+        for i in (start..self.rows.len()).chain(0..start) {
+            if !exhausted && self.played.contains(&self.rows[i]) { continue; }
+            if failed.is_some_and(|rows| rows.contains(&self.rows[i])) { continue; }
+            if exhausted && self.rows.len() > 1 && Some(i) == self.index { continue; }
+            let key = self.identity(i);
+            let rank = (counts.get(&key).copied().unwrap_or(0), Some(key) == current);
+            if rank < score {
+                best = Some(i);
+                if rank == (0, false) { break; }
+                score = rank;
+            }
+        }
+        best
+    }
+
+    fn play_counts(&self) -> HashMap<(u8, &str, u64), usize> {
+        let mut counts = HashMap::with_capacity(self.played.len());
+        for (i, row) in self.rows.iter().enumerate() {
+            if self.played.contains(row) { *counts.entry(self.identity(i)).or_default() += 1; }
+        }
+        counts
+    }
+
+    fn identity(&self, i: usize) -> (u8, &str, u64) {
+        let item = &self.items[i];
+        if !item.id.is_empty() { (0, &item.id, 0) }
+        else if let Some(id) = item.listen_ref.strip_prefix("nd:") { (0, id, 0) }
+        else if !item.listen_ref.is_empty() { (1, &item.listen_ref, 0) }
+        else if !item.path.is_empty() { (2, &item.path, 0) }
+        else { (3, "", self.rows[i]) }
+    }
+
     fn next_index(&self, automatic: bool) -> Option<usize> {
         if self.items.is_empty() { return None; }
         match self.index {
             Some(index) if automatic && self.repeat == Repeat::One => Some(index),
+            _ if self.shuffle == Shuffle::NoRepeats => self.unplayed(),
             Some(index) if index + 1 < self.items.len() => Some(index + 1),
             Some(_) if self.repeat == Repeat::All => Some(0),
             Some(_) => None,
@@ -350,7 +446,9 @@ impl Queue {
     /// Natural EOF (including preload promotion) respects repeat-one.
     pub fn advance(&mut self) -> Option<Start> {
         let next = self.next_index(true)?;
-        let repeats = self.index.is_some_and(|i| next <= i);
+        let repeats = if self.shuffle == Shuffle::NoRepeats {
+            self.played.contains(&self.rows[next])
+        } else { self.index.is_some_and(|i| next <= i) };
         self.select(next);
         Some(if repeats { Start::Repeat } else { Start::Auto })
     }
@@ -374,6 +472,10 @@ impl Queue {
     pub fn instance(&self) -> u64 { self.instance }
     pub fn repeat(&self) -> Repeat { self.repeat }
     pub fn shuffle(&self) -> Shuffle { self.shuffle }
+    pub(crate) fn requested(&self) -> Option<Shuffle> { self.requested }
+    pub(crate) fn cancel_order(&mut self) {
+        if self.requested.take().is_some() { self.revision = next_revision(); }
+    }
     pub fn smart_enabled(&self) -> bool { self.smart_enabled }
     pub fn context(&self) -> &str { &self.context }
     pub fn row_token(&self, index: usize) -> Option<u64> { self.rows.get(index).copied() }
@@ -449,28 +551,59 @@ impl Queue {
     }
 
     pub fn set_shuffle(&mut self, shuffle: Shuffle) {
+        self.cancel_order();
+        if shuffle.analysis().is_some() {
+            if self.context.starts_with("wave:") { return; }
+            self.requested = Some(shuffle);
+            self.revision = next_revision();
+            return;
+        }
         if self.shuffle == shuffle { return; }
         // The saved positions refer to the old ordering.
         self.forget_removal();
         if self.shuffle == Shuffle::Smart { self.remove_pending_recommendations(); }
         if shuffle == Shuffle::Off {
             if let Some(mut order) = self.original.take() {
-                order.retain(|id| self.rows.contains(id));
                 // Played/current recommendations remain; only pending ones were removed.
-                let retained: Vec<_> = self.rows.iter().copied().filter(|id| !order.contains(id)).collect();
+                let own: HashSet<_> = order.iter().copied().collect();
+                let retained: Vec<_> = self.rows.iter().copied().filter(|id| !own.contains(id)).collect();
                 order.splice(0..0, retained);
                 self.reorder(&order);
             }
-        } else if self.shuffle == Shuffle::Off {
-            self.original = Some(self.rows.clone());
+        } else if !matches!((self.shuffle, shuffle),
+            (Shuffle::Ordinary, Shuffle::Smart) | (Shuffle::Smart, Shuffle::Ordinary)) {
+            if self.original.is_none() { self.original = Some(self.rows.clone()); }
             let mut order = self.rows.clone();
-            let start = if let Some(index) = self.index { order.swap(0, index); 1 } else { 0 };
-            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
-            let mut random = nanos ^ next_revision();
-            for i in (start + 1..order.len()).rev() {
-                random ^= random << 13; random ^= random >> 7; random ^= random << 17;
-                let j = start + (random as usize % (i - start + 1));
-                order.swap(i, j);
+            let start = self.index.map_or(0, |i| i + 1);
+            if shuffle == Shuffle::Diverse {
+                spread_artists(&self.items, &self.rows, start, &mut order);
+            } else {
+                let start = if shuffle == Shuffle::NoRepeats {
+                    if self.played.len() == self.rows.len() {
+                        self.played.clear();
+                        if let Some(i) = self.index { self.played.insert(self.rows[i]); }
+                    }
+                    start
+                } else if let Some(index) = self.index { order.swap(0, index); 1 } else { 0 };
+                let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
+                let mut random = nanos ^ next_revision();
+                for i in (start + 1..order.len()).rev() {
+                    random ^= random << 13; random ^= random >> 7; random ^= random << 17;
+                    let j = start + (random as usize % (i - start + 1));
+                    order.swap(i, j);
+                }
+                if shuffle == Shuffle::NoRepeats {
+                    // Show distinct songs first in the queue itself. Later user
+                    // edits and explicit selections are handled by unplayed().
+                    let positions: HashMap<_, _> = self.rows.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+                    let mut counts = self.play_counts();
+                    order[start..].sort_by_cached_key(|row| {
+                        if self.played.contains(row) { return usize::MAX; }
+                        let count = counts.entry(self.identity(positions[row])).or_default();
+                        *count += 1;
+                        *count
+                    });
+                }
             }
             self.reorder(&order);
         }
@@ -481,7 +614,10 @@ impl Queue {
     pub fn inherit_preferences(&mut self, previous: &Queue) {
         self.set_repeat(previous.repeat);
         self.set_smart_enabled(previous.smart_enabled);
-        self.set_shuffle(previous.shuffle);
+        let shuffle = previous.requested.unwrap_or(previous.shuffle);
+        if !(self.context.starts_with("wave:") && shuffle.custom()) {
+            self.set_shuffle(shuffle);
+        }
     }
 
     pub fn song_key(item: &Item) -> &str {
@@ -504,7 +640,7 @@ impl Queue {
     /// The Hub addresses occurrences in the suffix starting at the current song (a fixed anchor).
     pub(crate) fn apply_smooth_order(&mut self, revision: u64, indices: &[usize]) -> bool {
         let start = self.index.unwrap_or(0);
-        if self.revision != revision || self.shuffle != Shuffle::Off || self.context.starts_with("wave:")
+        if self.revision != revision || (self.requested.is_none() && self.shuffle != Shuffle::Off) || self.context.starts_with("wave:")
             || indices.len() != self.rows.len() - start || (self.index.is_some() && indices.first() != Some(&0))
         { return false; }
         let mut used = vec![false; indices.len()];
@@ -512,6 +648,14 @@ impl Queue {
         for &i in indices {
             if i >= used.len() || std::mem::replace(&mut used[i], true) { return false; }
             order.push(self.rows[start + i]);
+        }
+        if let Some(mode) = self.requested.take() {
+            // Don't discard recommendations on cancellation or an unavailable Hub.
+            if self.shuffle == Shuffle::Smart { self.remove_pending_recommendations(); }
+            if self.original.is_none() { self.original = Some(self.rows.clone()); }
+            self.shuffle = mode;
+            self.forget_removal();
+            self.revision = next_revision();
         }
         if order != self.rows {
             self.forget_removal();
@@ -562,19 +706,31 @@ impl Queue {
 
     /// Positions, not process-local tokens, preserve duplicate identity across restart.
     pub fn modes_snapshot(&self) -> Value {
+        let original = self.original.as_ref().map(|order| {
+            let positions: HashMap<_, _> = self.rows.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+            order.iter().filter_map(|id| positions.get(id).copied()).collect::<Vec<_>>()
+        });
         json!({
             "repeat": match self.repeat { Repeat::Off => 0, Repeat::All => 1, Repeat::One => 2 },
-            "shuffle": match self.shuffle { Shuffle::Off => 0, Shuffle::Ordinary => 1, Shuffle::Smart => 2 },
+            "shuffle": self.shuffle as u64,
+            "requested": self.requested.map(|mode| mode as u64),
+            "played": self.rows.iter().enumerate().filter_map(|(i, id)| self.played.contains(id).then_some(i)).collect::<Vec<_>>(),
             "smart_enabled": self.smart_enabled, "context": self.context,
             "sources": self.rows.iter().enumerate().filter_map(|(i, id)| self.sources.get(id).map(|s| json!([i, &**s]))).collect::<Vec<_>>(),
-            "original": self.original.as_ref().map(|ids| ids.iter().filter_map(|id| self.row_index(*id)).collect::<Vec<_>>()),
+            "original": original,
             "recommendations": self.rows.iter().enumerate().filter_map(|(i, id)| self.recommendations.get(id).map(|r| json!({"index": i, "session": r.session, "label": r.label}))).collect::<Vec<_>>()
         })
     }
 
     pub fn restore_modes(&mut self, value: &Value) {
         self.repeat = match value["repeat"].as_u64() { Some(1) => Repeat::All, Some(2) => Repeat::One, _ => Repeat::Off };
-        self.shuffle = match value["shuffle"].as_u64() { Some(1) => Shuffle::Ordinary, Some(2) => Shuffle::Smart, _ => Shuffle::Off };
+        self.shuffle = Shuffle::from_code(value["shuffle"].as_u64().unwrap_or(0));
+        self.requested = value["requested"].as_u64().map(Shuffle::from_code).filter(|mode| mode.analysis().is_some());
+        if let Some(played) = value["played"].as_array() {
+            self.played.extend(played.iter().filter_map(|v| {
+                self.rows.get(usize::try_from(v.as_u64()?).ok()?).copied()
+            }));
+        }
         self.smart_enabled = value["smart_enabled"].as_bool().unwrap_or(true);
         self.set_context(value["context"].as_str().unwrap_or(""));
         if let Some(sources) = value["sources"].as_array() {
@@ -619,6 +775,54 @@ impl Queue {
                 count_label(self.items.len()),
                 total_clock(seconds)
             )
+        }
+    }
+}
+
+/// For m occurrences of the most common artist (t artists tied), k slots
+/// between starts require (m-1)*k+t tracks. Hold artists for that many
+/// positions, relaxing the gap only when the fixed history leaves no choice.
+fn spread_artists(items: &[Item], rows: &[u64], start: usize, order: &mut [u64]) {
+    if items.len() - start < 2 { return; }
+    let artist = |item: &Item| {
+        let name = item.artist.trim().to_lowercase();
+        name.split(" feat. ").next().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let mut groups = Vec::<VecDeque<usize>>::new();
+    let mut ids = HashMap::new();
+    for (i, item) in items.iter().enumerate().skip(start) {
+        let name = artist(item);
+        let group = if name.is_empty() { groups.len() } else { *ids.entry(name).or_insert(groups.len()) };
+        if group == groups.len() { groups.push(VecDeque::new()); }
+        groups[group].push_back(i);
+    }
+    let mut last = vec![None; groups.len()];
+    for (i, item) in items[..start].iter().enumerate().rev() {
+        if let Some(&group) = ids.get(&artist(item)) { last[group].get_or_insert(i); }
+    }
+    let largest = groups.iter().map(VecDeque::len).max().unwrap();
+    let tied = groups.iter().filter(|g| g.len() == largest).count();
+    let mut gap = if largest == 1 { groups.len() } else { (items.len() - start - tied) / (largest - 1) };
+    for (i, group) in last.iter().zip(&groups) {
+        if let Some(i) = i { gap = gap.min((items.len() - 1 - i) / group.len()); }
+    }
+    let gap = gap.max(2);
+    let mut ready = BinaryHeap::new();
+    let mut waiting = BinaryHeap::new();
+    for (id, group) in groups.iter().enumerate() {
+        let entry = (group.len(), Reverse(group[0]), id);
+        if let Some(i) = last[id] { waiting.push((Reverse(i + gap), entry)); }
+        else { ready.push(entry); }
+    }
+    for (i, slot) in order.iter_mut().enumerate().skip(start) {
+        while waiting.peek().is_some_and(|(Reverse(at), _)| *at <= i || ready.is_empty()) {
+            ready.push(waiting.pop().unwrap().1);
+        }
+        let (_, _, id) = ready.pop().unwrap();
+        let group = &mut groups[id];
+        *slot = rows[group.pop_front().unwrap()];
+        if let Some(&first) = group.front() {
+            waiting.push((Reverse(i + gap), (group.len(), Reverse(first), id)));
         }
     }
 }
@@ -675,6 +879,111 @@ mod tests {
         assert_eq!(q.rows, [original[0], original[1], original[3], original[2]]);
         q.next();
         assert!(!q.apply_smooth_order(rev, &[0,1]));
+    }
+
+    #[test]
+    fn no_repeats_visits_recordings_before_duplicates_and_agrees_with_preload() {
+        let mut nd = item("", "Library alias", 6);
+        nd.listen_ref = "nd:a".into();
+        let mut q = Queue::from_tracks("", vec![
+            item("a", "A", 7), item("b", "B", 4), nd,
+            Item::file("/one", "File"), Item::file("/two", "File"), Item::file("/one", "Copy"),
+        ]);
+        let rows = q.rows.clone();
+        q.select(2);
+        let token = q.current_token();
+        q.set_shuffle(Shuffle::NoRepeats);
+        assert_eq!(q.index(), Some(2));
+        assert_eq!(q.rows[..=2], rows[..=2]);
+        assert_eq!(q.current_token(), token);
+        let mut seen = HashSet::from([rows[2]]);
+        while let Some(next) = q.peek_next_token() {
+            assert!(seen.insert(next));
+            if seen.len() <= 4 {
+                assert_ne!(next, rows[0], "nd:a was already heard");
+                assert!(!seen.contains(&rows[3]) || !seen.contains(&rows[5]));
+            }
+            assert_eq!(q.advance(), Some(Start::Auto));
+            assert_eq!(q.row_token(q.index().unwrap()), Some(next));
+        }
+        assert_eq!(seen.len(), rows.len());
+        assert!(!q.next());
+        q.set_repeat(Repeat::All);
+        assert_ne!(q.current(), q.peek_next());
+        assert_eq!(q.advance(), Some(Start::Repeat));
+        assert_eq!(q.played.len(), 1);
+        q.set_repeat(Repeat::One);
+        assert_eq!(q.current(), q.peek_next());
+        assert_eq!(q.advance(), Some(Start::Repeat));
+        assert!(q.next());
+        q.set_shuffle(Shuffle::Off);
+        assert_eq!(q.rows, rows);
+    }
+
+    #[test]
+    fn artist_spacing_accounts_for_the_current_artist_case_and_fixed_history() {
+        let make = |artists: &[&str]| Queue::from_tracks("", artists.iter().enumerate().map(|(i, name)| {
+            let mut song = item(&i.to_string(), name, 10);
+            song.artist = name.to_string();
+            song
+        }).collect());
+        let mut q = make(&["Past", "A", " a ", "A feat. B", "B", "C", "D"]);
+        let rows = q.rows.clone();
+        q.select(1);
+        let token = q.current_token();
+        q.set_shuffle(Shuffle::Diverse);
+        assert_eq!(q.current_token(), token);
+        assert_eq!(&q.rows[..2], &rows[..2]);
+        let positions: Vec<_> = rows[1..4].iter().map(|&row| q.row_index(row).unwrap()).collect();
+        assert!(positions.windows(2).all(|p| p[1] - p[0] >= 2));
+        q.set_shuffle(Shuffle::Off);
+        assert_eq!(q.rows, rows);
+
+        let mut q = make(&["A", "A", "B", "B", "C", "D"]);
+        q.set_shuffle(Shuffle::Diverse);
+        assert_eq!(q.items.iter().map(|i| i.artist.as_str()).collect::<Vec<_>>(), ["A", "B", "C", "D", "A", "B"]);
+        let mut q = make(&["A", "A", "A", "", ""]);
+        q.set_shuffle(Shuffle::Diverse);
+        assert_eq!(q.items.iter().map(|i| i.artist.as_str()).collect::<Vec<_>>(), ["A", "", "A", "", "A"]);
+    }
+
+    #[test]
+    fn analysis_removes_pending_smart_recommendations_only_on_commit() {
+        let mut q = sample();
+        q.select(0);
+        q.set_shuffle(Shuffle::Smart);
+        let rec = Recommendation { session: "test".into(), label: "Recommendation".into() };
+        assert!(q.insert_recommendation("a", item("r", "Suggested", 10), rec));
+        q.set_shuffle(Shuffle::Musical);
+        q.cancel_order();
+        assert_eq!(q.shuffle(), Shuffle::Smart);
+        assert!(q.recommendation(1).is_some());
+        q.set_shuffle(Shuffle::Rising);
+        assert!(q.apply_smooth_order(q.revision(), &[0, 1, 3, 2]));
+        assert_eq!(q.shuffle(), Shuffle::Rising);
+        assert!(!q.items().iter().any(|song| song.id == "r"));
+        q.set_shuffle(Shuffle::Off);
+        assert_eq!(q.items(), sample().items());
+    }
+
+    #[test]
+    fn stale_analysis_and_cancellation_keep_the_existing_mode_and_all_rows() {
+        let mut q = sample();
+        q.select(0);
+        q.set_shuffle(Shuffle::Diverse);
+        q.set_shuffle(Shuffle::Musical);
+        let revision = q.revision();
+        q.insert_next(item("d", "New", 11));
+        let rows = q.rows.clone();
+        assert!(!q.apply_smooth_order(revision, &[0, 2, 1]));
+        assert!(!q.apply_smooth_order(q.revision(), &[0, 2, 1, 1]));
+        q.cancel_order();
+        assert_eq!(q.shuffle(), Shuffle::Diverse);
+        assert_eq!(q.rows, rows);
+        let mut wave = sample();
+        wave.set_context("wave:radio");
+        wave.inherit_preferences(&q);
+        assert_eq!(wave.shuffle(), Shuffle::Off);
     }
 
     #[test]

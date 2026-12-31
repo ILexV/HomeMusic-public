@@ -1,7 +1,6 @@
 //! Bridges the queue's occurrence identity and mpv's prepared media without replaying promotions.
 use crate::{feature_context::Context, player::{PlaybackPhase, PlaybackState, Player}};
 use crate::queue::{Queue, Repeat, Start};
-use slint::ComponentHandle;
 use std::collections::HashSet;
 
 pub(crate) mod beat;
@@ -9,6 +8,14 @@ pub(crate) mod beat;
 /// The envelope runs ten times more often than queue preparation. An edit or
 /// changed recording must revoke an old deck before either tick can start it.
 pub(crate) fn guard_transition(ctx: &Context, player: &mut Player) {
+    if let Some((current, next, revision)) = player.prepared_queue() {
+        let queue = ctx.queue.borrow();
+        if current != queue.current_token() || queue.peek_next_token() != Some(next)
+            || revision != ctx.hub.recording_revision.get() {
+            player.cancel_preload();
+            return;
+        }
+    }
     if let Some(plan) = player.beat_plan() {
         if !plan.matches(&ctx.queue.borrow(), ctx.hub.listening.borrow().attempt_token(),
             ctx.hub.recording_revision.get(), ctx.hub.wave.borrow().on()) {
@@ -38,9 +45,13 @@ impl FailedRun {
         queue.set_playback_error(index, Some(notice));
         if self.expected != attempt { self.clear(); }
         self.rows.insert(queue.row_token(index).unwrap());
-        let end = if queue.repeat() == Repeat::All { index } else { 0 };
-        let next = (index + 1..queue.items().len()).chain(0..end)
-            .find(|&i| !self.rows.contains(&queue.row_token(i).unwrap()));
+        let next = if queue.shuffle() == crate::queue::Shuffle::NoRepeats {
+            queue.unplayed_except(Some(&self.rows))
+        } else {
+            let end = if queue.repeat() == Repeat::All { index } else { 0 };
+            (index + 1..queue.items().len()).chain(0..end)
+                .find(|&i| !self.rows.contains(&queue.row_token(i).unwrap()))
+        };
         if let Some(next) = next {
             queue.select(next);
             self.expected = queue.current_token();
@@ -224,7 +235,8 @@ impl State {
             ctx.waves.prepare(Some(crate::wave::Source::new(item, target.clone(), cookie.clone(),
                 ctx.hub.recordings.borrow().selected(item))));
             let same_album = queue.current().is_some_and(|current| !current.album.is_empty()
-                && current.album == item.album && !current.artist.is_empty() && current.artist == item.artist);
+                && current.album == item.album && (queue.context() == "album"
+                    || (!current.artist.is_empty() && current.artist == item.artist)));
             let can_mix = beat::eligible(&queue, wave, next_index);
             self.prepared = Some(Prepared { revision: queue.revision(), recording_revision, current, next,
                 key: format!("{}:{next}:{recording_revision}", current.unwrap_or(0)), target, cookie, same_album, can_mix });
@@ -232,9 +244,15 @@ impl State {
         if let Some(prepared) = self.prepared.as_ref() {
             // Idempotent in Player; still re-prepares after crossfade settings invalidated its deck.
             let mut player = ctx.player.borrow_mut();
-            if player.prepare_next(&prepared.target, &prepared.cookie, &prepared.key, prepared.same_album).is_ok()
-                && prepared.can_mix {
-                player.prepare_beat_mix(&snapshot, |window| self.beats.request(&ctx.hub, &queue, window));
+            if player.prepare_next(&prepared.target, &prepared.cookie, &prepared.key, prepared.same_album).is_ok() {
+                player.bind_prepared_queue(prepared.current, prepared.next, prepared.recording_revision);
+                if let Some(item) = queue.peek_next() {
+                    player.bind_prepared_audio(&prepared.target, &prepared.cookie, ||
+                        crate::audio_features::media_key(item, &ctx.hub.recordings.borrow()));
+                }
+                if prepared.can_mix {
+                    player.prepare_beat_mix(&snapshot, |window| self.beats.request(&ctx.hub, &queue, window));
+                }
             }
         }
     }
@@ -310,6 +328,20 @@ mod tests {
         assert!(!fail(&mut failures, &mut q));
         // A fresh explicit attempt may retry the other rows.
         assert!(fail(&mut failures, &mut q));
+    }
+
+    #[test]
+    fn failed_no_repeats_wraps_to_unvisited_rows_but_never_spins_on_errors() {
+        for repeat in [Repeat::One, Repeat::All] {
+            let mut q = queue(repeat, 2);
+            q.set_shuffle(crate::queue::Shuffle::NoRepeats);
+            let mut failures = FailedRun::default();
+            assert!(fail(&mut failures, &mut q));
+            assert_eq!(q.index(), Some(0));
+            assert!(fail(&mut failures, &mut q));
+            assert_eq!(q.index(), Some(1));
+            assert!(!fail(&mut failures, &mut q));
+        }
     }
 
     #[test]

@@ -9,7 +9,7 @@ use slint::winit_030::{winit::dpi::PhysicalPosition, WinitWindowAccessor};
 use slint::{CloseRequestResponse, ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 
 use crate::feature_context::Context;
-use crate::{FloatingLyrics, LyricLine, ToolsWindow};
+use crate::{FloatingLyrics, LyricLine, LyricTranslation, ToolsWindow};
 
 #[derive(Debug)]
 struct Line {
@@ -43,6 +43,7 @@ impl Reply {
 }
 
 type ResultEvent = (u64, Result<Reply, String>);
+type Translation = (u64, std::thread::JoinHandle<Result<Value, String>>);
 
 pub(crate) struct State {
     ctx: Context,
@@ -54,6 +55,8 @@ pub(crate) struct State {
     attempted: Cell<bool>,
     inflight: Cell<bool>,
     lines: RefCell<Vec<Line>>,
+    request: RefCell<Option<Value>>,
+    translation: RefCell<Option<Translation>>,
     sender: SyncSender<ResultEvent>,
     receiver: Receiver<ResultEvent>,
 }
@@ -65,6 +68,7 @@ pub(crate) fn bind(ctx: &Context, tools: &ToolsWindow) -> Rc<State> {
         floating: RefCell::new(None),
         token: Cell::new(None), generation: Cell::new(0), attempted: Cell::new(true),
         inflight: Cell::new(false), lines: RefCell::new(Vec::new()), sender, receiver,
+        request: RefCell::new(None), translation: RefCell::new(None),
     });
     let weak = Rc::downgrade(&state);
     let seek = move |index| {
@@ -92,6 +96,14 @@ pub(crate) fn bind(ctx: &Context, tools: &ToolsWindow) -> Rc<State> {
                 }
             }
         });
+    }
+    let weak = Rc::downgrade(&state);
+    let translate = move || {
+        if let Some(state) = weak.upgrade() { state.translate(); }
+    };
+    tools.global::<LyricTranslation>().on_toggle(translate.clone());
+    if let Some(ui) = ctx.ui.upgrade() {
+        ui.global::<LyricTranslation>().on_toggle(translate);
     }
     tools.on_lyrics_seek(seek);
     let weak = Rc::downgrade(&state);
@@ -228,10 +240,53 @@ impl State {
         tools.set_lyrics_active(-1);
     }
 
+    fn show_translation(&self, tools: &ToolsWindow, lines: Vec<slint::SharedString>, note: &str) {
+        let model = ModelRc::new(VecModel::from(lines));
+        let update = |panel: LyricTranslation<'_>| {
+            panel.set_lines(model.clone());
+            panel.set_busy(self.translation.borrow().is_some());
+            panel.set_status(note.into());
+        };
+        update(tools.global::<LyricTranslation>());
+        if let Some(ui) = self.ctx.ui.upgrade() { update(ui.global::<LyricTranslation>()); }
+    }
+
+    fn translate(&self) {
+        use slint::Model;
+        let Some(tools) = self.tools.upgrade() else { return };
+        if self.translation.borrow().is_some() || self.lines.borrow().is_empty()
+            || self.token.get() != self.ctx.queue.borrow().current_token() { return; }
+        if tools.global::<LyricTranslation>().get_lines().row_count() > 0 {
+            self.show_translation(&tools, Vec::new(), "");
+            return;
+        }
+        let Some(body) = self.request.borrow().clone() else { return };
+        let hub = self.ctx.hub.hub.clone();
+        let job = std::thread::spawn(move || hub.send("POST", "/api/lyrics/translate", Some(body)));
+        self.translation.replace(Some((self.generation.get(), job)));
+        self.show_translation(&tools, Vec::new(), "Переводим с помощью ИИ…");
+    }
+
+    fn receive_translation(&self, tools: &ToolsWindow) {
+        if !self.translation.borrow().as_ref().is_some_and(|(_, job)| job.is_finished()) { return; }
+        let Some((generation, job)) = self.translation.take() else { return };
+        if generation != self.generation.get() {
+            self.show_translation(tools, Vec::new(), "");
+            return;
+        }
+        match job.join().unwrap_or_else(|_| Err("Перевод прерван".into()))
+            .and_then(|data| translated_lines(&self.lines.borrow(), &data)) {
+            Ok(rows) => self.show_translation(tools, rows, "Перевод ИИ · русский"),
+            Err(message) => self.show_translation(tools, Vec::new(), &message),
+        }
+    }
+
     fn invalidate(&self, tools: &ToolsWindow) {
         self.generation.set(self.generation.get().wrapping_add(1));
         self.attempted.set(false);
         self.lines.borrow_mut().clear();
+        self.request.take();
+        self.show_translation(tools, Vec::new(), "");
         self.set_lines(tools, Vec::new());
         self.set_note(tools, "Ищем текст в LRCLIB…");
     }
@@ -251,6 +306,7 @@ impl State {
             tools.set_lyrics_query_artist(item.map(|item| item.artist.clone()).unwrap_or_default().into());
             tools.set_lyrics_query_album(item.map(|item| item.album.clone()).unwrap_or_default().into());
         }
+        self.receive_translation(&tools);
         while let Ok((generation, reply)) = self.receiver.try_recv() {
             self.inflight.set(false);
             if generation != self.generation.get() { continue; }
@@ -307,6 +363,7 @@ impl State {
         // Only one worker can be alive. A newer occurrence waits for this bounded
         // request, then replaces it; old results never reach the model or seek handler.
         self.inflight.set(true);
+        self.request.replace(Some(body.clone()));
         let hub = self.ctx.hub.hub.clone();
         let sender = self.sender.clone();
         let generation = self.generation.get();
@@ -348,9 +405,30 @@ fn current_line(lines: &[Line], position: f64) -> Option<usize> {
     lines.partition_point(|line| line.time_s.is_some_and(|time| time <= position)).checked_sub(1)
 }
 
+fn translated_lines(original: &[Line], data: &Value) -> Result<Vec<slint::SharedString>, String> {
+    const ERROR: &str = "Текст изменился или перевод неполный";
+    let rows = data["lines"].as_array().ok_or(ERROR)?;
+    let source = data["original"].as_array().ok_or(ERROR)?;
+    if rows.len() != original.len() || source.len() != original.len() { return Err(ERROR.into()); }
+    original.iter().zip(source).zip(rows).map(|((line, text), row)| {
+        let value = row.as_str().filter(|s| s.len() <= 8000).ok_or(ERROR)?;
+        if text.as_str() != Some(line.text.as_str()) { return Err(ERROR.into()); }
+        Ok(if value == line.text { Default::default() } else { value.into() })
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translation_never_pairs_different_lyrics_with_cues() {
+        let original = [Line { text: "North".to_string(), time_s: Some(2.) }];
+        assert!(translated_lines(&original, &json!({"original":["West"],"lines":["Запад"]})).is_err());
+        assert!(translated_lines(&original, &json!({"original":["North"],"lines":[]})).is_err());
+        let rows = translated_lines(&original, &json!({"original":["North"],"lines":["Север"]})).unwrap();
+        assert_eq!(rows[0].as_str(), "Север");
+    }
 
     fn timed(times: &[f64]) -> Vec<Line> {
         times.iter().map(|time| Line { text: String::new(), time_s: Some(*time) }).collect()

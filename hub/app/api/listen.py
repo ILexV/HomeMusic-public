@@ -86,7 +86,8 @@ async def prefetch(body: ListenPrefetchIn, user: User = Depends(current_user)):
 
 @router.get("/stream")
 async def stream(ref: str, request: Request, q: str | None = None, full: bool = False,
-                 binding: str | None = None, audition: bool = False, user: User = Depends(current_user)):
+                 binding: str | None = None, audition: bool = False, sample: bool = False,
+                 user: User = Depends(current_user)):
     """Audio of the chosen file (Range → 206): the library file, the server copy of the picked file (read while
     it downloads), the copy of a file of a source without plain HTTP audio, or a preview proxied from its source.
     `q=mobile`: the light variant for a metered network (Opus copy of a heavy file, `app.light`); the answer says
@@ -96,16 +97,16 @@ async def stream(ref: str, request: Request, q: str | None = None, full: bool = 
     # `start` event is (app/api/plays.py), and its server copy waits for those of played tracks
     if audition and not listen.is_file_ref(ref):
         raise HTTPException(422, "Для сравнения выберите конкретную запись")
-    ahead = request.headers.get("x-homemusic-prefetch") == "1"
+    ahead = sample or request.headers.get("x-homemusic-prefetch") == "1"
     epoch = listen._rejection_epoch
     try:
         m = await listen.open_media(ref, rng or None, ahead=ahead, quality=q, full_only=full, user_id=user.id,
-                                    audition=audition)
+                                    audition=audition or sample)
     except listen.ListenError as e:
         raise HTTPException(e.status, str(e)) from e
 
     async def opened(st: os.stat_result | None = None):
-        if audition:
+        if audition or sample:
             return None
         recording = listen._verified_media(m, st)
         # Persist the existing reporting binding before marking this response as successfully opened.

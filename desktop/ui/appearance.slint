@@ -1,5 +1,5 @@
 import { Button, CheckBox, ComboBox, Slider } from "std-widgets.slint";
-import { Appearance, Theme, ScrollPort } from "theme.slint";
+import { Appearance, Theme, ScrollPort, VisualStyle, VisualizationMode } from "theme.slint";
 
 component Caption inherits Text {
     color: Theme.text;
@@ -12,23 +12,36 @@ component Adjustment inherits HorizontalLayout {
     in property <int> amount;
     in property <int> minimum: 0;
     in property <int> maximum: 100;
+    in property <int> step: 1;
     in property <string> unit: "%";
     callback adjust(int);
     spacing: 12px;
     Caption { text: root.label; }
     Slider {
         accessible-label: root.label;
-        minimum: root.minimum; maximum: root.maximum; step: 1; value: root.amount;
+        minimum: root.minimum; maximum: root.maximum; step: root.step; value: root.amount;
         changed(value) => { root.adjust(round(value)); }
     }
     Text {
         text: root.amount + root.unit; color: Theme.muted;
-        width: 50px; horizontal-alignment: right; vertical-alignment: center;
+        width: 62px; horizontal-alignment: right; vertical-alignment: center;
     }
 }
 
 export component AppearancePanel inherits Rectangle {
     in-out property <Appearance> look;
+    private property <VisualizationMode> effect: Theme.effects[Theme.edit-effect];
+    private property <VisualStyle> style: Theme.effect-styles[Theme.edit-effect];
+
+    function set-style(value: VisualStyle) {
+        if root.effect == VisualizationMode.aurora { root.look.aurora = value; }
+        else if root.effect == VisualizationMode.orbit { root.look.orbit = value; }
+        else if root.effect == VisualizationMode.plasma { root.look.plasma = value; }
+        else if root.effect == VisualizationMode.galaxy { root.look.galaxy = value; }
+        else if root.effect == VisualizationMode.scope-depth { root.look.scope-depth = value; }
+        else { root.look.liquid-metal = value; }
+    }
+
     background: Theme.panel;
     ScrollPort {
         VerticalLayout {
@@ -37,6 +50,49 @@ export component AppearancePanel inherits Rectangle {
                 Text { text: "Внешний вид"; color: Theme.text; font-size: 22px; font-weight: 600; }
                 Button { text: "Сбросить оформление"; clicked => { root.look = {}; } }
             }
+            Rectangle { height: 1px; background: Theme.line; }
+            HorizontalLayout {
+                spacing: 12px;
+                Image {
+                    width: 92px; height: 92px;
+                    source: Theme.visual-preview(root.effect, root.style, 96);
+                }
+                VerticalLayout {
+                    spacing: 6px;
+                    Text { text: "Визуализации"; color: Theme.text; font-size: 17px; font-weight: 600; }
+                    ComboBox {
+                        accessible-label: "Визуализация"; model: Theme.effect-names;
+                        current-index: Theme.edit-effect;
+                        selected(value) => { Theme.edit-effect = self.current-index; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Button { text: "Показать в плеере"; clicked => { Theme.show-visual(root.effect); } }
+                        Button { text: "Сбросить эффект"; clicked => { root.set-style({}); } }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                Caption { text: "Палитра"; }
+                ComboBox {
+                    accessible-label: "Палитра визуализации";
+                    model: ["Авторская", "Лёд", "Закат", "Полярная ночь", "Космос", "Хром"];
+                    current-index: root.style.palette;
+                    selected(value) => {
+                        root.set-style({ glow: root.style.glow, trail-ms: root.style.trail-ms, palette: self.current-index });
+                    }
+                }
+            }
+            Adjustment {
+                label: "Свечение"; amount: root.style.glow;
+                adjust(value) => { root.set-style({ glow: value, trail-ms: root.style.trail-ms, palette: root.style.palette }); }
+            }
+            Adjustment {
+                label: "Длительность следа"; unit: " мс"; maximum: 1500; step: 10; amount: root.style.trail-ms;
+                adjust(value) => { root.set-style({ glow: root.style.glow, trail-ms: value, palette: root.style.palette }); }
+            }
+            Rectangle { height: 1px; background: Theme.line; }
             HorizontalLayout {
                 spacing: 12px;
                 Caption { text: "Тема"; }

@@ -45,7 +45,7 @@ async def env(hub_env, monkeypatch: pytest.MonkeyPatch):
         with respx.mock(assert_all_called=False) as mock:
             mock.route(host="navidrome.test").mock(side_effect=nd.handler)
             async with app_client(app) as client:
-                yield {"client": client, "nd": nd, "admin": await user_id("admin"), "prefetched": prefetched}
+                yield {"app": app, "client": client, "nd": nd, "admin": await user_id("admin"), "prefetched": prefetched}
 
 
 def fake_gens(monkeypatch: pytest.MonkeyPatch, tracks: list[CatalogTrack]) -> list[list[str]]:
@@ -100,6 +100,28 @@ def sequence(plan: dict[str, Any]) -> list[str]:
         out.append(i)
         out += [r["ref"] for r in plan["recs"] if r["after"] == i]
     return out
+
+
+async def test_forgotten_prioritizes_own_rare_likes_and_keeps_duplicate_occurrences(env):
+    await library(5)
+    env["nd"].starred["admin"] = {"nd1", "nd2", "nd3"}
+    env["nd"].starred["other"] = {"nd4"}
+    now = datetime.now(UTC).replace(tzinfo=None)
+    for i in range(3):
+        await add_event(env["admin"], "finish", nd="nd1", at=now - timedelta(days=98, hours=i))
+    # A catalog-only listen before download counts, a start without playback does not.
+    await add_event(env["admin"], "finish", ref="dz:2", at=now - timedelta(days=95))
+    await add_event(env["admin"], "start", nd="nd2", at=now)
+    await add_event(env["admin"], "finish", nd="nd3", at=now)
+    url = "/api/smart-shuffle/forgotten"
+    body = {"keep_first": True, "refs": ["nd:nd5", None, "nd:nd3", "nd:nd1", "nd:nd4", "dz:2", "nd:nd2"]}
+    async with app_client(env["app"], login=("other", "otherpw")) as client:
+        await add_event(await user_id("other"), "finish", nd="nd2", at=now)
+        assert (await client.post(url, json=body)).json()["order"] == [0, 4, 1, 2, 3, 5, 6]
+    result = await env["client"].post(url, json=body)
+    assert result.status_code == 200, result.text
+    assert result.json()["order"] == [0, 5, 6, 3, 2, 1, 4]
+    assert result.json()["liked"] == 4
 
 
 # --- start ----------------------------------------------------------------------------------------------------------

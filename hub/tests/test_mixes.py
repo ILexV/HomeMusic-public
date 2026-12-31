@@ -144,6 +144,42 @@ async def test_smooth_plan_rechecks_files_and_keeps_duplicates_and_playlist(env,
     assert nd.writes == writes
 
 
+async def test_musical_and_rising_keep_anchor_unknown_and_duplicates_across_tickets(env, monkeypatch):
+    from app.mixes import embedder, rhythm, smooth, wave
+
+    for n in (1, 2, 3):
+        await add_track(n, music=env["music"])
+
+    async def measure(path):
+        energy = {"1": 0.7, "2": 0.8, "3": 0.3}[path.stem[-1]]
+        return rhythm.Rhythm(120, "8B", (0.1, 0.6), energy)
+
+    async def moods(keys, axes):
+        return "audio", {"mood": {"nd:nd1": 0.12, "nd:nd2": -0.12, "nd:nd3": 0.11}}
+
+    monkeypatch.setattr(rhythm, "analyze", measure)
+    monkeypatch.setattr(embedder, "configured", lambda: True)
+    monkeypatch.setattr(wave, "audio_contrasts", moods)
+    monkeypatch.setattr(smooth, "SLICE_S", 0)
+
+    async def plan(mode):
+        url = "/api/mixes/smooth"
+        body = {"refs": ["nd:nd1", "nd:nd2", None, "nd:nd3", "nd:nd2"], "keep_first": True, "mode": mode}
+        result = (await env["client"].post(url, json=body)).json()
+        for _ in body["refs"][1:]:
+            result = (await env["client"].post(f"{url}/{result['ticket']}")).json()
+        return result
+
+    assert (await plan("musical"))["order"] == [0, 3, 2, 1, 4]
+    assert (await plan("rising"))["order"] == [0, 3, 2, 1, 4]
+
+    async def unavailable(keys, axes):
+        raise embedder.EmbedderDown("offline")
+
+    monkeypatch.setattr(wave, "audio_contrasts", unavailable)
+    assert (await plan("musical"))["order"] == [0, 1, 2, 4, 3]
+
+
 async def test_smooth_mix_transitions_and_daily_energy_curve():
     from app.mixes.smooth import Features, distance, order
 

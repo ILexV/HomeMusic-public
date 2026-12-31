@@ -126,6 +126,10 @@ export component RecommendationsPanel inherits Rectangle {
                         text: root.wave-active ? "Меняются только следующие песни. Текущая продолжит играть с того же места." : "Выберите настроение для новой волны. Настройки не меняют ваш музыкальный вкус.";
                         color: Theme.muted; wrap: word-wrap;
                     }
+                    if root.wave-active : Text {
+                        text: "В плеере нажмите ≈ или F6: меняйте звучание постепенно, оставляйте только новые песни или временно исключайте треки и исполнителей без дизлайков.";
+                        color: Theme.muted; wrap: word-wrap;
+                    }
                     if root.wave-active : CheckBox {
                         text: "Сразу применять к текущей волне";
                         checked <=> root.live;

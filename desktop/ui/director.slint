@@ -1,0 +1,105 @@
+import { Button, TextEdit } from "std-widgets.slint";
+import { Theme, ScrollPort } from "theme.slint";
+
+export struct DirectorRow {
+    song-id: string, track-ref: string, artist: string, title: string, album: string,
+    seconds: int, duration: string, phase: string, reason: string,
+}
+
+export global MusicDirector {
+    in-out property <string> prompt;
+    in-out property <string> submitted;
+    in-out property <string> summary;
+    in-out property <string> notes;
+    in-out property <string> status;
+    in-out property <bool> busy;
+    in-out property <[DirectorRow]> rows;
+    callback compose();
+    callback place(bool); // true: start an ordered queue, false: append
+}
+
+export component DirectorPanel inherits Rectangle {
+    background: Theme.panel;
+    private property <bool> changed-query: MusicDirector.submitted != MusicDirector.prompt;
+    private property <bool> ready: !MusicDirector.busy && !root.changed-query && MusicDirector.rows.length > 0;
+    VerticalLayout {
+        padding: 16px; spacing: 10px;
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "Музыкальный режиссёр"; color: Theme.text; horizontal-stretch: 1;
+                font-size: 20px; font-weight: 600; vertical-alignment: center;
+            }
+            Button {
+                text: "Бас и мягкий бит"; enabled: !MusicDirector.busy;
+                clicked => { MusicDirector.prompt = "Хочу что-нибудь похожее на 50 Cent, с глубоким басом, спокойным битом, без слишком агрессивного вокала."; }
+            }
+            Button {
+                text: "Вечерняя поездка"; enabled: !MusicDirector.busy;
+                clicked => { MusicDirector.prompt = "Собери мне два часа музыки для вечерней поездки. Начни со спокойной электроники, потом постепенно переходи к энергичной музыке. Без песен, которые я слушал на этой неделе."; }
+            }
+        }
+        Text {
+            text: "Опишите звучание, настроение и длительность. Один запрос ассистенту · Только библиотека · Без скачивания";
+            color: Theme.muted; wrap: word-wrap; font-size: 13px;
+        }
+        TextEdit {
+            text <=> MusicDirector.prompt; height: 84px; enabled: !MusicDirector.busy;
+            accessible-label: "Описание подборки";
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Button {
+                text: MusicDirector.busy ? "Подбираем…" : "Собрать подборку";
+                enabled: !MusicDirector.busy && MusicDirector.prompt != "";
+                clicked => { list.scroll-y = 0px; MusicDirector.compose(); }
+            }
+            Text {
+                text: MusicDirector.busy ? "Сопоставляем описание с треками…"
+                    : root.changed-query && MusicDirector.summary != "" ? "Описание изменено — соберите заново"
+                    : MusicDirector.summary;
+                color: Theme.text; horizontal-stretch: 1; font-size: 13px; vertical-alignment: center; overflow: elide;
+            }
+            Button { text: "Играть по порядку"; enabled: root.ready; clicked => { MusicDirector.place(true); } }
+            Button { text: "В конец очереди"; enabled: root.ready; clicked => { MusicDirector.place(false); } }
+        }
+        if MusicDirector.status != "" : Text {
+            text: MusicDirector.status; color: Theme.orange; font-size: 13px; wrap: word-wrap;
+        }
+        Rectangle {
+            vertical-stretch: 1; min-height: 90px;
+            background: Theme.bg; border-radius: 10px;
+            if MusicDirector.summary == "" && !MusicDirector.busy && MusicDirector.status == "" : Text {
+                text: "Попробуйте один из примеров или напишите свой запрос.\nПеред запуском вы увидите порядок треков и отличия от запроса.";
+                color: Theme.muted; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap;
+            }
+            list := ScrollPort {
+                if MusicDirector.notes != "" : VerticalLayout {
+                    padding: 10px;
+                    Text { text: MusicDirector.notes; wrap: word-wrap; color: Theme.muted; font-size: 13px; }
+                }
+                for row[index] in MusicDirector.rows : Rectangle {
+                    height: 57px;
+                    background: mod(index, 2) == 1 ? Theme.panel : transparent;
+                    HorizontalLayout {
+                        padding-left: 12px; padding-right: 12px; spacing: 10px; cross-axis-alignment: center;
+                        Text { text: "\{index + 1}"; width: 28px; color: Theme.dim; font-size: 13px; }
+                        VerticalLayout {
+                            alignment: center; spacing: 4px; horizontal-stretch: 1;
+                            Text {
+                                text: row.artist == "" ? row.title : row.artist + " — " + row.title;
+                                color: Theme.text; font-weight: 600; font-size: 14px; overflow: elide;
+                            }
+                            HorizontalLayout {
+                                spacing: 12px;
+                                Text { text: row.phase; color: Theme.orange; font-size: 12px; overflow: elide; }
+                                Text { text: row.reason; color: Theme.muted; font-size: 12px; horizontal-stretch: 1; overflow: elide; }
+                            }
+                        }
+                        Text { text: row.duration; color: Theme.muted; font-size: 13px; }
+                    }
+                }
+            }
+        }
+    }
+}

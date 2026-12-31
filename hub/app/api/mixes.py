@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, StringConstraints
@@ -44,6 +44,7 @@ class SmoothIn(BaseModel):
     refs: list[RecordingRef | None] = Field(min_length=2, max_length=5000)
     daily: bool = False
     keep_first: bool = False
+    mode: Literal["smooth", "musical", "rising"] = "smooth"
 
 
 @router.get("/api/mixes/rhythm")
@@ -82,7 +83,7 @@ async def smooth_start(body: SmoothIn, request: Request, user: User = Depends(cu
         del plans[uid]
     if (user.id not in plans and len(plans) >= 32) or (user.id in plans and plans[user.id].busy):
         raise HTTPException(429, "Анализ занят. Повторите чуть позже.")
-    plan = smooth.Plan(body.refs, body.daily, body.keep_first)
+    plan = smooth.Plan(body.refs, body.daily, body.keep_first, mode=body.mode)
     plans[user.id] = plan
     return await _advance(request, user.id, plan)
 

@@ -59,9 +59,14 @@ pub(crate) fn bind(ctx: &Context, tools: &ToolsWindow) -> Rc<State> {
     let weak = Rc::downgrade(&state);
     tools.on_modes_set_shuffle(move |value| {
         let Some(s) = weak.upgrade() else { return };
-        let mode = match value { 1 => Shuffle::Ordinary, 2 => Shuffle::Smart, _ => Shuffle::Off };
+        let mode = Shuffle::from_code(value as u64);
+        if s.ctx.queue.borrow().context().starts_with("wave:") && mode.custom() {
+            s.message("Порядком треков в волне управляет Хаб. Выберите другую очередь.");
+            return;
+        }
         if mode == Shuffle::Smart && !s.can_smart() { s.message("Умное перемешивание доступно для плейлистов и понравившихся"); return; }
         s.reset();
+        s.message("");
         s.ctx.queue.borrow_mut().set_shuffle(mode);
         s.refresh();
         s.tick();
@@ -71,7 +76,8 @@ pub(crate) fn bind(ctx: &Context, tools: &ToolsWindow) -> Rc<State> {
         let Some(s) = weak.upgrade() else { return };
         if s.smoothing.get() {
             s.reset();
-            s.message("Анализ отменён. Очередь не изменилась.");
+            s.ctx.queue.borrow_mut().cancel_order();
+            s.message("Анализ отменён. Новый порядок не применён.");
             s.refresh();
         } else {
             s.start_smooth();
@@ -80,7 +86,7 @@ pub(crate) fn bind(ctx: &Context, tools: &ToolsWindow) -> Rc<State> {
     let weak = Rc::downgrade(&state);
     tools.on_modes_enable_smart(move |on| {
         let Some(s) = weak.upgrade() else { return };
-        s.reset();
+        if !s.smoothing.get() { s.reset(); }
         s.ctx.queue.borrow_mut().set_smart_enabled(on);
         s.refresh();
     });
@@ -137,7 +143,7 @@ impl State {
         let Some(tools) = self.tools.upgrade() else { return };
         let q = self.ctx.queue.borrow();
         tools.set_modes_repeat(match q.repeat() { Repeat::Off => 0, Repeat::All => 1, Repeat::One => 2 });
-        tools.set_modes_shuffle(match q.shuffle() { Shuffle::Off => 0, Shuffle::Ordinary => 1, Shuffle::Smart => 2 });
+        tools.set_modes_shuffle(q.requested().unwrap_or(q.shuffle()) as i32);
         tools.set_modes_smart_enabled(q.smart_enabled());
         tools.set_modes_can_smart(self.can_smart());
         tools.set_modes_can_smooth(can_smooth(&q));
@@ -171,13 +177,16 @@ impl State {
 
     fn tick(&self) {
         let instance = self.ctx.queue.borrow().instance();
-        if self.instance.replace(instance) != instance { self.reset(); }
+        if self.instance.replace(instance) != instance {
+            self.reset();
+            self.message("");
+        }
         while let Ok(reply) = self.rx.try_recv() {
             if reply.epoch != self.epoch.get() || reply.instance != instance { continue; }
             match reply.kind {
                 ReplyKind::Smooth { revision, recording, processed } => {
                     if recording != self.ctx.hub.recording_revision.get() {
-                        self.message("Запись изменилась. Запустите плавный микс заново.");
+                        self.message("Версия записи изменилась. Запустите анализ заново.");
                     } else {
                         match self.smooth_response(revision, processed, reply.result) {
                             Err(error) => self.message(&error),
@@ -186,6 +195,7 @@ impl State {
                         }
                     }
                     self.smoothing.set(false);
+                    self.ctx.queue.borrow_mut().cancel_order();
                     self.refresh();
                 }
                 ReplyKind::Plan { start, revision, policy, events } => {
@@ -256,6 +266,10 @@ impl State {
             }
         }
         if self.revision.get() != self.ctx.queue.borrow().revision() { self.refresh(); }
+        if self.ctx.queue.borrow().requested().is_some() {
+            if !self.smoothing.get() { self.start_smooth(); }
+            return;
+        }
         if self.ctx.queue.borrow().shuffle() != Shuffle::Smart { return; }
         if !self.can_smart() { return; }
         if self.session.borrow().is_empty() && !self.busy.get() {
@@ -281,22 +295,48 @@ impl State {
 
     fn start_smooth(&self) {
         let q = self.ctx.queue.borrow();
-        if !can_smooth(&q) { return; }
+        let requested = q.requested();
+        if !can_smooth(&q) {
+            drop(q);
+            self.ctx.queue.borrow_mut().cancel_order();
+            self.message("Для анализа нужно не менее двух следующих треков и не более 5000 записей.");
+            self.refresh();
+            return;
+        }
+        let mode = requested.and_then(Shuffle::analysis).unwrap_or("smooth");
         // A downloaded daily-mix item retains the catalog ref as a fallback after library cleanup.
         // Analyse its known library file unless the listener explicitly picked another version.
         let prefs = self.ctx.hub.recordings.borrow();
-        let refs: Vec<_> = q.items()[q.index().unwrap_or(0)..].iter().map(|item| {
-            if !item.id.is_empty() && !item.listen_ref.starts_with("nd:") && prefs.selected(item).is_none() {
+        let start = q.index().unwrap_or(0);
+        let refs: Vec<_> = q.items()[start..].iter().enumerate().map(|(offset, item)| {
+            if q.shuffle() == Shuffle::Smart && q.index() != Some(start + offset) && q.recommendation(start + offset).is_some() {
+                return None;
+            }
+            if !item.id.is_empty() && !item.listen_ref.starts_with("nd:") &&
+                (requested == Some(Shuffle::Forgotten) || prefs.selected(item).is_none()) {
                 Some(std::borrow::Cow::Owned(format!("nd:{}", item.id)))
             } else {
                 crate::recordings::reference(item)
             }
         }).collect();
-        let body = json!({"refs": refs, "daily": q.context().starts_with("mix:"), "keep_first": q.index().is_some()});
+        let mut body = json!({"refs": refs, "keep_first": q.index().is_some()});
+        if requested != Some(Shuffle::Forgotten) {
+            body["daily"] = json!(requested.is_none() && q.context().starts_with("mix:"));
+            body["mode"] = json!(mode);
+        }
         self.smoothing.set(true);
         if let Some(t) = self.tools.upgrade() { t.set_modes_smoothing(true); }
-        self.message("Анализируем темп, тональность и энергию…");
-        self.smooth_request(q.revision(), 0, "/api/mixes/smooth".into(), Some(body));
+        let path = match requested {
+            Some(Shuffle::Forgotten) => {
+                self.message("Сопоставляем понравившиеся треки с историей прослушивания…");
+                "/api/smart-shuffle/forgotten"
+            }
+            _ => {
+                self.message("Анализируем темп, тональность и энергию…");
+                "/api/mixes/smooth"
+            }
+        };
+        self.smooth_request(q.revision(), 0, path.into(), Some(body));
     }
 
     fn smooth_request(&self, revision: u64, processed: usize, path: String, body: Option<Value>) {
@@ -313,7 +353,9 @@ impl State {
     fn smooth_response(&self, revision: u64, processed: usize, result: Result<Value, String>) -> Result<bool, String> {
         let mut value = result?;
         let q = self.ctx.queue.borrow();
-        if revision != q.revision() { return Err("Очередь изменилась. Запустите плавный микс заново.".into()); }
+        if revision != q.revision() { return Err("Очередь изменилась. Запустите анализ заново.".into()); }
+        let requested = q.requested();
+        let keep_first = usize::from(q.index().is_some());
         let total = q.items().len() - q.index().unwrap_or(0);
         drop(q);
         let invalid = "Хаб вернул некорректный порядок. Очередь не изменена.";
@@ -324,12 +366,37 @@ impl State {
             self.smooth_request(revision, done, format!("/api/mixes/smooth/{}", encode(ticket)), None);
             return Ok(false);
         }
+        if let Some(mode) = requested.and_then(Shuffle::analysis) {
+            if value["mode"].as_str() != Some(mode) {
+                return Err("Хаб не поддерживает этот режим. Обновите Хаб.".into());
+            }
+        }
         let order: Vec<usize> = serde_json::from_value(value["order"].take()).map_err(|_| invalid)?;
-        let features = value["features"].as_array().filter(|f| f.len() == total).ok_or(invalid)?;
-        let known = features.iter().filter(|f| !f.is_null()).count();
-        if known < 2 { return Err("Недостаточно записей с известным ритмом. Очередь не изменена.".into()); }
+        let status = if requested == Some(Shuffle::Forgotten) {
+            let liked = value["liked"].as_u64().filter(|n| *n <= (total - keep_first) as u64).ok_or(invalid)?;
+            if liked == 0 { return Err("Среди следующих треков нет понравившихся. Порядок не изменён.".into()); }
+            format!("Забытое любимое: впереди понравившихся треков — {liked}.")
+        } else {
+            let features = value["features"].as_array().filter(|f| f.len() == total).ok_or(invalid)?;
+            let known = features[keep_first..].iter().filter(|f| !f.is_null()).count();
+            if known < 2 { return Err("Недостаточно записей с известным ритмом. Порядок не изменён.".into()); }
+            let title = match requested {
+                Some(Shuffle::Musical) => "Музыкальное",
+                Some(Shuffle::Rising) => "По нарастающей",
+                _ => "Плавный микс",
+            };
+            let mut message = format!("{title}: учтено {known} из {} следующих треков.", total - keep_first);
+            if requested == Some(Shuffle::Musical) {
+                if value["mood_count"].as_u64().unwrap_or(0) < 2 {
+                    message.push_str(" Без аудиомодели настроение оценивается по ладу и динамике.");
+                } else {
+                    message.push_str(" Учтена оценка настроения аудиомоделью.");
+                }
+            }
+            message
+        };
         if !self.ctx.queue.borrow_mut().apply_smooth_order(revision, &order) { return Err(invalid.into()); }
-        self.message(&format!("Плавный микс: проанализировано {known} из {total}. Исходный список не изменён."));
+        self.message(&status);
         Ok(true)
     }
 
@@ -401,8 +468,8 @@ impl State {
 
 
 fn can_smooth(q: &Queue) -> bool {
-    q.shuffle() == Shuffle::Off && !q.context().starts_with("wave:")
-        && (3..=5000).contains(&(q.items().len() - q.index().unwrap_or(0)))
+    (q.shuffle() == Shuffle::Off || q.requested().is_some()) && !q.context().starts_with("wave:")
+        && (2 + usize::from(q.index().is_some())..=5000).contains(&(q.items().len() - q.index().unwrap_or(0)))
 }
 
 fn encode(value: &str) -> String {

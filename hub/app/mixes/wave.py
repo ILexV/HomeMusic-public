@@ -40,13 +40,13 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.schemas import WavePreferences, WavePreviewIn
+from app.api.schemas import WavePreferences, WavePreviewIn, WaveSteerIn
 from app.catalog.models import CatalogTrack, split_ref
 from app.config import get_settings
 from app.db import session_scope
 from app.jobs.queue import enqueue, notify
 from app.library.owned import ACTIVE_STATUSES
-from app.matching.normalize import fingerprint
+from app.matching.normalize import artist_credits, fingerprint
 from app.mixes import affinity, build, embedder, recent_offers, sources
 from app.mixes.genre_wave import GENRE_TITLES, genre_tracks
 from app.mixes.resolve import catalog_track, library_track
@@ -69,13 +69,17 @@ SKIP_ARTIST_PENALTY = 0.6  # per early skip of the artist in this session
 SOUND_WEIGHT = 1.0  # × (closeness to the session's likes − to its skips)
 QUEUED_BONUS = 0.3  # a track the client has queued already is not swapped for a hair better one
 SESSION_RADIO = "session_radio"
+STEER_RADIO = "steer_radio"
+TRANSITION = 4  # musical steps, not HTTP requests
+SNOOZE = timedelta(hours=1)
 ARTIST_SONGS = "artist_songs"
 GENRE = "genre"
 SECOND_GENRE = "second_genre"
 ARTIST_SONGS_MAX = 60  # the seed artist's library songs put in the pool
 ARTIST_ALBUMS_MAX = 30  # ... read from this many of their albums
-SESSION_WEIGHTS = {"seed": 10.0, SESSION_RADIO: 1.2, ARTIST_SONGS: 1.2, GENRE: 1.0}
+SESSION_WEIGHTS = {"seed": 10.0, SESSION_RADIO: 1.2, STEER_RADIO: 0.7, ARTIST_SONGS: 1.2, GENRE: 1.0}
 TITLES = {"seed": "С чего началась волна", SESSION_RADIO: "Похоже на понравившееся",
+          STEER_RADIO: "Радио выбранного трека",
           ARTIST_SONGS: "Песни исполнителя", GENRE: "Из выбранного жанра"}
 IDLE = timedelta(hours=24)  # a session not asked for this long is over
 KEEP = timedelta(days=7)  # ... and this long: its state is cleared to a summary (`CLEARED_KEYS`), the row stays
@@ -90,6 +94,7 @@ PREFERENCE_PROMPTS = {
     "energy": ("calm, gentle, relaxing music with low energy", "energetic, intense, driving music"),
     "vocals": ("instrumental music without singing or vocals", "music with a singer and prominent vocals"),
 }
+AUDIO_PROMPTS = {**PREFERENCE_PROMPTS, "mood": ("sad melancholic music", "happy uplifting music")}
 
 
 class WaveError(Exception):
@@ -132,6 +137,34 @@ class Played:
     kind: str = "start"  # start/skip/finish (how it ended), like on top
     position_s: float | None = None
     track: dict[str, Any] | None = None  # the catalog track (the radio of a liked one, the download)
+    direction: str | None = None
+
+
+@dataclass
+class _Steering:
+    """A reversible set of constraints and two independent transitions. Never part of the taste journal."""
+
+    only_new: bool = False
+    muted: list[str] = field(default_factory=list)  # normalized primary artists
+    snoozed: dict[str, str] = field(default_factory=dict)  # recording identities -> UTC deadline
+    energy_key: str = ""
+    energy_at: int = 0
+    focus: str = ""
+    focus_at: int = 0
+    anchor: str = ""
+    artist: str = ""
+    direction: str | None = None
+    radio: list[str] = field(default_factory=list)
+    destination: str = ""
+    destination_direction: str | None = None
+    destination_source: str = ""
+
+    def allows(self, c: build.Cand) -> bool:
+        t = c.track
+        if self.snoozed and any(k in self.snoozed for k in (c.key, t.ref, fp_of(c))):
+            return False
+        return not self.muted or not any(artist_key(name) in self.muted
+                                         for name in artist_credits(t.artist, t.title, t.artists))
 
 
 @dataclass
@@ -158,6 +191,7 @@ class State:
     seed_artist: str | None = None  # artist key of a wave by an artist: it plays more often (`SEED_ARTIST_GAP`)
     preferences: dict[str, str] = field(default_factory=lambda: WavePreferences().model_dump())
     preferences_status: str | None = None
+    steering: _Steering = field(default_factory=_Steering)
     preparation: dict[str, int] = field(default_factory=lambda: {"ready": 0, "pending": 0, "unavailable": 0})
     awaiting_seed: str | None = None
     unavailable: set[str] = field(default_factory=set)
@@ -176,7 +210,7 @@ class State:
                 "preferences_status": self.preferences_status, "preparation": self.preparation,
                 "awaiting_seed": self.awaiting_seed, "unavailable": sorted(self.unavailable),
                 "refills_since_play": self.refills_since_play, "more_to_prepare": self.more_to_prepare,
-                "genre_pages": self.genre_pages}
+                "genre_pages": self.genre_pages, "steering": vars(self.steering)}
 
     @classmethod
     def load(cls, d: dict[str, Any]) -> State:
@@ -191,6 +225,7 @@ class State:
                  heard=set(d.get("heard") or []), seed_artist=d.get("seed_artist"),
                  preferences=WavePreferences.model_validate(d.get("preferences") or {}).model_dump(),
                  preferences_status=d.get("preferences_status"),
+                 steering=_Steering(**(d.get("steering") or {})),
                  preparation=d.get("preparation") or {"ready": 0, "pending": 0, "unavailable": 0},
                  awaiting_seed=d.get("awaiting_seed"), unavailable=set(d.get("unavailable") or []),
                  refills_since_play=int(d.get("refills_since_play") or 0),
@@ -643,7 +678,7 @@ def value(c: build.Cand, st: State, vectors: dict[str, list[float]], pos: list[f
 
 
 def _familiar_share(st: State, mode: str) -> float:
-    if mode == "exact":
+    if mode == "exact" or st.steering.only_new:
         return 0.
     preference = st.preferences.get("discovery")
     return {"familiar": build.MODES["favorites"], "new": build.MODES["discover"]}.get(
@@ -686,10 +721,75 @@ def _spread_pick(best: build.Cand, choices: list[build.Cand], out: list[build.Ca
     return max(islice(alternatives, PREPARE_POOL), key=score, default=best)
 
 
+def _transition(st: State, candidates: list[build.Cand], vectors: dict[str, list[float]],
+                queued: set[str]) -> dict[str, list[float]]:
+    """Measure both ends once, then interpolate by actual starts + position in the proposed queue.
+    Reserve and ready-only passes use the same destination, energy scale and musical clock.
+    """
+    s = st.steering
+    if not candidates or not (s.focus or s.energy_key):
+        return {}
+    anchor = vectors.get(s.anchor)
+    if s.focus == "change" and not s.destination:
+        # Prefer another *personal* facet. With no facet model, choose a contrasting
+        # sound among plausible recommendations; without audio, change source/artist.
+        pool = sorted((c for c in candidates if c.key != s.anchor and c.artist != s.artist),
+                      key=lambda c: -c.score)[:VECTORS_TOP]
+        if pool:
+            def contrast(c: build.Cand) -> tuple:
+                vec = vectors.get(c.key)
+                return (bool(c.direction and c.direction != s.direction),
+                        bool(anchor and vec), -build._cos(anchor, vec), c.track.ref not in queued, c.score)
+
+            target = max(pool, key=contrast)
+            s.destination, s.destination_direction, s.destination_source = target.key, target.direction, target.generator
+    end = vectors.get(s.destination)
+    radio = set(s.radio)
+    curves = {}
+    for c in candidates:
+        vec = vectors.get(c.key)
+        start = build._cos(anchor, vec)
+        if s.direction and s.direction == c.direction:
+            start += .4
+        if c.artist == s.artist:
+            start += .35
+        if s.focus == "more":
+            finish = 1.8 * start + (1.4 if c.track.ref in radio else 0.)
+            start = 0.
+        elif s.destination:
+            finish = build._cos(end, vec)
+            if c.direction and c.direction == s.destination_direction:
+                finish += .4
+            if not end or not vec:
+                if c.key == s.destination:
+                    finish += 1.4
+                elif c.generator == s.destination_source:
+                    finish += .4
+        else:
+            start = finish = 0.
+        energy = (c.parts or {}).get("session_preferences", {}).get("energy")
+        if not (start or finish or (energy and "origin" in energy)):
+            continue
+        curve = []
+        for slot in range(1, TRANSITION + 1):
+            mix = min(1., max(0., (st.started - s.focus_at + slot) / TRANSITION))
+            bonus = start + (finish - start) * mix
+            if energy and "origin" in energy:
+                progress = min(1., max(0., (st.started - s.energy_at + slot) / TRANSITION))
+                aim = energy["origin"] + progress * (energy["goal"] - energy["origin"])
+                bonus += PREFERENCE_WEIGHT * (.5 - abs(energy["contrast"] - aim) / energy["span"])
+            curve.append(bonus * (c.parts or {}).get("pause_multiplier", 1.))
+        curves[c.track.ref] = curve
+    if not curves and s.focus:
+        st.preferences_status = "Пока нет данных для смены направления. Сохранили обычный подбор."
+    return curves
+
+
 def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: int = BATCH,
          queued: set[str] = frozenset(), first: build.Cand | None = None,
          values: dict[str, float] | None = None, eligible: set[str] | None = None,
-         known_artist_share: float | None = None, genre_slots: tuple[str, ...] = ()) -> list[build.Cand]:
+         known_artist_share: float | None = None, genre_slots: tuple[str, ...] = (),
+         curves: dict[str, list[float]] | None = None) -> list[build.Cand]:
     """The next `n`: the best by `value` keeping the mode's familiar share, an artist at most once in `ARTIST_GAP`
     tracks (counting the played ones; the artist of a wave by an artist — once in `SEED_ARTIST_GAP`); with nothing else left, the gap gives way (never the same artist twice in a
     row). «Не нравится» set since the candidate came in drops it. `queued` — refs the client has ahead already.
@@ -702,12 +802,19 @@ def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: i
     vals = {id(c): value(c, st, vectors, pos, neg, c.track.ref in queued) for c in pool}
     if values is not None:
         values.update((c.track.ref, vals[id(c)]) for c in pool)
-    ranked = sorted(pool, key=lambda c: -vals[id(c)])
+    base = vals
+    if curves:
+        vals = {}
+    ranked = pool if curves else sorted(pool, key=lambda c: -vals[id(c)])
     share = _familiar_share(st, mode)
     adjust_spread = mode != "exact" and st.preferences.get("diversity", "balanced") != "balanced"
     out: list[build.Cand] = [first] if first is not None else []
     recent = [x.artist for x in st.played]
     while len(out) < n and ranked:
+        if curves and len(out) < TRANSITION:
+            vals.update((id(c), base[id(c)] + (curves[c.track.ref][len(out)] if c.track.ref in curves else 0.))
+                        for c in ranked)
+            ranked.sort(key=lambda c: -vals[id(c)])
         seq = recent + [c.artist for c in out]
         gap = set(seq[-(ARTIST_GAP - 1):])
         seed_gap = set(seq[-(SEED_ARTIST_GAP - 1):])
@@ -735,6 +842,10 @@ def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: i
         out.append(best)
     if share == build.MODES["discover"] and known_artist_share is not None and ranked:
         _tilt_discover(st, out, ranked, recent, vals, queued, first, known_artist_share, genre_slots)
+    if curves and values is not None:
+        for i, c in enumerate(out):
+            if c.track.ref in curves:
+                values[c.track.ref] = base[id(c)] + curves[c.track.ref][min(i, TRANSITION - 1)]
     return out
 
 
@@ -778,15 +889,16 @@ async def _vectors(rt: Runtime, exact_likes: list[TasteTrack] | None = None) -> 
     later)."""
     st = rt.state
     spread = st.preferences.get("diversity", "balanced") != "balanced"
+    steering = [key for key in (st.steering.anchor, st.steering.destination) if key]
     if exact_likes is not None:
         assert rt.profile is not None
         candidates = [*st.out.values(), *st.pool.values()]
-        rt.vectors = await affinity.measure(rt.profile, candidates, exact_likes, [*st.pos, *st.neg])
+        rt.vectors = await affinity.measure(rt.profile, candidates, exact_likes, [*st.pos, *st.neg, *steering])
         await affinity.attach(rt.profile, candidates, rt.vectors, exact_likes, exact=True)
         return rt.vectors
-    if st.taste_model != "v2" and (not embedder.configured() or not (st.pos or st.neg or spread)):
+    if st.taste_model != "v2" and (not embedder.configured() or not (st.pos or st.neg or spread or steering)):
         return rt.vectors
-    anchors = [*st.pos, *st.neg]
+    anchors = [*st.pos, *st.neg, *steering]
     if spread and st.played:
         anchors.append(st.played[-1].key)
     if st.taste_model == "v2":
@@ -882,7 +994,7 @@ def _signal(keys: list[str], key: str) -> None:
 
 def _as_played(c: build.Cand) -> Played:
     return Played(ref=c.track.ref, nd_song_id=c.nd_song_id, key=c.key, artist=c.artist, familiar=c.familiar,
-                  track=c.track.model_dump(mode="json"))
+                  track=c.track.model_dump(mode="json"), direction=c.direction or (c.parts or {}).get("direction"))
 
 
 def _update_v1_signals(st: State, before: _Signals, after: _Signals) -> None:
@@ -1104,6 +1216,7 @@ class Batch:
     preferences: dict[str, str] = field(default_factory=lambda: WavePreferences().model_dump())
     preferences_status: str | None = None
     preparation: dict[str, int] = field(default_factory=lambda: {"ready": 0, "pending": 0, "unavailable": 0})
+    only_new: bool = False
 
 
 async def _artist_songs(nd, artist_id: str, name: str) -> list[CatalogTrack]:
@@ -1328,6 +1441,20 @@ def _excluded(source: WaveSession | None, avoid: list[str]) -> Callable[[build.C
     return lambda c: c.track.ref in refs or c.key in refs or fp_of(c) in heard
 
 
+async def _recent_snoozes(s: AsyncSession, user_id: int) -> dict[str, str]:
+    """The playing song is already heard in this wave. Its one-hour pause must survive a new wave too."""
+    now = utcnow()
+    pauses = await s.scalars(select(WaveSession.state_json[("steering", "snoozed")]).where(
+        WaveSession.user_id == user_id, WaveSession.updated_at >= now - SNOOZE))
+    active: dict[str, str] = {}
+    cutoff = now.isoformat()
+    for row in pauses:
+        for key, until in (row or {}).items():
+            if until > active.get(key, cutoff):
+                active[key] = until
+    return active
+
+
 async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, origin: str | None = None,
                 client: str | None = None, restart_of: str | None = None,
                 request: dict[str, Any] | None = None, preferences: dict[str, str] | None = None,
@@ -1350,6 +1477,7 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
                 # A resolved artist may also have a catalog ID. Keep the original library station.
                 seed = {"nd_artist_id": seed["nd_artist_id"]}
         mode = mode or (await settings_of(s, user.id)).mode
+        snoozed = await _recent_snoozes(s, user.id)
     genre = seed.get("genre") if seed else None
     seed_track, seed_artist = await _seed(seed, user) if seed and genre is None else (None, None)
     async with session_scope() as s:
@@ -1372,7 +1500,7 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
     genre_seed = ({k: seed[k] for k in (GENRE, SECOND_GENRE, "first_percent") if k in seed}
                   if seed and genre is not None else None)
     rt = Runtime(user_id=user.id, mode=mode, genre_seed=genre_seed, profile=profile,
-                 state=State(taste_model=model,
+                 state=State(taste_model=model, steering=_Steering(snoozed=snoozed),
                              genre_pages={g: 0 for g in (GENRE, SECOND_GENRE) if genre_seed and g in genre_seed},
                              preferences=WavePreferences.model_validate(preferences or {}).model_dump()))
     rt.state.seeds_used = [t.key for t in seeds]
@@ -1507,12 +1635,67 @@ async def accept_preview(user: User, sid: str) -> Batch:
         return batch
 
 
+def _steering_target(st: State, command: WaveSteerIn) -> Played | None:
+    if command.action == "new":
+        return None
+    match = _match(st, command.ref, None)
+    if not match:
+        raise WaveError(409, "Этой песни уже нет в волне. Выберите трек ещё раз.")
+    item = match[1]
+    target = _as_played(item) if isinstance(item, build.Cand) else item
+    if not target.track:
+        raise WaveError(409, "Для этой песни не сохранились данные. Выберите другой трек.")
+    return target
+
+
+async def _steer(rt: Runtime, command: WaveSteerIn, target: Played | None) -> None:
+    st = rt.state
+    controls = st.steering
+    action = command.action
+    if action == "new":
+        controls.only_new = command.enabled
+        return
+    assert target and target.track
+    t = CatalogTrack.model_validate(target.track)
+    if action == "not_now":
+        until = (utcnow() + SNOOZE).isoformat()
+        for identity in (t.ref, target.key, fingerprint(t.artist, t.title)):
+            controls.snoozed[identity] = until
+    elif action == "no_artist":
+        primary = artist_key(artist_credits(t.artist, t.title, t.artists)[0])
+        if not primary:
+            raise WaveError(409, "У песни не указан исполнитель.")
+        if primary not in controls.muted:
+            controls.muted.append(primary)
+    elif action in ("energetic", "calm"):
+        controls.energy_key, controls.energy_at = target.key, st.started
+        st.preferences["energy"] = action
+    else:
+        controls.focus, controls.focus_at = action, st.started
+        controls.anchor, controls.artist, controls.direction = target.key, target.artist, target.direction
+        controls.destination = controls.destination_source = ""
+        controls.destination_direction = None
+        controls.radio.clear()
+        if action == "more" and rt.genre_seed is None:
+            # Unlike a genuine like, this never writes to the taste journal, launches a
+            # download, or consumes the later like/finish radio. Don't mix stale radios.
+            try:
+                async with asyncio.timeout(get_settings().wave_wait_s):
+                    results = await build.run_generators({STEER_RADIO: lambda: radio_of(t)})
+            except TimeoutError:
+                return
+            controls.radio = [r.ref for r in results[0].tracks]
+            await absorb(rt, results)
+
+
 async def next_batch(user: User, sid: str, played: list[Any], queued: list[str],
-                     preferences: dict[str, str] | None = None) -> Batch:
+                     preferences: dict[str, str] | None = None, *, steer: WaveSteerIn | None = None) -> Batch:
     rt = await _runtime(sid, user)
     if not rt.state.pool and rt.tasks:  # nothing to pick from yet: the sources still answer (outside the lock)
         await asyncio.wait(set(rt.tasks), timeout=get_settings().wave_wait_s)
     async with rt.lock:
+        st = rt.state
+        target = _steering_target(st, steer) if steer else None
         async with session_scope() as s:
             recorded, events = await record(s, sid, user.id, played)
             # Playback may have arrived through /plays before a preferences-only refresh.
@@ -1525,9 +1708,13 @@ async def next_batch(user: User, sid: str, played: list[Any], queued: list[str],
                 row.next_calls = (row.next_calls or 0) + 1
         await _profile(rt, user)  # Must follow the event transaction, including external state changes.
         await learn(sid, rt, events)
-        st = rt.state
         if preferences is not None:
-            st.preferences = WavePreferences.model_validate(preferences).model_dump()
+            updated = WavePreferences.model_validate(preferences).model_dump()
+            if updated["energy"] != st.preferences["energy"]:
+                st.steering.energy_key = ""
+            st.preferences = updated
+        if steer:
+            await _steer(rt, steer, target)
         # No actual playback between calls: try only a bounded number of new source batches.
         # Repeated empty/all-unavailable results must not keep clients polling forever.
         if rt.genre_seed is None and len(st.pool) < POOL_LOW:
@@ -1535,14 +1722,14 @@ async def next_batch(user: User, sid: str, played: list[Any], queued: list[str],
         tracks = await _hand_out(sid, rt, {q for q in queued if q in st.out})
         pending = bool(rt.tasks) or st.preparation["pending"] > 0 or st.more_to_prepare
     return Batch(sid, title_of(seed_json), rt.mode, seed_json, tracks, pending, recorded,
-                 st.preferences, st.preferences_status, st.preparation)
+                 st.preferences, st.preferences_status, st.preparation, st.steering.only_new)
 
 
 async def audio_contrasts(keys: list[str], axes: list[str]) -> tuple[str, dict[str, dict[str, float]]]:
     """Signed high-minus-low prompt evidence; missing or conflicting models never imply a label."""
     async with embedder.EmbedderClient() as client:
         responses = await asyncio.gather(*(client._post("/text", {
-            "text": text, "keys": keys, "limit": len(keys)}) for axis in axes for text in PREFERENCE_PROMPTS[axis]))
+            "text": text, "keys": keys, "limit": len(keys)}) for axis in axes for text in AUDIO_PROMPTS[axis]))
     if any(not isinstance(r, dict) or not isinstance(r.get("model"), str) or
            not isinstance(r.get("results"), list) for r in responses):
         raise embedder.EmbedderDown("invalid prompt scores")
@@ -1580,23 +1767,38 @@ async def _preferences(rt: Runtime, candidates: list[build.Cand]) -> None:
     if not keys:
         st.preferences_status = "Нет аудиовекторов для оценки энергии и вокала."
         return
+    energy_key = st.steering.energy_key
+    if energy_key and energy_key not in keys:
+        keys.append(energy_key)
     try:
         # MuQ loads lazily (about 9 s on the CPU server); leave headroom within the desktop's 25 s read deadline.
         async with asyncio.timeout(20.0):
             model, contrasts = await audio_contrasts(keys, list(active))
-        complete = set(keys)
+        complete = {c.key for c in best}
         for axis, preference in active.items():
             available = contrasts[axis]
             complete.intersection_update(available)
             sign = 1 if preference in ("energetic", "vocal") else -1
+            ramp = None
+            if axis == "energy" and energy_key:
+                measured = sorted(sign * available[c.key] for c in best if c.key in available)
+                if measured:
+                    origin = sign * available[energy_key] if energy_key in available else measured[len(measured) // 2]
+                    ramp = {"origin": origin, "goal": measured[-1],
+                            "span": max(.05, max(origin, measured[-1]) - min(origin, measured[0]))}
             for c in best:
                 if c.key not in available:
                     continue
                 evidence = c.parts.setdefault("session_preferences", {"model": model, "contribution": 0.0})
                 contrast = sign * available[c.key]
                 evidence[axis] = {"preference": preference, "contrast": contrast}
-                evidence["contribution"] += PREFERENCE_WEIGHT * contrast
-        if len(complete) < len({c.key for c in candidates}):
+                if ramp:
+                    evidence[axis].update(ramp)
+                else:
+                    evidence["contribution"] += PREFERENCE_WEIGHT * contrast
+        if energy_key and energy_key not in contrasts.get("energy", {}):
+            st.preferences_status = "Энергия выбранной песни неизвестна. Ориентируемся на следующие записи с аудиоданными."
+        elif len(complete) < len({c.key for c in candidates}):
             st.preferences_status = "Энергия и вокал учитываются только для треков с доступными аудиовекторами."
     except (embedder.EmbedderDown, TimeoutError, TypeError, ValueError, KeyError) as exc:
         log.info("wave: session audio preferences unavailable: %r", exc)
@@ -1642,9 +1844,20 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
         build.snapshot_profile(c, rt.profile)
         c.parts["pause_multiplier"] = policy.multiplier(c)
         c.parts["preferences"] = dict(st.preferences)
-    await _preferences(rt, candidates)
+    controls = st.steering
+    if controls.snoozed:
+        now = utcnow().isoformat()
+        controls.snoozed = {k: until for k, until in controls.snoozed.items() if until > now}
     eligible = {c.track.ref for c in candidates if not policy.blocked(c) and not build.disliked_candidate(c, rt.profile)
-                and not (rt.blocked and rt.blocked(c))}
+                and not (rt.blocked and rt.blocked(c)) and controls.allows(c)}
+    if controls.only_new and likes is None:
+        eligible.intersection_update(await affinity.unplayed(rt.profile, candidates, await affinity.exact_likes(rt.profile)))
+    if controls.only_new or controls.snoozed or controls.muted:
+        # An explicit track seed is a deliberate request, not an automatic re-offer.
+        if first:
+            eligible.add(first.track.ref)
+        if not rt.genre_seed and len(st.pool) >= POOL_LOW and len(eligible) < POOL_LOW:
+            _refill(sid, rt)
     if likes is not None:
         unheard = await affinity.unplayed(rt.profile, candidates, likes)
         eligible.intersection_update(c.track.ref for c in candidates if c.likeness is not None and c.track.ref in unheard)
@@ -1654,8 +1867,11 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
         for ref in list(st.pool):
             if ref not in eligible:
                 del st.pool[ref]
-        if not eligible:
-            st.preferences_status = "Пока нет новых песен с подтверждённым сходством звучания"
+    selectable = candidates if len(eligible) == len(candidates) else [c for c in candidates if c.track.ref in eligible]
+    await _preferences(rt, selectable)
+    if likes is not None and not eligible:
+        st.preferences_status = "Пока нет новых песен с подтверждённым сходством звучания"
+    curves = _transition(st, selectable, vectors, queued)
     values: dict[str, float] = {}
     share = (await recommendations.discovery_share(rt.user_id)
              if _familiar_share(st, rt.mode) == build.MODES["discover"] else None)
@@ -1665,7 +1881,7 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
     # recordings from the other genre to fill a batch if the preferred audio fails.
     reserve_slots = slots + tuple(SECOND_GENRE if slot == GENRE else GENRE for slot in slots)
     reserve = pick(st, rt.profile, rt.mode, vectors, n=PREPARE_POOL, queued=queued, first=first,
-                   values=values, eligible=eligible, genre_slots=reserve_slots)
+                   values=values, eligible=eligible, genre_slots=reserve_slots, curves=curves)
     st.more_to_prepare = len(reserve) == PREPARE_POOL and len(eligible) > len(reserve)
     refs = {c.track.ref: f"nd:{c.nd_song_id}" if c.nd_song_id else c.track.ref for c in reserve}
     expected = {refs[c.track.ref]: c.track.duration_s for c in reserve}
@@ -1688,13 +1904,15 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
         raise WaveError(409, "Полная запись начального трека недоступна; другой трек не подставлен")
     tracks = ([] if first is not None and first.track.ref not in ready else
               pick(st, rt.profile, rt.mode, vectors, queued=queued, first=first, values=values, eligible=ready,
-                   known_artist_share=share, genre_slots=slots))
+                   known_artist_share=share, genre_slots=slots, curves=curves))
     if tracks and first is not None:
         st.awaiting_seed = None
     for ref in list(st.out):
         st.pool[ref] = st.out.pop(ref)
-    for c in tracks:
+    for index, c in enumerate(tracks):
         c.parts["selection_value"] = values.get(c.track.ref)
+        if c.track.ref in curves:
+            c.parts["steering"] = {"focus": controls.focus, "bonus": curves[c.track.ref][min(index, TRANSITION - 1)]}
         c.parts["known_artist_share"] = share
         c.explanation = recommendations.explain_candidate(c)
         if c.gens.get("seed") == 0:
@@ -1705,8 +1923,14 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
             feature = evidence.get(axis)
             if feature and feature["contrast"] > 0:
                 c.explanation.append(f"По аудиомодели ближе к выбранному {names[feature['preference']]} звучанию")
+        if controls.focus == "more" and c.track.ref in controls.radio:
+            c.explanation.append("Из радио выбранной песни по команде «Больше такого»")
+        if controls.focus == "change" and controls.destination_direction and c.direction == controls.destination_direction:
+            c.explanation.append("Переход к другому направлению вашего вкуса")
         discovery = st.preferences["discovery"]
-        if discovery == "familiar" and c.familiar:
+        if controls.only_new:
+            c.explanation.append("В этой волне включено «Только новое»")
+        elif discovery == "familiar" and c.familiar:
             c.explanation.append("В этой волне увеличена доля знакомой музыки")
         elif discovery == "new" and not c.familiar:
             c.explanation.append("В этой волне увеличена доля незнакомой музыки")

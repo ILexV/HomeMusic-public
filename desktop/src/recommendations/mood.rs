@@ -25,7 +25,7 @@ pub(super) struct Editor {
 }
 
 impl Editor {
-    fn matches(&self, wave: &hub::WaveLive, instance: u64) -> bool {
+    pub(super) fn matches(&self, wave: &hub::WaveLive, instance: u64) -> bool {
         self.session == wave.id && (!wave.on() || self.instance == instance)
     }
 
@@ -102,6 +102,7 @@ impl State {
         if editor.attach(&wave, instance) {
             wave.retuning = false;
             drop(wave);
+            self.reset_steering();
             self.load_wave();
             return;
         }
@@ -116,17 +117,24 @@ impl State {
             None => return,
         };
         self.policy_refresh.set(None);
+        self.request_wave(&q, &mut wave, Some(preferences), None);
+    }
+
+    pub(super) fn request_wave(&self, q: &crate::queue::Queue, wave: &mut hub::WaveLive,
+                               preferences: Option<Value>, command: Option<(&'static str, Value)>) {
         let session = wave.id.clone();
         wave.asking = true;
         wave.retuning = false;
         let played = std::mem::take(&mut wave.pending);
-        drop(wave);
         let queued: Vec<_> = q.items().iter().enumerate().skip(q.index().map_or(0, |i| i + 1))
             .filter(|(i, item)| q.row_source(*i).is_none() && !item.listen_ref.is_empty())
             .take(50).map(|(_, item)| item.listen_ref.as_str()).collect();
-        let body = json!({"played": &played, "queued": queued, "preferences": preferences});
+        let mut body = json!({"played": &played, "queued": queued});
+        if let Some(preferences) = preferences { body["preferences"] = preferences; }
+        let steering = command.map(|(action, value)| { body["steer"] = value; action });
         let path = format!("/api/wave/{}/next", hub::encode(&session));
-        self.request(Job::Wave { session, instance, current: q.current_token(), played }, "POST", path, Some(body));
+        let job = Job::Wave { session, instance: q.instance(), current: q.current_token(), played, steering };
+        self.request(job, "POST", path, Some(body));
     }
 }
 

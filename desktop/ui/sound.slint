@@ -4,6 +4,10 @@ import { Theme, EqSlider, ScrollPort } from "theme.slint";
 export global SoundProfiles {
     in property <int> profile;
     in property <bool> automatic;
+    in property <bool> volume-memory;
+    in property <bool> headphone-pause;
+    callback remember-volume(bool);
+    callback pause-headphones(bool);
     in property <string> output;
     in property <bool> assigned;
     in property <bool> eq-on;
@@ -99,6 +103,14 @@ export component SoundPanel inherits Rectangle {
                         toggled => { SoundProfiles.switch-auto(self.checked); }
                     }
                     if SoundProfiles.assigned : Button { text: "Убрать привязку"; clicked => { SoundProfiles.forget(); } }
+                }
+                CheckBox {
+                    text: "Запоминать громкость для каждого выхода"; checked: SoundProfiles.volume-memory;
+                    toggled => { SoundProfiles.remember-volume(self.checked); }
+                }
+                CheckBox {
+                    text: "Ставить на паузу при отключении наушников"; checked: SoundProfiles.headphone-pause;
+                    toggled => { SoundProfiles.pause-headphones(self.checked); }
                 }
                 if SoundProfiles.automatic : Text {
                     text: "Выбор профиля запоминается для распознанного выхода. Если выход неизвестен, профиль не меняется.";

@@ -186,6 +186,9 @@ async def test_audition_is_not_a_listen_and_report_removes_preference(env, monke
     assert (await client.get("/api/recording-feedback/current", params={"ref": file})).status_code == 404
     assert (await client.get("/api/listen/stream", params={"ref": ref, "audition": True})).status_code == 422
     assert (await client.put("/api/recordings", json={"ref": ref, "file_ref": file})).status_code == 200
+    assert (await client.get("/api/listen/stream", params={"ref": ref, "sample": True})).content == AUDIO
+    assert not listened
+    assert (await client.get("/api/recording-feedback/current", params={"ref": ref})).status_code == 404
     assert (await client.get("/api/listen/stream", params={"ref": ref})).content == AUDIO
     assert listened == [ref]
     current = (await client.get("/api/recording-feedback/current", params={"ref": ref})).json()
@@ -926,16 +929,18 @@ async def test_file_without_http_audio_plays_from_a_local_copy(env, tmp_path):
     assert len(list((env["music"] / "staging" / listen.LOCAL_DIR).glob("*/*.mp3"))) == 1
 
 
-def test_local_copies_are_pruned(tmp_path, monkeypatch):
+def test_local_copies_are_pruned(hub_env, monkeypatch):
     import os
     import time
 
     from app import listen
 
     now = time.time()
+    cache = hub_env / "staging" / listen.LOCAL_DIR
+    cache.mkdir(parents=True)
 
     def copy(name: str, age_s: float, size: int = 10) -> None:
-        d = tmp_path / name
+        d = cache / listen._local_name(name)
         d.mkdir()
         f = d / "a.m4a"
         f.write_bytes(b"x" * size)
@@ -948,8 +953,10 @@ def test_local_copies_are_pruned(tmp_path, monkeypatch):
     copy("c", 2)
     copy("d", 1)
     monkeypatch.setattr(listen, "LOCAL_MAX_BYTES", 25)  # room for two copies
-    listen.prune_local(tmp_path, {"busy"}, now)
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["busy", "c", "d"]
+    listen.prune_local(cache, {listen._local_name("busy")}, now)
+    assert {p.name for p in cache.iterdir()} == {
+        listen._local_name(name) for name in ("busy", "c", "d")
+    }
 
 
 async def test_file_listened_to_is_downloaded_by_its_ref(env):

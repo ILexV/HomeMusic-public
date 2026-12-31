@@ -116,10 +116,10 @@ def _wave_layer(h: launches.History, wave_id: str | None) -> str | None:
 
 
 async def build(s: AsyncSession, user: User, *, model: str | None, basis: str, mix_id: int | None,
-                wave_id: str | None, limit: int, now: datetime) -> dict[str, Any]:
+                wave_id: str | None, limit: int, now: datetime, profile_only: bool = False) -> dict[str, Any]:
     p = await admin_profile(s, user.id, model=model, now=now)
-    h = await launches.load(s, user.id, now)
-    info, sid = _mix_layer(h, mix_id), _wave_layer(h, wave_id)
+    h = None if profile_only else await launches.load(s, user.id, now)
+    info, sid = (_mix_layer(h, mix_id), _wave_layer(h, wave_id)) if h else (None, None)
     out: dict[str, Any] = {"available": False, "reason": None, "space_id": None, "basis": basis, "explained": [],
                            "facets": [], "points": [], "missing": [], "truncated": False,
                            "mix_id": info.mix.id if info else None, "wave_id": sid, "layout_note": LAYOUT_NOTE}
@@ -130,6 +130,9 @@ async def build(s: AsyncSession, user: User, *, model: str | None, basis: str, m
         return {**out, "reason": f"embedder_{state}" if isinstance(state, str) else "embedder_down"}
 
     chosen, truncated = _profile_keys(p, limit)
+    if profile_only:
+        # The personal scatter plot is bounded even for profiles with thousands of explicit dislikes.
+        chosen = chosen[:limit]
     seeds = {t.key for t in p.seeds(min(8, max(0, get_settings().cfg.mixes.seeds)))}
     have = {t.key for t in chosen}
     chosen += [t for k, t in p.tracks.items() if k in seeds and k not in have]
@@ -147,7 +150,7 @@ async def build(s: AsyncSession, user: User, *, model: str | None, basis: str, m
 
     for t in chosen:
         add(t.key, "profile")
-    if info:
+    if info and h:
         ls = [x for x in h.launches if x.mix_id == info.mix.id]
         attempts, marks = [a for x in ls for a in x.attempts], [m for x in ls for m in x.marks]
         for i in info.items:
@@ -155,8 +158,8 @@ async def build(s: AsyncSession, user: User, *, model: str | None, basis: str, m
                 add(f"nd:{i.nd_song_id}" if i.nd_song_id else i.ref or "", "mix", generator=i.generator,
                           mix_position=i.position, familiar=i.familiar,
                           mix_outcome=launches.outcome(attempts, marks, h.aliases.of(i.ref, i.nd_song_id)))
-    wave_items = h.wave_items.get(sid or "", [])
-    if sid:
+    wave_items = h.wave_items.get(sid or "", []) if h else []
+    if sid and h:
         launch = next((x for x in h.launches if x.wave_id == sid), None)
         for w in wave_items:
             add(w.key, "wave", wave_position=w.position, familiar=w.familiar, generator=w.generator,
@@ -180,7 +183,7 @@ async def build(s: AsyncSession, user: User, *, model: str | None, basis: str, m
             known[(r, n)] = (t.artist, t.title)
     for w in wave_items:
         known.setdefault((w.ref, w.nd_song_id), (w.artist, w.title))
-    name_of = await names.resolve(s, pairs, known)
+    name_of = await names.resolve(s, pairs, known, user_id=user.id if profile_only else None)
     order = [f.id for f in p.geometry.facets]
     members = facet_index(found)
 

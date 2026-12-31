@@ -1,0 +1,415 @@
+import { Button } from "std-widgets.slint";
+import { Theme, ScrollPort } from "theme.slint";
+
+export struct StatRow { title: string, detail: string, value: string, ratio: float, tone: int }
+export struct StatDay { number: int, caption: string, intensity: float }
+export struct StatPoint { x: float, y: float, fx: float, fy: float, group: int, liked: bool, caption: string }
+
+export global ListeningStats {
+    in-out property <int> period: 2;
+    in-out property <int> period-offset;
+    in property <bool> busy;
+    in property <string> status;
+    in property <[string]> times;
+    in property <string> range-label;
+    in property <string> summary;
+    in property <string> calendar-summary;
+    in property <string> comparison;
+    in property <int> weekday;
+    in property <int> peak-day;
+    in property <bool> earlier;
+    in property <[StatDay]> days;
+    in property <[StatRow]> artists;
+    in property <[StatRow]> tracks;
+    in property <[StatRow]> skipped;
+    in property <[StatRow]> changes;
+    in property <[StatRow]> discoveries;
+    in property <[StatRow]> adopted;
+    in property <string> new-count;
+    in property <string> adopted-count;
+    in property <[StatRow]> stories;
+    in property <bool> map-busy;
+    in property <string> map-status;
+    in property <string> map-summary;
+    in property <[StatRow]> groups;
+    in property <[StatPoint]> points;
+    callback refresh();
+    callback refresh-map();
+    out property <[color]> inks: [Theme.orange, #51bea9, #ae8bff, #ef7298, #589dee, #d9b452, #71c75f];
+}
+
+component Choice inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> selected;
+    in property <bool> enabled: true;
+    in property <bool> tile;
+    in property <int> group: -1;
+    callback clicked();
+    height: root.tile ? 70px : 32px;
+    min-width: 0px; horizontal-stretch: 1;
+    border-radius: root.tile ? 12px : 8px;
+    border-width: key.has-focus || (root.tile && root.selected) ? 1px : 0px;
+    border-color: key.has-focus ? Theme.text : Theme.orange.with-alpha(65%);
+    opacity: root.enabled ? 1 : 0.55;
+    background: root.selected ? @linear-gradient(125deg, Theme.orange.mix(Theme.panel, 24%), Theme.orange.mix(Theme.raised, 8%)) :
+        touch.has-hover ? Theme.raised : root.tile ? Theme.panel : transparent;
+    accessible-role: button;
+    accessible-label: root.label + " " + root.value;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    if root.tile : VerticalLayout {
+        alignment: center; padding-left: 14px; padding-right: 6px; spacing: 4px;
+        Text { text: root.label; font-size: 12px; color: Theme.muted; overflow: elide; }
+        Text { text: root.value; font-size: 20px; font-weight: 700; color: Theme.text; overflow: elide; }
+    }
+    if !root.tile : HorizontalLayout {
+        padding-left: 6px; padding-right: 6px; spacing: 7px; cross-axis-alignment: center;
+        if root.group >= 0 : Rectangle { width: 10px; height: 10px; border-radius: 5px; background: ListeningStats.inks[mod(root.group, ListeningStats.inks.length)]; }
+        Text {
+            text: root.label; color: root.selected || touch.has-hover ? Theme.text : Theme.muted;
+            font-size: 13px; font-weight: root.selected ? 700 : 500; horizontal-stretch: 1; min-width: 0px;
+            horizontal-alignment: root.group >= 0 ? left : center; overflow: elide;
+        }
+        if root.value != "" : Text { text: root.value; font-size: 12px; color: Theme.muted; }
+    }
+    key := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " { if !e.repeat { root.clicked(); } return accept; }
+            return reject;
+        }
+    }
+    touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
+    if root.group >= 0 : Rectangle { Tooltip { text: @markdown("\{root.label}"); } }
+}
+
+component Hint inherits Text {
+    color: Theme.muted; font-size: 13px; vertical-alignment: center;
+    horizontal-alignment: center; wrap: word-wrap;
+}
+
+component Ranking inherits Rectangle {
+    in property <[StatRow]> rows;
+    in property <string> heading;
+    in property <string> empty: "За этот период нет прослушиваний";
+    background: Theme.panel; border-radius: 12px; min-width: 0px; horizontal-stretch: 1;
+    changed rows => { list.scroll-y = 0px; }
+    VerticalLayout {
+        padding: 12px; spacing: 6px;
+        Text { text: root.heading; color: Theme.text; font-size: 15px; font-weight: 600; height: 24px; overflow: elide; }
+        Rectangle {
+            vertical-stretch: 1;
+            if root.rows.length == 0 : Hint { text: root.empty; }
+            list := ScrollPort {
+                for item[index] in root.rows : entry := Rectangle {
+                    height: 54px;
+                    private property <color> accent: item.tone == 1 ? #44b69e : item.tone == 2 ? #eb7895 : Theme.orange;
+                    HorizontalLayout {
+                        padding-right: 5px; spacing: 10px; cross-axis-alignment: center;
+                        Rectangle {
+                            width: 30px; height: 30px; border-radius: 9px;
+                            background: index < 3 ? entry.accent.with-alpha(14%) : Theme.raised;
+                            Text { text: index + 1; horizontal-alignment: center; vertical-alignment: center; font-size: 13px; color: Theme.text; }
+                        }
+                        VerticalLayout {
+                            min-width: 0px; horizontal-stretch: 1; spacing: 2px; alignment: center;
+                            Text { text: item.title; color: Theme.text; font-size: 14px; font-weight: 600; overflow: elide; }
+                            if item.detail != "" : Text { text: item.detail; color: Theme.muted; font-size: 12px; overflow: elide; }
+                        }
+                        Text { text: item.value; color: Theme.text; font-size: 13px; font-weight: 600; }
+                    }
+                    Rectangle { x: 40px; y: parent.height - 2px; height: 2px; width: (parent.width - 45px) * item.ratio; background: parent.accent.with-alpha(65%); }
+                    Tooltip { text: @markdown("\{item.title} · \{item.detail} · \{item.value}"); }
+                }
+            }
+        }
+    }
+}
+
+component Taste inherits Rectangle {
+    private property <int> section;
+    VerticalLayout {
+        spacing: 8px;
+        HorizontalLayout {
+            height: 32px; spacing: 4px;
+            for name[i] in ["Динамика", "Открытия · " + ListeningStats.new-count, "Пропуски", "Прижились · " + ListeningStats.adopted-count] : Choice {
+                label: name; selected: i == root.section; clicked => { root.section = i; }
+            }
+        }
+        Hint {
+            text: root.section == 0 ? ListeningStats.comparison : root.section == 1 ?
+                "Этих исполнителей вы впервые услышали в выбранный период. Учитывается сохранённая история Хаба." :
+                root.section == 2 ? "Ранние и поздние пропуски, без ошибок воспроизведения. Период определяется по началу трека." :
+                "Открытия из микса, волны и умного перемешивания, которым вы поставили лайк или которые затем выбрали вручную хотя бы дважды.";
+        }
+        Ranking {
+            vertical-stretch: 1;
+            heading: root.section == 0 ? "Как менялся вкус" : root.section == 1 ? "Новые исполнители" :
+                root.section == 2 ? "Чаще всего пропускали" : "Понравившиеся рекомендации";
+            rows: root.section == 0 ? ListeningStats.changes : root.section == 1 ? ListeningStats.discoveries :
+                root.section == 2 ? ListeningStats.skipped : ListeningStats.adopted;
+            empty: root.section == 0 ? "Нет изменений или недостаточно данных за один из периодов" :
+                root.section == 1 ? "Новых исполнителей пока нет" : root.section == 2 ? "Пропусков не было" :
+                "Пока нет открытий, к которым вы вернулись";
+        }
+    }
+}
+
+component Calendar inherits Rectangle {
+    private property <bool> yearly: ListeningStats.period == 3;
+    private property <int> chosen: ListeningStats.peak-day;
+    private property <int> weeks: ceil((ListeningStats.weekday + ListeningStats.days.length) / 7);
+    private property <string> caption: ListeningStats.days[root.chosen].caption;
+    background: Theme.panel; border-radius: 12px;
+    border-color: Theme.orange; border-width: keys.has-focus ? 1px : 0px;
+    accessible-role: text; accessible-label: ListeningStats.calendar-summary + ". " + root.caption;
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.LeftArrow || e.text == Key.RightArrow || e.text == Key.UpArrow || e.text == Key.DownArrow {
+                let step = e.text == Key.LeftArrow || e.text == Key.RightArrow ? (root.yearly ? 7 : 1) : (root.yearly ? 1 : 7);
+                root.chosen = clamp(root.chosen + (e.text == Key.UpArrow || e.text == Key.LeftArrow ? -step : step), 0, ListeningStats.days.length - 1);
+                return accept;
+            }
+            return reject;
+        }
+    }
+    VerticalLayout {
+        padding: 14px; spacing: 8px;
+        Text { text: ListeningStats.calendar-summary; color: Theme.text; font-size: 16px; font-weight: 600; horizontal-alignment: center; }
+        grid := Rectangle {
+            vertical-stretch: 1;
+            private property <length> stride-x: root.yearly ? (self.width - 32px) / 54 : self.width / 7;
+            private property <length> stride-y: (self.height - 24px) / (root.yearly ? 7 : max(1, root.weeks));
+            for name[i] in ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"] : Text {
+                x: root.yearly ? 0px : i * grid.stride-x;
+                y: root.yearly ? 24px + i * grid.stride-y : 0px;
+                width: root.yearly ? 28px : grid.stride-x; height: root.yearly ? grid.stride-y : 22px;
+                text: name; color: Theme.muted; font-size: 12px; vertical-alignment: center; horizontal-alignment: center;
+            }
+            if root.yearly : Rectangle {
+                height: 22px;
+                for month[m] in ["Янв", "Фев", "Мар", "Апр", "Май", "Июн", "Июл", "Авг", "Сен", "Окт", "Ноя", "Дек"] : Text {
+                    x: 32px + m * 4.36 * grid.stride-x; text: month; font-size: 11px; color: Theme.muted;
+                }
+            }
+            for day[i] in ListeningStats.days : Rectangle {
+                private property <int> pos: i + ListeningStats.weekday;
+                x: (root.yearly ? 32px + floor(self.pos / 7) * grid.stride-x : mod(self.pos, 7) * grid.stride-x) + 1px;
+                y: 25px + (root.yearly ? mod(self.pos, 7) : floor(self.pos / 7)) * grid.stride-y;
+                width: grid.stride-x - 2px; height: grid.stride-y - 2px;
+                border-radius: min(6px, self.width / 4);
+                background: day.intensity == 0 ? Theme.raised : Theme.orange.mix(Theme.raised, 0.18 + day.intensity * 0.82);
+                border-color: Theme.text; border-width: root.chosen == i ? 2px : 0px;
+                if !root.yearly : Text {
+                    text: day.number; font-size: 13px; font-weight: 600;
+                    color: day.intensity > 0.55 ? Theme.on-accent : Theme.text;
+                    horizontal-alignment: center; vertical-alignment: center;
+                }
+                TouchArea {
+                    mouse-cursor: pointer;
+                    moved => { root.chosen = i; }
+                    clicked => { root.chosen = i; keys.focus(); }
+                }
+            }
+        }
+        Text { text: root.caption; color: Theme.text; font-size: 14px; horizontal-alignment: center; }
+        Hint { text: "Ярче — больше времени с музыкой. Выберите день мышью или стрелками."; }
+    }
+}
+
+component Recap inherits Rectangle {
+    private property <int> slide;
+    private property <StatRow> story: ListeningStats.stories.length > 0 ? ListeningStats.stories[root.slide] : { title: "", detail: "", value: "", ratio: 0, tone: 0 };
+    private property <color> accent: ListeningStats.inks[mod(root.slide, ListeningStats.inks.length)];
+    if ListeningStats.stories.length == 0 : Hint { text: "Для итогов этого периода пока нет прослушиваний"; }
+    if ListeningStats.stories.length > 0 : VerticalLayout {
+        spacing: 10px;
+        hero := Rectangle {
+            vertical-stretch: 1; border-radius: 18px; clip: true;
+            background: @linear-gradient(120deg, #121324, root.accent.mix(#1e182e, 25%) 55%, root.accent.mix(#181226, 60%));
+            for i in 18 : Rectangle {
+                x: hero.width * 0.84 - self.width / 2 + 12px * sin(i * 20deg);
+                y: hero.height * 0.5 - self.height / 2 + 12px * cos(i * 20deg);
+                width: (0.21 + 0.068 * i) * hero.height; height: self.width; border-radius: self.width / 2;
+                border-width: 2px; border-color: root.accent.mix(white, 75%).with-alpha(47%);
+            }
+            VerticalLayout {
+                x: 0px; y: 0px; width: 100%; height: 100%;
+                padding: 30px; padding-right: parent.width * 0.24; spacing: 12px; alignment: center;
+                Text { text: root.story.value; color: #fff; font-size: 17px; font-weight: 600; overflow: elide; }
+                Text {
+                    text: root.story.title; font-weight: 800; font-size: 38px; color: white;
+                    wrap: word-wrap; overflow: elide; max-height: 142px;
+                    Tooltip { text: @markdown("\{root.story.title}"); }
+                }
+                Text { text: root.story.detail; color: #f2eefb; font-size: 15px; overflow: elide; }
+            }
+            HorizontalLayout {
+                x: 22px; y: 14px; width: parent.width - 44px; height: 3px; spacing: 5px;
+                for item[i] in ListeningStats.stories : Rectangle { background: i <= root.slide ? #fff : #ffffff47; border-radius: 2px; horizontal-stretch: 1; }
+            }
+        }
+        HorizontalLayout {
+            alignment: center; spacing: 18px;
+            Button { text: "Назад"; enabled: root.slide > 0; clicked => { root.slide -= 1; } }
+            Hint { text: "\{root.slide + 1} из \{ListeningStats.stories.length}"; }
+            Button {
+                text: root.slide + 1 == ListeningStats.stories.length ? "Сначала" : "Дальше";
+                clicked => { root.slide = mod(root.slide + 1, ListeningStats.stories.length); }
+            }
+        }
+    }
+}
+
+component SoundMap inherits Rectangle {
+    private property <bool> facets;
+    private property <int> group: -1;
+    private property <int> selected;
+    private property <string> caption: ListeningStats.points[root.selected].caption;
+    HorizontalLayout {
+        spacing: 12px;
+        plot := Rectangle {
+            horizontal-stretch: 1; min-width: 0px; border-radius: 12px;
+            border-width: keys.has-focus ? 1px : 0px; border-color: Theme.orange;
+            background: @linear-gradient(130deg, Theme.panel, Theme.raised);
+            accessible-role: text; accessible-label: root.caption;
+            private property <length> span: min(self.width - 36px, self.height - 76px);
+            keys := FocusScope {
+                key-pressed(e) => {
+                    if e.text == Key.LeftArrow || e.text == Key.RightArrow {
+                        root.group = -1;
+                        root.selected = mod(root.selected + ListeningStats.points.length + (e.text == Key.LeftArrow ? -1 : 1), ListeningStats.points.length);
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+            for ring in 4 : Rectangle {
+                width: plot.span * (ring + 1) / 4; height: self.width; border-radius: self.width / 2;
+                x: (plot.width - self.width) / 2; y: (plot.height - 40px - self.height) / 2;
+                border-width: 1px; border-color: Theme.text.with-alpha(8%);
+            }
+            for p[i] in ListeningStats.points : Rectangle {
+                private property <bool> match: root.group < 0 || root.group == p.group;
+                private property <bool> active: self.match && root.selected == i;
+                x: (plot.width - self.width) / 2 + ((root.facets ? p.fx : p.x) - 0.5) * plot.span;
+                y: (plot.height - 40px - self.height) / 2 + ((root.facets ? p.fy : p.y) - 0.5) * plot.span;
+                animate x, y { duration: 250ms * Theme.motion; easing: ease-out; }
+                width: self.active ? 15px : p.liked ? 10px : 7px; height: self.width;
+                border-radius: self.width / 2; border-width: self.active ? 2px : p.liked ? 1px : 0px;
+                border-color: Theme.text; background: p.group < 0 ? Theme.dim : ListeningStats.inks[mod(p.group, ListeningStats.inks.length)];
+                opacity: self.match ? 1 : 0.09;
+                TouchArea {
+                    enabled: parent.match; mouse-cursor: pointer;
+                    moved => { root.selected = i; }
+                    clicked => { root.selected = i; keys.focus(); }
+                }
+            }
+            Rectangle {
+                y: parent.height - 43px; height: 43px; background: Theme.panel; border-radius: 10px;
+                Text {
+                    x: 12px; width: parent.width - 24px; text: root.group < 0 || root.group == ListeningStats.points[root.selected].group ? root.caption : "Выберите точку на карте";
+                    color: Theme.text; horizontal-alignment: center; vertical-alignment: center; overflow: elide; font-size: 14px;
+                }
+                Tooltip { text: @markdown("\{root.caption}"); }
+            }
+        }
+        VerticalLayout {
+            width: 300px; spacing: 10px;
+            HorizontalLayout {
+                height: 32px;
+                Choice { label: "По звучанию"; selected: !root.facets; clicked => { root.facets = false; } }
+                Choice { label: "По группам"; selected: root.facets; enabled: ListeningStats.groups.length > 0; clicked => { root.facets = true; } }
+            }
+            Text {
+                text: root.facets ? "Треки притягиваются к группам вашего вкуса по сходству звука." :
+                    "Проекция звучания вашего профиля. Цвет — группа близких треков, обводка — лайк.";
+                color: Theme.muted; font-size: 13px; wrap: word-wrap;
+            }
+            Text { text: ListeningStats.map-summary; color: Theme.text; font-size: 12px; wrap: word-wrap; }
+            Rectangle {
+                vertical-stretch: 1;
+                ScrollPort {
+                    Choice { label: "Весь профиль"; selected: root.group == -1; clicked => { root.group = -1; } }
+                    for item[i] in ListeningStats.groups : Choice {
+                        label: item.title; value: item.value; group: i; selected: root.group == i;
+                        clicked => { root.group = root.group == i ? -1 : i; }
+                    }
+                }
+            }
+            Hint { text: "Наведите курсор на точку или листайте треки стрелками влево и вправо."; }
+        }
+    }
+}
+
+export component StatisticsPanel inherits Rectangle {
+    private property <int> page;
+    private property <bool> map-page: root.page == 4;
+    private property <bool> loading: root.map-page ? ListeningStats.map-busy : ListeningStats.busy;
+    private property <string> message: root.loading ? (root.map-page ? "Строим карту звучания…" : "Собираем статистику…") :
+        root.map-page ? ListeningStats.map-status : ListeningStats.status;
+    init => { ListeningStats.refresh(); }
+    function load(period: int, offset: int) {
+        ListeningStats.period = period;
+        ListeningStats.period-offset = offset;
+        ListeningStats.refresh();
+    }
+    VerticalLayout {
+        spacing: 10px;
+        HorizontalLayout {
+            height: 34px; spacing: 5px;
+            for title[i] in ["Обзор", "Календарь", "Вкус", "Итоги", "Карта звука"] : Choice {
+                label: title; selected: root.page == i; enabled: i != 3 || !ListeningStats.busy || ListeningStats.period >= 2;
+                clicked => {
+                    root.page = i;
+                    if i == 3 && ListeningStats.period < 2 { root.load(2, 0); }
+                    if i == 4 && ListeningStats.points.length == 0 { ListeningStats.refresh-map(); }
+                }
+            }
+            Button {
+                text: "Обновить"; enabled: !root.loading;
+                clicked => { if root.map-page { ListeningStats.refresh-map(); } else { ListeningStats.refresh(); } }
+            }
+        }
+        if !root.map-page : HorizontalLayout {
+            height: 70px; spacing: 9px;
+            for shortcut[i] in ["Сегодня", "Эта неделя", "Этот месяц", "Этот год"] : Choice {
+                tile: true; label: shortcut; value: i < ListeningStats.times.length ? ListeningStats.times[i] : "—";
+                selected: i == ListeningStats.period && ListeningStats.period-offset == 0;
+                enabled: !ListeningStats.busy;
+                clicked => {
+                    if root.page == 3 && i < 2 { root.page = 0; }
+                    root.load(i, 0);
+                }
+            }
+        }
+        if !root.map-page && root.message == "" : HorizontalLayout {
+            height: 30px; spacing: 8px; cross-axis-alignment: center;
+            Button { text: "Раньше"; enabled: ListeningStats.earlier; clicked => { root.load(ListeningStats.period, ListeningStats.period-offset + 1); } }
+            Text {
+                text: (root.page == 3 ? (ListeningStats.period == 2 ? "Итоги месяца   ·   " : "Итоги года   ·   ") : "") + ListeningStats.range-label;
+                color: Theme.text; font-size: 13px; font-weight: 600; horizontal-stretch: 1; horizontal-alignment: center; overflow: elide;
+            }
+            Button { text: "Позже"; enabled: ListeningStats.period-offset > 0; clicked => { root.load(ListeningStats.period, ListeningStats.period-offset - 1); } }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            if root.message != "" : Hint { text: root.message; }
+            if root.message == "" && root.page == 0 : VerticalLayout {
+                spacing: 8px;
+                Hint { text: ListeningStats.summary; }
+                HorizontalLayout {
+                    vertical-stretch: 1; spacing: 10px;
+                    Ranking { heading: "Любимые исполнители"; rows: ListeningStats.artists; }
+                    Ranking { heading: "Любимые треки"; rows: ListeningStats.tracks; }
+                }
+                Hint { text: "Рейтинг по числу прослушиваний. Время учитывается только там, где плеер его измерил."; }
+            }
+            if root.message == "" && root.page == 1 : Calendar {}
+            if root.message == "" && root.page == 2 : Taste {}
+            if root.message == "" && root.page == 3 : Recap {}
+            if root.message == "" && root.map-page : SoundMap {}
+        }
+    }
+}

@@ -79,12 +79,12 @@ async def smoke_test_providers() -> dict[str, str]:
 
 
 async def run_daily() -> None:
+    from app import light, listen
     from app.accounts import purge_email_codes
     from app.api.uploads import purge_stale_uploads
     from app.catalog.cache import cache_purge_expired
-    from app.library.editor import purge_trash
+    from app.library.storage import purge_expired_trash
 
-    cfg = get_settings().cfg
     try:
         path = await asyncio.to_thread(backup_hub_db)
         log.info("hub db backup: %s", path)
@@ -98,11 +98,20 @@ async def run_daily() -> None:
     except Exception:
         log.exception("hub db backup failed")
     try:
-        n = await asyncio.to_thread(purge_trash, cfg.library.trash_days)
+        n = await asyncio.to_thread(purge_expired_trash)
+        log.info("housekeeping: removed %s expired trash directories", n)
+    except (OSError, ValueError):
+        log.error("housekeeping: trash cleanup skipped; check retention settings")
+    try:
+        await light.trim_cache()
+        await listen.trim_cache()
+    except OSError:
+        log.exception("audio cache cleanup failed")
+    try:
         m = await asyncio.to_thread(purge_stale_uploads)
         c = await cache_purge_expired()
         e = await purge_email_codes()
-        log.info("housekeeping: trash dirs %s, stale uploads %s, cache rows %s, email codes %s removed", n, m, c, e)
+        log.info("housekeeping: stale uploads %s, cache rows %s, email codes %s removed", m, c, e)
     except Exception:
         log.exception("housekeeping failed")
     await smoke_test_providers()

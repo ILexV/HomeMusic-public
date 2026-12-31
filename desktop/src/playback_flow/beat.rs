@@ -1,4 +1,4 @@
-//! The native decks stay at 1× and start at zero. Only the overlap may shrink.
+//! The native decks stay at 1×. Alignment may shorten the overlap, never the music.
 use std::sync::{mpsc, Arc, OnceLock, Weak};
 use crate::{hub::Hub, queue::{Item, Queue, Repeat, Shuffle}, recordings::Preferences};
 
@@ -27,11 +27,14 @@ fn reference(item: &Item, prefs: &Preferences) -> Option<String> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Window {
     pub outgoing: f64,
     pub incoming: f64,
     pub overlap: f64,
+    /// Physical timestamps at the two trimmed edges; the grids stay in file time.
+    pub end: f64,
+    pub start: f64,
 }
 
 struct Grid {
@@ -62,17 +65,19 @@ impl Grid {
 
 fn align(window: Window, outgoing: &Grid, incoming: &Grid) -> Option<f64> {
     if (outgoing.bpm - incoming.bpm).abs() > 0.025 * outgoing.bpm.min(incoming.bpm) { return None; }
-    let earliest = window.outgoing - window.overlap;
-    let intro = incoming.beats[0];
+    let earliest = window.end - window.overlap;
+    let head = &incoming.beats[incoming.beats.partition_point(|beat| *beat < window.start)..];
+    let intro = head.first()? - window.start;
     let index = outgoing.beats.partition_point(|beat| *beat < earliest + intro);
     let tail = &outgoing.beats[index..];
     let start = tail.first()? - intro;
-    let overlap = window.outgoing - start;
+    let overlap = window.end - start;
     // Don't wait through an unmetered outro, or promote a track that ends
     // before the fade does. At least two attacks must coincide audibly.
-    if start - earliest > 60.0 / outgoing.bpm || overlap > window.incoming { return None; }
+    if start - earliest > 60.0 / outgoing.bpm || overlap > window.incoming - window.start { return None; }
     let mut pairs = 0;
-    for (&out, &input) in tail.iter().zip(&incoming.beats) {
+    for (&out, &input) in tail.iter().zip(head) {
+        let input = input - window.start;
         if input >= overlap { break; }
         if (out - start - input).abs() > 0.060 { return None; }
         pairs += 1;
@@ -105,10 +110,14 @@ impl Plan {
             && queue.repeat() != Repeat::One && (wave || queue.shuffle() != Shuffle::Off)
     }
 
+    pub(crate) fn applies(&self, window: Option<Window>) -> bool {
+        window == Some(self.window)
+    }
+
     pub(crate) fn waiting(&mut self, duration: f64, position: f64) -> bool {
         // Latch only *before* the ordinary transition. Network completion
         // cannot change the deadline once the fade window has been reached.
-        if self.armed.is_none() && duration - position > self.window.overlap {
+        if self.armed.is_none() && self.window.end - position > self.window.overlap {
             self.armed = self.result.get().copied();
         }
         (duration - self.window.outgoing).abs() <= 0.030 && self.armed.is_some_and(|at| position < at)
@@ -169,7 +178,15 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const WINDOW: Window = Window { outgoing: 10.0, incoming: 8.0, overlap: 3.0 };
+    const WINDOW: Window = Window { outgoing: 10.0, incoming: 8.0, overlap: 3.0, end: 10., start: 0. };
+
+    #[test]
+    fn beat_alignment_keeps_file_coordinates_across_trimmed_edges() {
+        let window = Window { end: 8.0, start: 1.0, ..WINDOW };
+        let tail = Grid { bpm: 120., beats: vec![5.4, 5.9, 6.4, 6.9, 7.4, 7.9] };
+        let head = Grid { bpm: 120., beats: vec![0.2, 0.7, 1.2, 1.7, 2.2] };
+        assert!((align(window, &tail, &head).unwrap() - 5.2).abs() < 1e-6);
+    }
 
     #[test]
     fn beat_mix_accounts_for_intro_and_uses_the_local_tail_not_a_bpm_grid() {
