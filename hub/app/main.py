@@ -38,7 +38,7 @@ async def lifespan(app: FastAPI):
     await asyncio.to_thread(db.run_migrations)
     db.init_engine()
 
-    from app import listen, resources
+    from app import listen, resources, upkeep
     from app.health import register_background
     from app.housekeeping import scheduler_loop
     from app.jobs.downloads import playlist_adds_loop
@@ -56,13 +56,15 @@ async def lifespan(app: FastAPI):
         n = await recover_stale()
         if n:
             log.info("re-queued %s interrupted jobs", n)
+        await resources.refresh_pressure()
         pool.start()
         tasks.append(asyncio.create_task(scheduler_loop(), name="scheduler"))
         tasks.append(asyncio.create_task(scrobbles_loop(), name="scrobbles"))
         tasks.append(asyncio.create_task(schedule_loop(), name="mixes"))
         tasks.append(asyncio.create_task(playlist_adds_loop(), name="playlist-adds"))
         tasks.append(asyncio.create_task(resources.monitor(), name="resources"))
-    register_background([*pool.tasks, *tasks], expected=s.cfg.jobs.workers + 5, disabled=s.disable_background)
+        tasks.append(asyncio.create_task(upkeep.monitor(), name="upkeep"))
+    register_background([*pool.tasks, *tasks], expected=s.cfg.jobs.workers + 6, disabled=s.disable_background)
     log.info("hub started")
     try:
         yield
@@ -84,16 +86,22 @@ async def lifespan(app: FastAPI):
 def create_app() -> FastAPI:
     from app.api import (
         admin,
+        atmosphere,
         auth,
         behavior,
+        blend,
         catalog,
+        compare,
         director,
         discography,
         discover,
         dna,
         download_pages,
         downloads,
+        editor,
         events,
+        fidelity_check,
+        galaxy,
         imports,
         insights,
         journey,
@@ -122,8 +130,10 @@ def create_app() -> FastAPI:
         smart_shuffle,
         statistics,
         system,
+        upkeep,
         uploads,
         wave,
+        worlds,
     )
 
     app = FastAPI(title="HomeMusic Hub", version="0.1.0", lifespan=lifespan, docs_url="/api/docs",
@@ -144,7 +154,9 @@ def create_app() -> FastAPI:
               uploads.router, playlists.router, plays.router, mixes.router, wave.router, smart_shuffle.router, imports.router, events.router, system.router, admin.router,
               insights.router, statistics.router, lyrics.router, smart_playlists.router, playback.router,
               recommendations.router, recommendation_pauses.router, releases.router, behavior.router, discover.router,
-              dna.router, journey.router, memories.router, moments.router, reco_lab.router, resources.router):
+              dna.router, journey.router, memories.router, moments.router, reco_lab.router, resources.router,
+              atmosphere.router, blend.router, compare.router, editor.router, fidelity_check.router, galaxy.router,
+              upkeep.router, worlds.router):
         app.include_router(r)
     try:
         from app.api import assistant

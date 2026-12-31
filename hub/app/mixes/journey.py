@@ -75,9 +75,10 @@ class Song:
         return embedder.song_key(self.nd_song_id)
 
 
-async def _pool(user_id: int, request: Request, notes: list[str]) -> list[Song]:
+async def library_pool(user_id: int, ends: tuple[str, ...], notes: list[str], *,
+                       negative: frozenset[str] = frozenset(), own_uploads: bool = False) -> list[Song]:
+    """Return the requested anchors in order, then eligible alternatives from the same snapshot."""
     now = utcnow()
-    ends = (request.start, request.end)
     # A stable spread across imports, rather than just the last few albums. Keep the
     # exact endpoints regardless of sample size; never send file paths to a client.
     query = select(Track.nd_song_id, Track.deezer_track_id, Track.artist, Track.title, Track.album,
@@ -85,8 +86,10 @@ async def _pool(user_id: int, request: Request, notes: list[str]) -> list[Song]:
         Track.nd_song_id != "", Track.title != "", Track.duration_s > 0).order_by(
         Track.nd_song_id.in_(ends).desc(), (Track.id * 2654435761) % 4294967296, Track.id).limit(POOL + 1)
     async with session_scope() as s:
+        if own_uploads:
+            query = query.where((Track.source != "upload") | Track.source.is_(None) | (Track.added_by == user_id))
         rows = (await s.execute(query)).all()
-        if set(ends) != {r.nd_song_id for r in rows[:2]}:
+        if set(ends) != {r.nd_song_id for r in rows[:len(ends)]}:
             raise Impossible("Для каждой точки нужен трек из библиотеки с известной длительностью. Обновите выбор.")
         if len(rows) > POOL:
             rows.pop()
@@ -95,11 +98,11 @@ async def _pool(user_id: int, request: Request, notes: list[str]) -> list[Song]:
         policy = await read_policy(s, user_id)
         preferred = set(await s.scalars(select(RecordingPreference.ref).where(RecordingPreference.user_id == user_id)))
     profile = await asyncio.to_thread(calculate_profile, snapshot, now=now, timezone=get_settings().timezone)
-    return await asyncio.to_thread(_eligible, rows, ends, profile, policy, preferred, notes)
+    return await asyncio.to_thread(_eligible, rows, ends, profile, policy, preferred, notes, negative)
 
 
-def _eligible(rows, ends: tuple[str, str], profile: Profile, policy: Policy, preferred: set[str],
-              notes: list[str]) -> list[Song]:
+def _eligible(rows, ends: tuple[str, ...], profile: Profile, policy: Policy, preferred: set[str],
+              notes: list[str], negative: frozenset[str]) -> list[Song]:
     songs = {}
     rejected = {t.fp for t in profile.tracks.values() if t.key in profile.disliked_ids and t.fp}
     alternate = 0
@@ -123,18 +126,23 @@ def _eligible(rows, ends: tuple[str, str], profile: Profile, policy: Policy, pre
                 or (profile.disliked_artists and any(artist_key(name) in profile.disliked_artists
                                                       for name in artist_credits(track.artist, track.title)))):
             rejected.update(ids)
-            continue
+            if row.nd_song_id not in negative:
+                continue
         song.quiet = policy.multiplier(song) < 1
         songs.setdefault(row.nd_song_id, song)
     if alternate:
         notes.append(f"Пропущены треки с другой выбранной записью: {alternate}.")
-    first, last = (songs.pop(key, None) for key in ends)
-    if not first or not last or not rejected.isdisjoint(first.identities | last.identities):
-        raise Impossible("Одна из точек исключена вашими отметками или ограничениями рекомендаций. Выберите другую.")
-    if not first.identities.isdisjoint(last.identities):
-        raise Impossible("Это две версии одной песни. Выберите разные песни.")
-    rejected.update(first.identities | last.identities)
-    return [first, last, *(song for song in songs.values() if rejected.isdisjoint(song.identities))]
+    anchors, seen = [], set()
+    for key in ends:
+        anchor = songs.pop(key, None)
+        if not anchor or (key not in negative and not rejected.isdisjoint(anchor.identities)):
+            raise Impossible("Одна из точек исключена вашими отметками или ограничениями рекомендаций. Выберите другую.")
+        if not seen.isdisjoint(anchor.identities):
+            raise Impossible("Это две версии одной песни. Выберите разные песни.")
+        seen.update(anchor.identities)
+        anchors.append(anchor)
+    rejected.update(seen)
+    return [*anchors, *(song for song in songs.values() if rejected.isdisjoint(song.identities))]
 
 
 async def _audio(songs: list[Song], notes: list[str]) -> dict[str, list[float]]:
@@ -300,7 +308,7 @@ async def compose(user_id: int, request: Request) -> Preview:
     if not embedder.configured():
         raise Impossible("Аудиоанализ не настроен на Хабе. Без него нельзя сравнить переходы.")
     notes = []
-    songs = await _pool(user_id, request, notes)
+    songs = await library_pool(user_id, (request.start, request.end), notes)
     budget = request.minutes * 60 - songs[0].seconds - songs[1].seconds
     if budget <= 0:
         raise Impossible("Две выбранные песни уже занимают всё время. Увеличьте длительность маршрута.")

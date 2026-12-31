@@ -62,7 +62,7 @@ fn next_revision() -> u64 {
     REVISION.fetch_add(1, Ordering::Relaxed)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Item {
     pub id: String,
     pub path: String,
@@ -91,17 +91,26 @@ impl Item {
     }
 }
 
-/// One user removal, owned by its queue so a replacement cannot inherit it.
+// A journal owns only the items actually removed. All references are to
+// occurrences, never a title, a filtered index, or even a song ID.
 struct RemovedRow {
     item: Item,
     row: u64,
-    index: usize,
-    original_index: Option<usize>,
+    automatic: bool,
     recommendation: Option<Recommendation>,
     source: Option<std::sync::Arc<str>>,
     playback_error: Option<String>,
     was_current: bool,
     played: bool,
+}
+
+#[derive(Default)]
+struct Edit {
+    order: Vec<u64>,
+    original: Option<Vec<u64>>,
+    removed: Vec<RemovedRow>,
+    added: Vec<u64>,
+    pins: Vec<u64>,
 }
 
 pub struct Queue {
@@ -118,7 +127,12 @@ pub struct Queue {
     // A song inserted from a different surface does not belong to the list around it.
     sources: HashMap<u64, std::sync::Arc<str>>,
     playback_errors: HashMap<u64, String>,
-    removed: Option<RemovedRow>,
+    undo: VecDeque<Edit>,
+    toast: Option<std::time::Instant>,
+    pins: HashSet<u64>,
+    automatic: HashSet<u64>,
+    smart_session: String,
+    workspace: Option<usize>,
     repeat: Repeat,
     shuffle: Shuffle,
     // An analysis is not an applied mode until a validated permutation arrives.
@@ -139,7 +153,12 @@ impl Queue {
             recommendations: HashMap::new(),
             sources: HashMap::new(),
             playback_errors: HashMap::new(),
-            removed: None,
+            undo: VecDeque::new(),
+            toast: None,
+            pins: HashSet::new(),
+            automatic: HashSet::new(),
+            smart_session: String::new(),
+            workspace: None,
             repeat: Repeat::Off,
             shuffle: Shuffle::Off,
             requested: None,
@@ -210,6 +229,22 @@ impl Queue {
 
     /// Append tracks without changing the current selection.
     pub fn extend(&mut self, items: impl IntoIterator<Item = Item>) {
+        let first = self.rows.len();
+        self.append(items);
+        if first < self.rows.len() {
+            self.remember(Edit { added: self.rows[first..].to_vec(), ..Edit::default() });
+        }
+    }
+
+    pub(crate) fn extend_wave(&mut self, items: impl IntoIterator<Item = Item>) {
+        let first = self.rows.len();
+        self.append(items);
+        if !self.context.starts_with("wave:") {
+            self.automatic.extend(&self.rows[first..]);
+        }
+    }
+
+    fn append(&mut self, items: impl IntoIterator<Item = Item>) {
         let previous_len = self.items.len();
         self.items.extend(items);
         if self.items.len() != previous_len {
@@ -222,141 +257,238 @@ impl Queue {
         }
     }
 
-    /// Move a row to its final index, preserving the logical current item.
-    pub fn move_item(&mut self, from: usize, to: usize) -> bool {
-        if from >= self.items.len() || to >= self.items.len() || from == to {
-            return false;
+    pub(crate) fn pinned(&self, index: usize) -> bool {
+        self.rows.get(index).is_some_and(|row| self.pins.contains(row))
+    }
+
+    pub(crate) fn suggested(&self, index: usize) -> bool {
+        self.rows.get(index).is_some_and(|row| {
+            self.automatic.contains(row) || self.recommendations.contains_key(row)
+                || !self.sources.contains_key(row) && (self.context.starts_with("wave:")
+                    || self.context.starts_with("mix:") || self.context == "discover")
+        })
+    }
+
+    pub(crate) fn workspace(&self) -> Option<usize> { self.workspace }
+    pub(crate) fn set_workspace(&mut self, slot: usize) {
+        if self.workspace != Some(slot) {
+            self.workspace = Some(slot);
+            self.revision = next_revision();
         }
-        if from < to {
-            self.items[from..=to].rotate_left(1);
-            self.rows[from..=to].rotate_left(1);
-        } else {
-            self.items[to..=from].rotate_right(1);
-            self.rows[to..=from].rotate_right(1);
+    }
+
+    /// A new physical load is a new occurrence, even if this parked queue has
+    /// not changed since it was last active. Old requests must no longer match.
+    pub(crate) fn activate(&mut self) {
+        self.revision = next_revision();
+        self.current_token = self.index.map(|_| self.revision);
+        self.toast = None;
+    }
+
+    pub(crate) fn smart_session(&self) -> &str { &self.smart_session }
+    pub(crate) fn set_smart_session(&mut self, id: &str) {
+        if self.smart_session != id {
+            id.clone_into(&mut self.smart_session);
+            self.revision = next_revision();
         }
-        self.index = self.index.map(|current| {
-            if current == from {
-                to
-            } else if from < current && current <= to {
-                current - 1
-            } else if to <= current && current < from {
-                current + 1
-            } else {
-                current
+    }
+
+    fn remember(&mut self, edit: Edit) {
+        if self.undo.len() == 24 { self.undo.pop_front(); }
+        self.undo.push_back(edit);
+        self.toast = Some(std::time::Instant::now());
+    }
+
+    fn checkpoint(&self) -> Edit {
+        Edit { order: self.rows.clone(), original: self.original.clone(), ..Edit::default() }
+    }
+
+    pub(crate) fn pin_rows(&mut self, selected: &HashSet<u64>, pin: bool) -> bool {
+        let mut changed = Vec::new();
+        for &row in &self.rows {
+            if selected.contains(&row) && if pin { self.pins.insert(row) } else { self.pins.remove(&row) } {
+                changed.push(row);
             }
-        });
-        // An explicit edit also updates the unshuffled order by occurrence.
-        if let Some(original) = &mut self.original {
-            let row = self.rows[to];
-            original.retain(|id| *id != row);
-            let before = self.rows[to + 1..].iter().find_map(|id| original.iter().position(|x| x == id));
-            original.insert(before.unwrap_or(original.len()), row);
         }
+        if changed.is_empty() { return false; }
+        self.remember(Edit { pins: changed, ..Edit::default() });
         self.revision = next_revision();
         true
     }
 
-    /// Remove a row, selecting its successor (or predecessor) if it was current.
+    /// Automatic wave re-ranking is not a user edit.
+    pub fn move_item(&mut self, from: usize, to: usize) -> bool {
+        let Some(row) = self.row_token(from) else { return false };
+        self.move_rows(&HashSet::from([row]), to, false)
+    }
+
+    /// `to` is the final position of the first selected occurrence. Moving a
+    /// group treats pinned slots as holes, and keeps both subsequences stable.
+    pub(crate) fn move_rows(&mut self, selected: &HashSet<u64>, to: usize, user: bool) -> bool {
+        if selected.is_empty() || to >= self.rows.len() || !selected.is_disjoint(&self.pins) || self.pinned(to) {
+            return false;
+        }
+        let moving: Vec<_> = self.rows.iter().copied().filter(|id| selected.contains(id)).collect();
+        if moving.len() != selected.len() { return false; }
+        let mut other: Vec<_> = self.rows.iter().copied()
+            .filter(|id| !selected.contains(id) && !self.pins.contains(id)).collect();
+        let at = self.rows[..to].iter().filter(|&id| !self.pins.contains(id)).count().min(other.len());
+        other.splice(at..at, moving.iter().copied());
+        let mut free = other.into_iter();
+        let order: Vec<_> = self.rows.iter().map(|id| if self.pins.contains(id) { *id } else { free.next().unwrap() }).collect();
+        if order == self.rows { return false; }
+        if user { self.remember(self.checkpoint()); }
+        self.reorder_raw(&order);
+        if let Some(original) = &mut self.original {
+            // A smart recommendation must never become an own track on drag.
+            let own: HashSet<_> = original.iter().copied().collect();
+            original.retain(|id| !selected.contains(id));
+            let before = self.rows[to..].iter().find(|&id| !selected.contains(id) && own.contains(id));
+            let insert = before.and_then(|id| original.iter().position(|x| x == id)).unwrap_or(original.len());
+            original.splice(insert..insert, moving.into_iter().filter(|id| own.contains(id)));
+        }
+        true
+    }
+
     pub fn remove(&mut self, index: usize) -> bool {
-        self.remove_row(index, false)
+        let Some(row) = self.row_token(index) else { return false };
+        self.remove_rows(&HashSet::from([row]), false)
     }
 
     pub fn remove_with_undo(&mut self, index: usize) -> bool {
-        self.remove_row(index, true)
+        let Some(row) = self.row_token(index) else { return false };
+        self.remove_rows(&HashSet::from([row]), true)
     }
 
-    fn remove_row(&mut self, index: usize, undoable: bool) -> bool {
-        if index >= self.items.len() {
-            return false;
-        }
-        let removed_current = self.index == Some(index);
+    pub(crate) fn can_remove(&self, selected: &HashSet<u64>) -> bool {
+        !selected.is_empty() && selected.is_disjoint(&self.pins)
+            && self.rows.len().checked_sub(selected.len()).is_some_and(|len|
+                self.rows[len..].iter().all(|row| !self.pins.contains(row)))
+    }
+
+    pub(crate) fn remove_rows(&mut self, selected: &HashSet<u64>, user: bool) -> bool {
+        if selected.is_empty() || user && !self.can_remove(selected) { return false; }
+        let current = self.index.map(|i| self.rows[i]);
+        let removed_current = current.is_some_and(|row| selected.contains(&row));
         let successor = if removed_current && self.shuffle == Shuffle::NoRepeats {
-            self.unplayed().filter(|&i| i != index).map(|i| if i < index { i } else { i - 1 })
+            self.unplayed_except(Some(selected)).map(|i| self.rows[i])
         } else { None };
-        let item = self.items.remove(index);
-        let row = self.rows.remove(index);
-        let recommendation = self.recommendations.remove(&row);
-        let source = self.sources.remove(&row);
-        let playback_error = self.playback_errors.remove(&row);
-        let original_index = self.original.as_mut().and_then(|order| {
-            let at = order.iter().position(|id| *id == row)?;
-            order.remove(at);
-            Some(at)
-        });
-        self.removed = undoable.then_some(RemovedRow {
-            item, row, index, original_index, recommendation, source, playback_error, was_current: removed_current,
-            played: self.played.remove(&row),
-        });
-        self.index = self.index.and_then(|current| {
-            if current > index {
-                Some(current - 1)
-            } else if current == index {
-                if self.items.is_empty() {
-                    None
-                } else {
-                    Some(successor.unwrap_or(index.min(self.items.len() - 1)))
-                }
-            } else {
-                Some(current)
+        let mut edit = if user { self.checkpoint() } else { Edit::default() };
+        let pins = self.fixed_slots();
+        let mut rows = self.rows.iter().copied();
+        let mut removed = 0;
+        self.items.retain_mut(|item| {
+            let row = rows.next().unwrap();
+            if !selected.contains(&row) { return true; }
+            removed += 1;
+            let automatic = self.automatic.remove(&row);
+            let recommendation = self.recommendations.remove(&row);
+            let source = self.sources.remove(&row);
+            let playback_error = self.playback_errors.remove(&row);
+            let played = self.played.remove(&row);
+            self.pins.remove(&row);
+            if user {
+                edit.removed.push(RemovedRow {
+                    item: std::mem::take(item), row, automatic, recommendation, source, playback_error,
+                    was_current: current == Some(row), played,
+                });
             }
+            false
         });
+        if removed == 0 { return false; }
+        self.rows.retain(|row| !selected.contains(row));
+        if let Some(original) = &mut self.original { original.retain(|row| !selected.contains(row)); }
+        let old = self.index;
+        self.index = current.and_then(|id| self.row_index(id));
+        self.refit_pins(pins);
         self.revision = next_revision();
         if removed_current {
+            self.index = successor.and_then(|row| self.row_index(row)).or_else(||
+                self.rows.len().checked_sub(1).map(|last| old.unwrap().min(last)));
             self.current_token = self.index.map(|_| self.revision);
             if let Some(i) = self.index { self.played.insert(self.rows[i]); }
         }
+        if user { self.remember(edit); }
         true
     }
 
     pub fn has_undo(&self) -> bool {
-        self.removed.is_some()
+        self.undo.back().is_some_and(|edit| self.index.is_none_or(|i| !edit.added.contains(&self.rows[i])))
+    }
+
+    pub(crate) fn show_undo(&self) -> bool {
+        self.has_undo() && self.toast.is_some_and(|at| at.elapsed().as_secs() < 8)
     }
 
     pub fn forget_removal(&mut self) {
-        self.removed = None;
+        self.undo.clear();
+        self.toast = None;
     }
 
     pub fn undo_removal(&mut self) -> bool {
-        let Some(removed) = self.removed.take() else { return false };
-        let at = removed.index.min(self.items.len());
-        self.items.insert(at, removed.item);
-        self.rows.insert(at, removed.row);
-        if removed.played { self.played.insert(removed.row); }
-        if let (Some(order), Some(index)) = (&mut self.original, removed.original_index) {
-            order.insert(index.min(order.len()), removed.row);
+        if !self.has_undo() { return false; }
+        let edit = self.undo.pop_back().unwrap();
+        self.toast = None;
+        if !edit.added.is_empty() { self.remove_rows(&edit.added.into_iter().collect(), false); }
+        for row in edit.pins {
+            if !self.pins.remove(&row) && self.rows.contains(&row) { self.pins.insert(row); }
         }
-        if let Some(rec) = removed.recommendation {
-            self.recommendations.insert(removed.row, rec);
+        let mut stopped = None;
+        for removed in edit.removed {
+            let row = removed.row;
+            if removed.was_current { stopped = Some(row); }
+            self.rows.push(row);
+            self.items.push(removed.item);
+            if removed.automatic { self.automatic.insert(row); }
+            if removed.played { self.played.insert(row); }
+            if let Some(rec) = removed.recommendation { self.recommendations.insert(row, rec); }
+            if let Some(source) = removed.source { self.sources.insert(row, source); }
+            if let Some(error) = removed.playback_error { self.playback_errors.insert(row, error); }
+            if let Some(original) = &mut self.original { original.push(row); }
         }
-        if let Some(source) = removed.source { self.sources.insert(removed.row, source); }
-        if let Some(error) = removed.playback_error { self.playback_errors.insert(removed.row, error); }
+        if !edit.order.is_empty() {
+            // Background additions survive; policy-pruned tracks never reappear.
+            let mut remaining: HashSet<_> = self.rows.iter().copied().collect();
+            let mut order: Vec<_> = edit.order.into_iter().filter(|row| remaining.remove(row)).collect();
+            order.extend(self.rows.iter().filter(|&row| remaining.contains(row)));
+            self.reorder_raw(&order);
+            if let (Some(original), Some(mut previous)) = (&self.original, edit.original) {
+                let own: HashSet<_> = self.rows.iter().copied()
+                    .filter(|id| !self.recommendations.contains_key(id)).collect();
+                previous.retain(|row| own.contains(row));
+                let restored: HashSet<_> = previous.iter().copied().collect();
+                previous.extend(original.iter().filter(|&id| own.contains(id) && !restored.contains(id)));
+                self.original = Some(previous);
+            }
+        }
         self.revision = next_revision();
-        if let Some(current) = self.index {
-            // The player keeps its current occurrence, including a successor
-            // selected when the originally playing track was removed.
-            if at <= current { self.index = Some(current + 1); }
-        } else if removed.was_current {
-            // Removing the only playing row stopped playback. Select it for a
-            // future Play command without starting it here.
-            self.index = Some(at);
-            self.current_token = Some(self.revision);
+        if self.index.is_none() {
+            self.index = stopped.and_then(|row| self.row_index(row));
+            self.current_token = self.index.map(|_| self.revision);
         }
         true
     }
 
     /// Move an existing row after the current one, or to the front when idle.
     pub fn play_next(&mut self, index: usize) -> bool {
-        let to = match self.index {
-            Some(current) if index == current => return false,
-            Some(current) if index < current => current,
-            Some(current) => current + 1,
-            None => 0,
-        };
-        self.move_item(index, to)
+        let Some(row) = self.row_token(index) else { return false };
+        self.move_next(&HashSet::from([row]))
+    }
+
+    pub(crate) fn move_next(&mut self, rows: &HashSet<u64>) -> bool {
+        if self.index.is_some_and(|i| rows.contains(&self.rows[i])) { return false; }
+        let start = self.index.map_or(0, |i| i + 1);
+        let before = if self.index.is_some_and(|i| self.pinned(i)) { 0 }
+            else { self.rows[..start].iter().filter(|&id| rows.contains(id)).count() };
+        let free = self.rows[..start].iter().filter(|&id| !self.pins.contains(id)).count().saturating_sub(before);
+        if free + rows.len() > self.rows.len() - self.pins.len() { return false; }
+        let Some(to) = (0..self.rows.len()).filter(|&i| !self.pinned(i)).nth(free) else { return false };
+        self.move_rows(rows, to, true)
     }
 
     /// Insert after the current row, or at the front when idle, without selecting.
-    pub fn insert_next(&mut self, item: Item) {
+    pub fn insert_next(&mut self, item: Item) -> usize {
+        let pins = self.fixed_slots();
         let at = self.index.map(|index| index + 1).unwrap_or(0);
         self.items.insert(at, item);
         let row = next_revision();
@@ -365,13 +497,15 @@ impl Queue {
             let after = self.index.and_then(|i| original.iter().position(|id| *id == self.rows[i]));
             original.insert(after.map_or(0, |i| i + 1), row);
         }
+        self.refit_pins(pins);
+        self.remember(Edit { added: vec![row], ..Edit::default() });
         self.revision = next_revision();
+        if self.pins.is_empty() { at } else { self.row_index(row).unwrap() }
     }
 
     /// Put a track after the current one and make it current. An idle queue starts with it.
     pub fn play_inserted(&mut self, item: Item, source: &str) -> bool {
-        let at = self.index.map(|index| index + 1).unwrap_or(0);
-        self.insert_next(item);
+        let at = self.insert_next(item);
         self.set_source(at..at + 1, source);
         self.select(at)
     }
@@ -424,6 +558,69 @@ impl Queue {
         else if !item.listen_ref.is_empty() { (1, &item.listen_ref, 0) }
         else if !item.path.is_empty() { (2, &item.path, 0) }
         else { (3, "", self.rows[i]) }
+    }
+
+    pub(crate) fn duplicates(&self) -> Vec<bool> {
+        let mut seen = HashMap::new();
+        let mut duplicate = vec![false; self.rows.len()];
+        for (i, item) in self.items.iter().enumerate() {
+            let mut register = |key| {
+                if let Some(first) = seen.insert(key, i) {
+                    duplicate[first] = true;
+                    duplicate[i] = true;
+                }
+            };
+            register(self.identity(i));
+            // An owned catalog track has both a library and a catalog identity.
+            if !item.id.is_empty() && !item.listen_ref.is_empty() && !item.listen_ref.starts_with("nd:") {
+                register((1, &item.listen_ref, 0));
+            }
+        }
+        duplicate
+    }
+
+    /// One cycle, without changing the real played set or the preload cursor.
+    pub(crate) fn upcoming(&self) -> Vec<usize> {
+        if self.index.is_some() && self.repeat == Repeat::One { return Vec::new(); }
+        let start = self.index.map_or(0, |i| i + 1);
+        if self.shuffle != Shuffle::NoRepeats {
+            let wrap = if self.repeat == Repeat::All { self.index.unwrap_or(0) } else { 0 };
+            return (start..self.rows.len()).chain(0..wrap).collect();
+        }
+        let exhausted = self.played.len() == self.rows.len();
+        if exhausted && self.repeat != Repeat::All { return Vec::new(); }
+        let counts = if exhausted { HashMap::new() } else { self.play_counts() };
+        let mut groups = HashMap::<_, std::collections::BTreeSet<_>>::new();
+        for (i, row) in self.rows.iter().enumerate() {
+            if if exhausted { Some(i) != self.index } else { !self.played.contains(row) } {
+                groups.entry(self.identity(i)).or_default().insert(i);
+            }
+        }
+        // Each round plays one occurrence per distinct identity at the lowest
+        // count, walking forward around the cursor exactly as unplayed_except.
+        let mut rounds = std::collections::BTreeMap::<usize, Vec<_>>::new();
+        for (key, indices) in groups { rounds.entry(*counts.get(&key).unwrap_or(&0)).or_default().push(indices); }
+        let mut cursor = if exhausted { 0 } else { start };
+        let mut previous = self.index.map(|i| self.identity(i));
+        let mut order = Vec::new();
+        while let Some((rank, mut groups)) = rounds.pop_first() {
+            let first = |set: &std::collections::BTreeSet<usize>, from| *set.range(from..).next().or_else(|| set.first()).unwrap();
+            let distance = |i: usize, from| if i >= from { i - from } else { self.rows.len() - from + i };
+            if groups.len() > 1 {
+                cursor = groups.iter().map(|g| first(g, cursor))
+                    .min_by_key(|&i| (Some(self.identity(i)) == previous, distance(i, cursor))).unwrap();
+            }
+            groups.sort_by_cached_key(|g| distance(first(g, cursor), cursor));
+            for mut group in groups {
+                let i = first(&group, cursor);
+                order.push(i);
+                cursor = i + 1;
+                previous = Some(self.identity(i));
+                group.remove(&i);
+                if !group.is_empty() { rounds.entry(rank + 1).or_default().push(group); }
+            }
+        }
+        order
     }
 
     fn next_index(&self, automatic: bool) -> Option<usize> {
@@ -500,7 +697,7 @@ impl Queue {
 
     pub(crate) fn requires_full(&self, index: usize) -> bool {
         self.context.starts_with("mix:") || self.row_source(index).unwrap_or(&self.context) == "discover"
-            || self.recommendation(index).is_some()
+            || self.suggested(index)
     }
 
     /// Only the actual launch source may provide this, never a display title.
@@ -515,7 +712,7 @@ impl Queue {
     }
 
     pub fn set_source(&mut self, indices: std::ops::Range<usize>, context: &str) {
-        if context == self.context || !valid_context(context) { return; }
+        if !valid_context(context) { return; }
         let Some(rows) = self.rows.get(indices).filter(|rows| !rows.is_empty()) else { return };
         let source = std::sync::Arc::<str>::from(context);
         self.sources.extend(rows.iter().map(|&id| (id, source.clone())));
@@ -533,8 +730,34 @@ impl Queue {
         self.revision = next_revision();
     }
 
-    /// Reorder owned allocations, not cloned Items; preserve playback identity.
+    pub(crate) fn fixed_slots(&self) -> Vec<(usize, u64)> {
+        if self.pins.is_empty() { return Vec::new(); }
+        self.rows.iter().copied().enumerate().filter(|(_, id)| self.pins.contains(id)).collect()
+    }
+
+    pub(crate) fn refit_pins(&mut self, mut slots: Vec<(usize, u64)>) {
+        if self.pins.is_empty() { return; }
+        slots.retain(|(_, id)| self.pins.contains(id));
+        if slots.iter().all(|(i, id)| self.rows.get(*i) == Some(id)) { return; }
+        // Mandatory policy removals may shrink the list past the last pin.
+        let mut limit = self.rows.len();
+        for (i, _) in slots.iter_mut().rev() { *i = (*i).min(limit - 1); limit = *i; }
+        let mut free = self.rows.iter().filter(|&id| !self.pins.contains(id)).copied();
+        let mut fixed = slots.into_iter().peekable();
+        let order: Vec<_> = (0..self.rows.len()).map(|i| {
+            if fixed.peek().is_some_and(|(at, _)| i == *at) { fixed.next().unwrap().1 } else { free.next().unwrap() }
+        }).collect();
+        self.reorder_raw(&order);
+    }
+
     fn reorder(&mut self, order: &[u64]) {
+        let slots = self.fixed_slots();
+        self.reorder_raw(order);
+        self.refit_pins(slots);
+    }
+
+    /// Reorder owned allocations, not cloned Items; preserve playback identity.
+    fn reorder_raw(&mut self, order: &[u64]) {
         let current = self.index.map(|i| self.rows[i]);
         let mut rows: HashMap<_, _> = std::mem::take(&mut self.rows).into_iter()
             .zip(std::mem::take(&mut self.items)).collect();
@@ -550,9 +773,12 @@ impl Queue {
 
     fn remove_pending_recommendations(&mut self) {
         let start = self.index.map_or(0, |i| i + 1);
-        for i in (start..self.items.len()).rev() {
-            if self.recommendation(i).is_some() { self.remove(i); }
-        }
+        let removable = self.rows.len() - self.rows.iter().rposition(|id| self.pins.contains(id)).map_or(0, |i| i + 1);
+        let rows: HashSet<_> = (start..self.items.len()).rev()
+            .filter(|&i| self.recommendation(i).is_some() && !self.pinned(i))
+            .take(removable).map(|i| self.rows[i]).collect();
+        self.remove_rows(&rows, false);
+        self.smart_session.clear();
     }
 
     pub fn set_shuffle(&mut self, shuffle: Shuffle) {
@@ -589,7 +815,8 @@ impl Queue {
                         if let Some(i) = self.index { self.played.insert(self.rows[i]); }
                     }
                     start
-                } else if let Some(index) = self.index { order.swap(0, index); 1 } else { 0 };
+                } else if !self.pins.is_empty() { start }
+                else if let Some(index) = self.index { order.swap(0, index); 1 } else { 0 };
                 let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
                 let mut random = nanos ^ next_revision();
                 for i in (start + 1..order.len()).rev() {
@@ -638,7 +865,7 @@ impl Queue {
     }
 
     pub fn own_at(&self) -> Option<&str> {
-        (0..=self.index?).rev().find(|i| self.recommendation(*i).is_none())
+        (0..=self.index?).rev().find(|i| self.recommendation(*i).is_none() && !self.automatic.contains(&self.rows[*i]))
             .map(|i| Self::song_key(&self.items[i]))
     }
 
@@ -686,13 +913,52 @@ impl Queue {
     }
 
     pub fn insert_recommendation(&mut self, after: &str, item: Item, rec: Recommendation) -> bool {
-        if self.items.iter().any(|existing| !item.listen_ref.is_empty() && existing.listen_ref == item.listen_ref) { return false; }
+        if self.items.iter().any(|existing| !item.listen_ref.is_empty() && existing.listen_ref == item.listen_ref
+            || !item.id.is_empty() && existing.id == item.id) { return false; }
         let start = self.index.unwrap_or(0);
         let Some(at) = (start..self.items.len()).find(|i| self.recommendation(*i).is_none() && Self::song_key(&self.items[*i]) == after) else { return false };
         let row = next_revision();
+        let slots = self.fixed_slots();
         self.items.insert(at + 1, item);
         self.rows.insert(at + 1, row);
         self.recommendations.insert(row, rec);
+        self.refit_pins(slots);
+        self.revision = next_revision();
+        true
+    }
+
+    pub(crate) fn replace_suggestion(&mut self, row: u64, item: Item) -> bool {
+        let Some(i) = self.row_index(row) else { return false };
+        if self.pinned(i) || !self.suggested(i) || self.index.is_some_and(|current| i <= current)
+            || (item.id.is_empty() && item.listen_ref.is_empty()) || self.items.iter().any(|existing|
+                !item.id.is_empty() && (existing.id == item.id || existing.listen_ref.strip_prefix("nd:") == Some(item.id.as_str()))
+                || !item.listen_ref.is_empty() && existing.listen_ref == item.listen_ref)
+        { return false; }
+        let mut edit = self.checkpoint();
+        let replacement = next_revision();
+        edit.added.push(replacement);
+        let recommendation = self.recommendations.remove(&row);
+        if let Some(rec) = &recommendation {
+            if self.smart_session.is_empty() { self.smart_session.clone_from(&rec.session); }
+        }
+        if recommendation.is_some() || self.row_source(i) == Some("discover") {
+            // Similarity browsing is not a smart-session offer: no add/hide
+            // requests, nor smart feedback, may be attributed to that session.
+            self.sources.insert(replacement, "discover".into());
+        }
+        edit.removed.push(RemovedRow {
+            item: std::mem::replace(&mut self.items[i], item), row,
+            automatic: self.automatic.remove(&row), recommendation,
+            source: self.sources.remove(&row), playback_error: self.playback_errors.remove(&row),
+            was_current: false, played: self.played.remove(&row),
+        });
+        self.automatic.insert(replacement);
+        self.rows[i] = replacement;
+        if let Some(original) = &mut self.original {
+            if let Some(at) = original.iter().position(|id| *id == row) { original[at] = replacement; }
+            else { original.push(replacement); }
+        }
+        self.remember(edit);
         self.revision = next_revision();
         true
     }
@@ -720,7 +986,10 @@ impl Queue {
             "shuffle": self.shuffle as u64,
             "requested": self.requested.map(|mode| mode as u64),
             "played": self.rows.iter().enumerate().filter_map(|(i, id)| self.played.contains(id).then_some(i)).collect::<Vec<_>>(),
-            "smart_enabled": self.smart_enabled, "context": self.context,
+            "smart_enabled": self.smart_enabled, "context": self.context, "smart_session": self.smart_session,
+            "workspace": self.workspace,
+            "pinned": self.rows.iter().enumerate().filter_map(|(i, id)| self.pins.contains(id).then_some(i)).collect::<Vec<_>>(),
+            "automatic": self.rows.iter().enumerate().filter_map(|(i, id)| self.automatic.contains(id).then_some(i)).collect::<Vec<_>>(),
             "sources": self.rows.iter().enumerate().filter_map(|(i, id)| self.sources.get(id).map(|s| json!([i, &**s]))).collect::<Vec<_>>(),
             "original": original,
             "recommendations": self.rows.iter().enumerate().filter_map(|(i, id)| self.recommendations.get(id).map(|r| json!({"index": i, "session": r.session, "label": r.label}))).collect::<Vec<_>>()
@@ -737,6 +1006,14 @@ impl Queue {
             }));
         }
         self.smart_enabled = value["smart_enabled"].as_bool().unwrap_or(true);
+        self.workspace = value["workspace"].as_u64().and_then(|v| usize::try_from(v).ok());
+        if self.shuffle == Shuffle::Smart {
+            self.smart_session = value["smart_session"].as_str().unwrap_or("").to_owned();
+        }
+        for (key, set) in [("pinned", &mut self.pins), ("automatic", &mut self.automatic)] {
+            set.extend(value[key].as_array().into_iter().flatten().filter_map(|v|
+                self.rows.get(usize::try_from(v.as_u64()?).ok()?).copied()));
+        }
         self.set_context(value["context"].as_str().unwrap_or(""));
         if let Some(sources) = value["sources"].as_array() {
             for row in sources {
@@ -1306,12 +1583,14 @@ mod tests {
     }
 
     #[test]
-    fn undo_is_single_use_and_limited_to_its_queue() {
+    fn undo_is_lifo_and_limited_to_its_queue() {
         let mut q = sample();
         q.remove_with_undo(1);
         q.remove_with_undo(0);
         assert!(q.undo_removal());
         assert_eq!(q.items().iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["a", "c"]);
+        assert!(q.undo_removal());
+        assert_eq!(q.items(), sample().items());
         assert!(!q.undo_removal());
         q.remove_with_undo(0);
         q.forget_removal();
@@ -1431,6 +1710,87 @@ mod tests {
         assert!(empty.play_inserted(item("z", "New", 10), "search"));
         assert_eq!(empty.index(), Some(0));
         assert_eq!(empty.current().unwrap().id, "z");
+    }
+
+    #[test]
+    fn group_operations_skip_pinned_slots_keep_preload_identity_and_undo_across_wave_appends() {
+        let mut q = sample();
+        q.extend_wave([item("b", "Другая копия", 10), item("d", "Хвост", 10)]);
+        let before = q.rows.clone();
+        let marked = HashSet::from([before[1], before[3]]);
+        q.select(0);
+        let token = q.current_token();
+        q.pin_rows(&HashSet::from([before[2]]), true);
+        assert!(q.move_rows(&marked, 3, true));
+        assert_eq!(q.rows, [before[0], before[4], before[2], before[1], before[3]]);
+        assert!(q.remove_rows(&marked, true));
+        assert_eq!(q.row_token(2), Some(before[2]));
+        q.extend_wave([item("new", "Продолжение", 30)]);
+        assert!(q.undo_removal());
+        assert!(q.undo_removal());
+        assert_eq!(q.rows[..5], before);
+        assert_eq!(q.items[5].id, "new");
+        assert_eq!(q.current_token(), token);
+        assert!(q.suggested(3));
+        assert_eq!(q.duplicates(), [false, true, false, true, false, false]);
+        assert!(q.pinned(2));
+    }
+
+    #[test]
+    fn pinned_rows_survive_insert_analysis_restart_and_unshuffle() {
+        let mut q = sample();
+        q.select(0);
+        let pin = q.rows[1];
+        q.pin_rows(&HashSet::from([pin]), true);
+        let at = q.insert_next(item("d", "Вставка", 30));
+        assert_eq!(at, 2);
+        assert_eq!(q.row_token(1), Some(pin));
+        assert!(!q.remove_with_undo(1));
+        q.set_shuffle(Shuffle::Musical);
+        assert!(q.apply_smooth_order(q.revision(), &[0, 3, 2, 1]));
+        assert_eq!(q.row_token(1), Some(pin));
+        let mut restored = Queue::from_tracks("", q.items().to_vec());
+        restored.select(0);
+        restored.restore_modes(&q.modes_snapshot());
+        restored.set_shuffle(Shuffle::Off);
+        assert!(restored.pinned(1));
+        assert_eq!(restored.items()[1].id, "b");
+        assert_eq!(restored.items().len(), 4);
+    }
+
+    #[test]
+    fn single_replacement_is_local_undoable_and_never_changes_the_playing_wave() {
+        let mut q = sample();
+        q.set_context("wave:one");
+        q.select(0);
+        q.set_source(2..3, "search");
+        let before = q.rows.clone();
+        let token = q.current_token();
+        let other = item("x", "Новая", 20);
+        assert!(!q.replace_suggestion(before[0], other.clone()));
+        assert!(!q.replace_suggestion(before[2], other.clone()));
+        assert!(!q.replace_suggestion(before[1], q.items[2].clone()));
+        assert!(q.replace_suggestion(before[1], other));
+        assert_eq!(q.current_token(), token);
+        assert_eq!(q.items[1].id, "x");
+        assert_eq!(q.row_token(2), Some(before[2]));
+        assert!(q.undo_removal());
+        assert_eq!(q.rows, before);
+        assert_eq!(q.current_token(), token);
+        assert_eq!(q.context(), "wave:one");
+    }
+
+    #[test]
+    fn no_repeat_start_projection_matches_the_real_traversal_after_a_jump() {
+        let mut q = sample();
+        q.extend([item("a", "A2", 7), item("b", "B2", 7), item("b", "B3", 7)]);
+        q.select(2);
+        q.set_shuffle(Shuffle::NoRepeats);
+        q.select(4);
+        let planned = q.upcoming();
+        let mut actual = Vec::new();
+        while q.advance().is_some() { actual.push(q.index().unwrap()); }
+        assert_eq!(planned, actual);
     }
 
     #[test]

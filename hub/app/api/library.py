@@ -30,8 +30,8 @@ from app.db import get_session
 from app.events import bus
 from app.jobs.downloads import enqueue_scan
 from app.jobs.queue import notify
-from app.library import editor, tagger
-from app.library.importer import album_reldir, library_abs
+from app.library import editor, editor_files, tagger
+from app.library.importer import album_reldir
 from app.matching.normalize import normalize_title
 from app.models import Album, Track, User
 
@@ -48,8 +48,16 @@ def track_out(t: Track) -> LibTrackOut:
     )
 
 
+def _cover_path(a: Album) -> str:
+    # Metadata edits keep the original album folder so existing song paths remain playable.
+    return a.cover_path or (album_reldir(a) / "cover.jpg").as_posix()
+
+
 def _has_cover(a: Album) -> bool:
-    return (library_abs(album_reldir(a)) / "cover.jpg").is_file()
+    try:
+        return bool(editor_files.cover_stamp(_cover_path(a)))
+    except OSError:
+        return False
 
 
 async def album_out(s: AsyncSession, a: Album, *, with_tracks: bool = False) -> LibAlbumOut:
@@ -175,17 +183,23 @@ async def put_cover(album_id: int, file: UploadFile = File(...), user: User = De
 async def get_cover(album_id: int, size: int | None = Query(None, ge=32, le=1000), user: User = Depends(current_user),
                     s: AsyncSession = Depends(get_session, scope="function")):
     a = await _album(s, album_id)
-    p = library_abs(album_reldir(a)) / "cover.jpg"
-    data: bytes | None = await asyncio.to_thread(p.read_bytes) if p.is_file() else None
-    if data is None:
+    def read_image(relative: str, embedded: bool = False) -> bytes | None:
+        try:
+            with editor_files.opened(relative) as src:
+                return tagger._read_raw(src)[2] if embedded else src.read(20 * 1024 * 1024)
+        except (OSError, ValueError):
+            return None
+
+    data = await asyncio.to_thread(read_image, _cover_path(a)) if _has_cover(a) else None
+    if not data:
         t = (await s.execute(select(Track).where(Track.album_id == a.id).limit(1))).scalar_one_or_none()
-        if t is not None and library_abs(t.path).is_file():
-            data = await asyncio.to_thread(tagger.read_cover, library_abs(t.path))
+        if t is not None:
+            data = await asyncio.to_thread(read_image, t.path, True)
     if data is None:
         raise HTTPException(404, "Нет обложки")
     if size:
         data = await asyncio.to_thread(_resize, data, size)
-    return Response(data, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+    return Response(data, media_type="image/jpeg", headers={"Cache-Control": "private, no-cache"})
 
 
 def _resize(data: bytes, size: int) -> bytes:

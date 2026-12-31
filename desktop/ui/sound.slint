@@ -113,7 +113,7 @@ export component SoundPanel inherits Rectangle {
                     toggled => { SoundProfiles.pause-headphones(self.checked); }
                 }
                 if SoundProfiles.automatic : Text {
-                    text: "Выбор профиля запоминается для распознанного выхода. Если выход неизвестен, профиль не меняется.";
+                    text: "Профиль привязывается к выходу плеера. Сменить выход и настроить возврат наушников можно в Студии → Аудиовыходы.";
                     color: Theme.muted; font-size: 12px; wrap: word-wrap;
                 }
                 Rectangle { height: 1px; background: Theme.line; }

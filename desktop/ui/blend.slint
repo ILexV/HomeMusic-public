@@ -1,0 +1,111 @@
+import { Button, LineEdit, CheckBox, SpinBox } from "std-widgets.slint";
+import { ScrollPort, Theme } from "theme.slint";
+
+export struct BlendSeed { id: string, label: string, negative: bool, weight: int }
+export struct BlendHit { id: string, label: string, detail: string }
+export global MusicBlend {
+    in property <[BlendSeed]> seeds;
+    in property <[BlendHit]> rows;
+    in property <bool> busy;
+    in property <bool> searching;
+    in property <bool> active;
+    in property <bool> more;
+    in property <string> status;
+    in-out property <string> query;
+    in-out property <bool> less-voice;
+    callback search();
+    callback add(int);
+    callback change(int, int, bool);
+    callback match();
+    callback play(int);
+    callback compare(int);
+    callback radio(bool);
+    callback launch([string], string);
+    callback invalidate();
+}
+
+export component BlendPanel inherits Rectangle {
+    background: Theme.panel;
+    private property <bool> available: !MusicBlend.busy && MusicBlend.seeds.length < 12;
+    VerticalLayout {
+        padding: 12px; spacing: 8px;
+        HorizontalLayout {
+            height: 32px; spacing: 10px; cross-axis-alignment: center;
+            Text { text: "Общее звучание"; color: Theme.text; font-size: 20px; font-weight: 700; horizontal-stretch: 1; }
+            CheckBox {
+                text: "Меньше вокала"; checked <=> MusicBlend.less-voice;
+                enabled: !MusicBlend.busy; toggled => { MusicBlend.invalidate(); }
+            }
+            Button { text: "Из плеера"; enabled: root.available; clicked => { MusicBlend.add(-1); } }
+        }
+        HorizontalLayout {
+            height: 36px; spacing: 8px;
+            LineEdit {
+                text <=> MusicBlend.query; placeholder-text: "Песня или исполнитель из библиотеки";
+                enabled: !MusicBlend.busy; accessible-label: "Песня для подбора";
+                accepted(_) => { MusicBlend.search(); }
+            }
+            Button { text: "Найти пример"; enabled: root.available && MusicBlend.query != ""; clicked => { MusicBlend.search(); } }
+        }
+        Rectangle {
+            height: MusicBlend.seeds.length == 0 ? 70px : min(156px, MusicBlend.seeds.length * 45px + 4px);
+            border-radius: 8px; background: @linear-gradient(110deg, Theme.orange.mix(Theme.panel, 10%), Theme.bg);
+            if MusicBlend.seeds.length == 0 : Text {
+                text: "Выберите до 12 примеров. Чем больше вес, тем сильнее влияние песни.\n«Избегать» снижает место близких по звуку записей, не ставя дизлайк.";
+                color: Theme.muted; horizontal-alignment: center; vertical-alignment: center;
+            }
+            ScrollPort {
+                VerticalLayout {
+                    for seed[i] in MusicBlend.seeds : Rectangle {
+                        height: 45px;
+                        HorizontalLayout {
+                            padding-left: 10px; padding-right: 12px; spacing: 9px; cross-axis-alignment: center;
+                            Text { text: (i+1) + "."; width: 23px; color: Theme.orange; font-weight: 600; }
+                            Text { text: seed.label; color: Theme.text; horizontal-stretch: 1; overflow: elide; }
+                            Text { text: "Вес"; color: Theme.muted; }
+                            SpinBox {
+                                width: 120px; value: seed.weight; minimum: 1; maximum: 100; enabled: !MusicBlend.busy;
+                                accessible-label: "Вес «" + seed.label + "»";
+                                edited(v) => { MusicBlend.change(i, v, seed.negative); }
+                            }
+                            Button {
+                                width: 120px; text: seed.negative ? "Избегать" : "Похоже"; enabled: !MusicBlend.busy;
+                                clicked => { MusicBlend.change(i, seed.weight, !seed.negative); }
+                            }
+                            Button { text: "Убрать"; enabled: !MusicBlend.busy; clicked => { MusicBlend.change(i, 0, false); } }
+                        }
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px; height: 34px; cross-axis-alignment: center;
+            Button { text: "Подобрать"; enabled: !MusicBlend.busy && MusicBlend.seeds.length > 0; clicked => { MusicBlend.match(); } }
+            Button { text: "Запустить волну"; enabled: !MusicBlend.busy && MusicBlend.seeds.length > 0; clicked => { MusicBlend.radio(true); } }
+            if MusicBlend.active : Button { text: "Не пополнять"; clicked => { MusicBlend.radio(false); } }
+            Text { text: MusicBlend.busy ? "Запрос к Хабу…" : MusicBlend.searching ? "Результаты поиска" : "Сходство по номерам примеров · от −1 до 1"; color: Theme.muted; font-size: 12px; horizontal-alignment: right; horizontal-stretch: 1; overflow: elide; }
+        }
+        if MusicBlend.status != "" : Text { text: MusicBlend.status; color: Theme.orange; font-size: 13px; wrap: word-wrap; }
+        Rectangle {
+            vertical-stretch: 1; background: Theme.bg; border-radius: 8px;
+            results := ScrollPort {
+                VerticalLayout {
+                    for row[i] in MusicBlend.rows : Rectangle {
+                        height: 64px; background: mod(i, 2) == 0 ? transparent : Theme.panel;
+                        HorizontalLayout {
+                            padding-left: 12px; padding-right: 12px; spacing: 8px; cross-axis-alignment: center;
+                            VerticalLayout {
+                                alignment: center; horizontal-stretch: 1; spacing: 4px; min-width: 0px;
+                                Text { text: row.label; font-weight: 600; color: Theme.text; overflow: elide; }
+                                Text { text: row.detail; font-size: 12px; color: Theme.muted; wrap: word-wrap; overflow: elide; }
+                            }
+                            if MusicBlend.searching : Button { text: "Добавить"; enabled: root.available; clicked => { MusicBlend.add(i); } }
+                            if !MusicBlend.searching : Button { text: "Сравнить звучание"; enabled: !MusicBlend.busy; clicked => { MusicBlend.compare(i); } }
+                            if !MusicBlend.searching : Button { text: "Слушать"; enabled: !MusicBlend.busy; clicked => { MusicBlend.play(i); } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

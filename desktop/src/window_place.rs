@@ -154,11 +154,18 @@ fn save_at(path: &Path, place: Place) -> std::io::Result<bool> {
             "lyrics-size = {}\nlyrics-color = {}\nlyrics-opacity = {}\n",
             look.lyrics_size, look.lyrics_color, look.lyrics_opacity,
         ));
-        for (mode, key) in EFFECTS {
-            let effect = *style(&mut look, mode).unwrap();
+        body.push_str(&format!(
+            "visual-speed = {}\nvisual-economy = {}\nshared-visuals = {}\n",
+            look.visual_speed, look.visual_economy, look.shared_visuals,
+        ));
+        let mut save_style = |key: &str, effect: VisualStyle| {
             if effect != VisualStyle::default() {
                 body.push_str(&format!("effect-{key} = \"{},{},{}\"\n", effect.glow, effect.trail_ms, effect.palette));
             }
+        };
+        save_style("shared", look.shared_effect);
+        for (mode, key) in EFFECTS {
+            save_style(key, *style(&mut look, mode).unwrap());
         }
     }
     match place.visualizer_mode {
@@ -264,6 +271,10 @@ pub fn parse(text: &str) -> Option<Place> {
             "wave-gap" => read_setting(value, &mut appearance.wave_gap, 0..=4),
             "round-bars" => appearance.round_bars = parse_bool(value).unwrap_or(true),
             "animation-speed" => read_setting(value, &mut appearance.speed, 0..=3),
+            "visual-speed" => read_setting(value, &mut appearance.visual_speed, 25..=200),
+            "visual-economy" => appearance.visual_economy = parse_bool(value).unwrap_or(false),
+            "shared-visuals" => appearance.shared_visuals = parse_bool(value).unwrap_or(false),
+            "effect-shared" => appearance.shared_effect = parse_effect(value).unwrap_or_default(),
             "density" => read_setting(value, &mut appearance.density, 0..=2),
             "notice-corner" => read_setting(value, &mut appearance.notice_corner, 0..=4),
             "lyrics-size" => read_setting(value, &mut appearance.lyrics_size, 16..=36),
@@ -423,7 +434,7 @@ mod tests {
         for (i, (mode, _)) in EFFECTS.into_iter().enumerate() {
             place.visualizer_mode = mode;
             *style(&mut place.appearance, mode).unwrap() = VisualStyle {
-                glow: i as i32 * 20, trail_ms: i as i32 * 300, palette: i as i32,
+                glow: i as i32 * 12, trail_ms: i as i32 * 180, palette: (i % 6) as i32,
             };
             save_at(&path, place).unwrap();
             assert_eq!(parse(&std::fs::read_to_string(&path).unwrap()), Some(place));
@@ -434,9 +445,28 @@ mod tests {
     }
 
     #[test]
+    fn switching_back_from_a_shared_style_keeps_the_individual_effect_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("window-place.toml");
+        let mut place = parse("x=1\ny=2\nvisualizer=neon-thread\neffect-neon-thread=51,0,4\n\
+            visual-speed=25\nvisual-economy=true\nshared-visuals=true\neffect-shared=100,1500,2").unwrap();
+        assert_eq!(place.visualizer_mode, VisualizationMode::NeonThread);
+        assert!(place.appearance.visual_economy && place.appearance.shared_visuals);
+        assert_eq!(place.appearance.visual_speed, 25);
+        assert_eq!(place.appearance.shared_effect, VisualStyle { glow: 100, trail_ms: 1500, palette: 2 });
+        assert_eq!(place.appearance.neon_thread, VisualStyle { glow: 51, trail_ms: 0, palette: 4 });
+        for shared in [true, false] {
+            place.appearance.shared_visuals = shared;
+            assert!(save_at(&path, place).unwrap());
+            assert_eq!(parse(&std::fs::read_to_string(&path).unwrap()), Some(place));
+        }
+    }
+
+    #[test]
     fn bad_effect_values_do_not_corrupt_other_modes() {
         let place = parse("x=1\ny=2\nvisualizer=scope-3d\neffect-aurora=10,0,4\neffect-orbit=101,1,2\n\
-            effect-scope-3d=40,-1,0\neffect-plasma=60,1501,0\neffect-galaxy=50,250,6\neffect-liquid-metal=1,2,3,4").unwrap();
+            effect-scope-3d=40,-1,0\neffect-plasma=60,1501,0\neffect-galaxy=50,250,6\neffect-liquid-metal=1,2,3,4\n\
+            visual-speed=201\nvisual-economy=1\nshared-visuals=yes\neffect-shared=101,0,1").unwrap();
         assert_eq!(place.visualizer_mode, VisualizationMode::ScopeDepth);
         assert_eq!(place.appearance, Appearance {
             aurora: VisualStyle { glow: 10, trail_ms: 0, palette: 4 }, ..Appearance::default()

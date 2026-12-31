@@ -5,13 +5,12 @@ mod profiles;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
-use crate::audio_output::{self, Output};
+use crate::audio_output::Output;
 use crate::eq::Settings;
 use crate::{autoeq, feature_context::Context, remote_playback, SoundProfiles, ToolsWindow};
 use calibration::Trial;
@@ -35,9 +34,6 @@ pub(crate) struct State {
     dirty: Option<Instant>,
     saving: Option<thread::JoinHandle<Result<(), String>>>,
     output: Option<Output>,
-    probe: mpsc::SyncSender<()>,
-    detected: mpsc::Receiver<Option<Output>>,
-    next_probe: Instant,
     models: Vec<autoeq::Model>,
     pending: Option<thread::JoinHandle<Result<ResultData, String>>>,
     trial: Option<Trial>,
@@ -54,18 +50,11 @@ pub(crate) fn bind(ctx: &Context, tools: &ToolsWindow, remote: Rc<remote_playbac
             (Profiles::initial(current), None)
         }
     };
-    let (probe, requests) = mpsc::sync_channel(1);
-    let (worker, detected) = mpsc::channel();
-    thread::spawn(move || {
-        while requests.recv().is_ok() {
-            if worker.send(audio_output::detect()).is_err() { break; }
-        }
-    });
     let gains = Rc::new(VecModel::from(vec![0.; 11]));
     ui.set_gains(ModelRc::from(gains.clone()));
     let state = Rc::new(RefCell::new(State {
         ctx: ctx.clone(), remote, profiles, gains, path, dirty: None, saving: None,
-        probe, detected, output: None, next_probe: Instant::now(),
+        output: None,
         models: Vec::new(), pending: None, trial: None, timer: slint::Timer::default(),
     }));
     state.borrow().show(tools);
@@ -164,7 +153,7 @@ impl State {
         let bank = &self.profiles;
         let curve = self.curve();
         let name = self.output.as_ref().map(|o| o.name.as_str()).unwrap_or("не определён · выберите профиль вручную");
-        ui.set_output(slint::format!("Системный выход: {}", name));
+        ui.set_output(slint::format!("Выход плеера: {}", name));
         ui.set_assigned(self.output.as_ref().is_some_and(|o| bank.assigned(o)));
         ui.set_automatic(bank.automatic);
         ui.set_volume_memory(bank.remember_volume);
@@ -318,10 +307,42 @@ impl State {
         }
     }
 
+    pub(crate) fn output_options(&self) -> (bool, bool, bool) {
+        (self.profiles.remember_volume, self.profiles.pause_headphones, self.profiles.resume_headphones)
+    }
+
+    pub(crate) fn set_resume(&mut self, enabled: bool) {
+        self.profiles.resume_headphones = enabled;
+        self.dirty = Some(Instant::now());
+    }
+
+    pub(crate) fn saved_volume(&self, id: &str) -> Option<f32> {
+        if !self.profiles.remember_volume { return None; }
+        self.profiles.volumes.get(id).copied()
+    }
+
+    pub(crate) fn protects(&self, output: &Output) -> bool {
+        self.profiles.disconnected(Some(output), None)
+    }
+
+    // Called while the transport is held. Finish writing the old endpoint's
+    // volume before selecting the new EQ and restoring the new endpoint level.
+    pub(crate) fn route_output(&mut self, t: &ToolsWindow, output: Option<Output>) {
+        if self.output == output { return; }
+        self.capture(t);
+        self.capture_volume();
+        self.output = output;
+        let active = self.profiles.active;
+        self.profiles.select(self.output.as_ref());
+        if active != self.profiles.active || self.trial.is_some() || self.pending.is_some() {
+            self.commit(t, "Аудиовыход изменился.");
+        } else { self.show(t); }
+    }
+
     fn capture_volume(&mut self) {
         if !self.profiles.remember_volume { return; }
         let Some(o) = &self.output else { return };
-        let volume = self.ctx.player.borrow().snapshot().volume;
+        let volume = self.ctx.player.borrow().output_volume();
         if self.profiles.volumes.get(&o.id) != Some(&volume) {
             self.profiles.volumes.insert(o.id.clone(), volume);
             self.dirty = Some(Instant::now());
@@ -332,30 +353,6 @@ impl State {
         self.capture(t);
         self.capture_volume();
         let visible = t.get_active_panel() == PANEL && t.window().is_visible();
-        if (visible || self.profiles.automatic || self.profiles.remember_volume || self.profiles.pause_headphones)
-            && Instant::now() >= self.next_probe {
-            let _ = self.probe.try_send(());
-            let delay = if self.profiles.pause_headphones { 500 } else { 2000 };
-            self.next_probe = Instant::now() + Duration::from_millis(delay);
-        }
-        if let Ok(output) = self.detected.try_recv() {
-            if self.output != output {
-                if self.profiles.disconnected(self.output.as_ref(), output.as_ref()) {
-                    self.ctx.player.borrow_mut().set_paused(true);
-                }
-                if self.profiles.remember_volume {
-                    if let Some(&volume) = output.as_ref().and_then(|o| self.profiles.volumes.get(&o.id)) {
-                        self.ctx.player.borrow_mut().set_volume(volume);
-                    }
-                }
-                self.output = output;
-                let active = self.profiles.active;
-                self.profiles.select(self.output.as_ref());
-                if active != self.profiles.active || self.trial.is_some() {
-                    self.commit(t, "Аудиовыход изменился.");
-                } else { self.show(t); }
-            }
-        }
         if visible {
             self.receive(t);
             self.poll_sample(t);

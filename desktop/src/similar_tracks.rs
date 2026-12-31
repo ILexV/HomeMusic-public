@@ -41,6 +41,24 @@ pub(crate) fn bind(ctx: &Context, window: &ExploreWindow) -> Rc<State> {
     state
 }
 
+pub(crate) fn bind_compare(ctx: &Context, window: &ExploreWindow, studio: &crate::StudioWindow) {
+    let source = window.as_weak();
+    let target = studio.as_weak();
+    let ctx = ctx.clone();
+    window.global::<SimilarBrowser>().on_compare(move |row| {
+        let (Some(window), Some(studio)) = (source.upgrade(), target.upgrade()) else { return };
+        let panel = window.global::<SimilarBrowser>();
+        let Some(second) = track_ref(row_item(&row)) else { return };
+        let first = panel.get_seed_ref();
+        if !crate::compare::supported(&first) || !crate::compare::supported(&second) {
+            panel.set_action_note("Для сравнения нужны записи библиотеки или каталога Deezer".into());
+            return;
+        }
+        let _ = window.hide();
+        crate::compare::open(&ctx, &studio, &first, &second);
+    });
+}
+
 fn row_item(row: &SimilarRow) -> queue::Item {
     queue::Item { id: row.song_id.to_string(), listen_ref: row.track_ref.to_string(),
         title: row.title.to_string(), artist: row.artist.to_string(), album: row.album.to_string(),
@@ -68,11 +86,12 @@ pub(crate) fn bind_sample(ctx: &Context, window: &ExploreWindow, tools: &crate::
         let Some(id) = track_ref(item) else { return };
         let mut player = state.player.borrow_mut();
         let same = panel.get_sample_id().as_str() == id;
-        if active.take().is_some() {
-            player.stop_audition();
+        if let Some((_, _, generation)) = active.take() {
+            let owned = generation == player.audition_generation();
+            if owned { player.stop_audition(); }
             panel.set_sample_id(Default::default());
             panel.set_action_note(Default::default());
-            if same { return; }
+            if same && owned { return; }
         }
         if !session.can_compare() || player.sample_position().is_some() {
             panel.set_action_note("Дождитесь завершения передачи или сравнения".into());
@@ -81,7 +100,7 @@ pub(crate) fn bind_sample(ctx: &Context, window: &ExploreWindow, tools: &crate::
         if !cookie.is_empty() { url.push_str("&sample=1"); }
         match player.audition(&url, &cookie) {
             Ok(()) => {
-                active.set(Some((panel.get_request_id(), Instant::now())));
+                active.set(Some((panel.get_request_id(), Instant::now(), player.audition_generation())));
                 panel.set_sample_id(id.into());
                 panel.set_action_note(format!("Фрагмент · {}", row.title).into());
             }
@@ -92,14 +111,14 @@ pub(crate) fn bind_sample(ctx: &Context, window: &ExploreWindow, tools: &crate::
     let tools = tools.as_weak();
     let player = ctx.player.clone();
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
-        let Some((request, since)) = playing.get() else { return };
+        let Some((request, since, generation)) = playing.get() else { return };
         let Some(w) = weak.upgrade() else { return };
         let panel = w.global::<SimilarBrowser>();
         let other = tools.upgrade().is_some_and(|t| !t.get_recording_audition().is_empty()
             || t.global::<crate::SoundProfiles>().get_playing() != 0);
         let mut player = player.borrow_mut();
         let mut error = None;
-        if !other {
+        if !other && player.audition_generation() == generation {
             if w.window().is_visible() && w.get_similar() && panel.get_request_id() == request
                 && remote.can_compare() && since.elapsed() < Duration::from_secs(60) {
                 match player.poll_audition() {

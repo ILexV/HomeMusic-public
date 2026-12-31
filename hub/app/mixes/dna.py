@@ -185,7 +185,11 @@ async def boosts(user_id: int, refs: list[str]) -> dict[str, float]:
     """Signed ranking deltas for the strongest candidates first. Disabled by default, even after measurement."""
     if not refs:
         return {}
-    saved = await settings(user_id)
+    return await tuned_boosts(user_id, refs, await settings(user_id))
+
+
+async def tuned_boosts(user_id: int, refs: list[str], saved: Settings) -> dict[str, float]:
+    """Apply only the supplied axes, without reading or writing the account's global DNA."""
     active = {axis: (choice.strength if choice.high else -choice.strength) / 100
               for axis, choice in saved.axes.items() if choice.strength}
     if not active:

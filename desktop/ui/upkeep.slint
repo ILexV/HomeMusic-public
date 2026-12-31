@@ -1,0 +1,155 @@
+import { Button, ComboBox } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+export struct UpkeepRow {
+    title: string, amount: string, detail: string, warning: bool, fraction: float,
+}
+
+export global ServerUpkeep {
+    in property <[UpkeepRow]> volumes;
+    in property <[UpkeepRow]> usage;
+    in property <[UpkeepRow]> caches;
+    in property <[UpkeepRow]> history;
+    in property <[UpkeepRow]> sources;
+    in property <bool> busy;
+    in property <bool> ready;
+    in property <string> measured;
+    in property <string> pressure;
+    in property <string> warning;
+    in property <string> token;
+    in-out property <string> status;
+    in-out property <int> confirmation;
+    callback request(int);
+    callback limits();
+}
+
+component Volume inherits Rectangle {
+    in property <UpkeepRow> item;
+    horizontal-stretch: 1; min-width: 0px; border-radius: 10px;
+    background: @linear-gradient(120deg, Theme.orange.mix(Theme.raised, 10%), Theme.bg 90%);
+    VerticalLayout {
+        padding: 11px; spacing: 6px;
+        HorizontalLayout {
+            spacing: 6px; cross-axis-alignment: center;
+            Text { text: root.item.title; color: Theme.text; font-weight: 600; font-size: 15px; }
+            Text {
+                text: root.item.amount; horizontal-stretch: 1; horizontal-alignment: right;
+                font-size: 13px; color: root.item.warning ? Theme.orange : Theme.text; overflow: elide;
+            }
+        }
+        Rectangle {
+            height: 5px; border-radius: 3px; background: Theme.line;
+            Rectangle { height: 100%; width: parent.width * root.item.fraction; border-radius: 3px; background: Theme.orange; }
+        }
+        Text { text: root.item.detail; color: Theme.muted; font-size: 12px; overflow: elide; }
+    }
+    Tooltip { text: @markdown("\{root.item.title} · \{root.item.amount}\n\n\{root.item.detail}"); }
+}
+
+component EntryLine inherits Rectangle {
+    in property <UpkeepRow> item;
+    HorizontalLayout {
+        padding-left: 12px; padding-right: 12px; spacing: 10px; cross-axis-alignment: center;
+        Text { text: root.item.title; width: 183px; color: Theme.text; font-size: 14px; font-weight: 600; overflow: elide; }
+        Text { text: root.item.amount; width: 132px; color: root.item.warning ? Theme.orange : Theme.text; font-size: 13px; overflow: elide; }
+        Text { text: root.item.detail; color: Theme.muted; font-size: 13px; horizontal-stretch: 1; overflow: elide; }
+    }
+    Tooltip { text: @markdown("\{root.item.title} · \{root.item.amount}\n\n\{root.item.detail}"); }
+}
+
+export component UpkeepPanel inherits Rectangle {
+    background: Theme.panel;
+    private property <int> section;
+    private property <int> page;
+    private property <[UpkeepRow]> entries: section == 0 ? ServerUpkeep.usage : section == 1 ? ServerUpkeep.caches
+        : section == 2 ? ServerUpkeep.history : ServerUpkeep.sources;
+    private property <int> pages: max(1, ceil(entries.length / 4));
+    private property <bool> idle: !ServerUpkeep.busy && ServerUpkeep.confirmation == 0;
+    private property <bool> enabled-actions: idle && ServerUpkeep.ready;
+    init => { ServerUpkeep.confirmation = 0; ServerUpkeep.request(0); }
+    changed pages => { root.page = min(root.page, root.pages - 1); }
+    VerticalLayout {
+        padding: 14px; spacing: 8px;
+        HorizontalLayout {
+            height: 32px; spacing: 8px; cross-axis-alignment: center;
+            Text { text: "Обслуживание Хаба"; font-size: 20px; font-weight: 600; color: Theme.text; }
+            Text { text: ServerUpkeep.ready ? ServerUpkeep.measured : ""; color: Theme.muted; font-size: 12px; horizontal-stretch: 1; overflow: elide; }
+            Button { text: "Лимиты кэшей"; enabled: root.enabled-actions; clicked => { ServerUpkeep.limits(); } }
+            Button { text: "Обновить"; enabled: root.idle; clicked => { ServerUpkeep.request(0); } }
+        }
+        if ServerUpkeep.ready : HorizontalLayout {
+            height: 78px; spacing: 9px;
+            for volume in ServerUpkeep.volumes : Volume { item: volume; }
+        }
+        if ServerUpkeep.ready : VerticalLayout {
+            height: 39px; spacing: 3px;
+            Text { text: ServerUpkeep.pressure; color: Theme.text; font-size: 13px; overflow: elide; }
+            Text {
+                text: ServerUpkeep.warning != "" ? ServerUpkeep.warning : "Прогноз по изменению свободного места за 6 ч – 7 дней. Том музыки и Хаба может совпадать.";
+                color: ServerUpkeep.warning != "" ? Theme.orange : Theme.muted; font-size: 12px; overflow: elide;
+            }
+        }
+        if ServerUpkeep.ready : HorizontalLayout {
+            height: 32px; spacing: 8px; cross-axis-alignment: center;
+            ComboBox {
+                accessible-label: "Раздел обслуживания"; width: 223px;
+                model: ["Рост по категориям", "Музыкальные кэши", "Освобождено", "Источники"];
+                current-index <=> root.section;
+                selected(value) => { root.page = 0; }
+            }
+            Text {
+                text: root.section == 0 ? "Объём и изменение за сутки" : root.section == 1 ? "Объём и ограничения"
+                    : root.section == 2 ? "Последние очистки · размер файлов" : "Ежедневная проверка поиска";
+                horizontal-stretch: 1; color: Theme.muted; font-size: 12px; overflow: elide;
+            }
+            Button { text: "Назад"; accessible-label: "Предыдущая страница"; enabled: root.page > 0; clicked => { root.page -= 1; } }
+            Text { text: "\{root.page + 1} / \{root.pages}"; color: Theme.text; font-size: 12px; }
+            Button { text: "Далее"; accessible-label: "Следующая страница"; enabled: root.page + 1 < root.pages; clicked => { root.page += 1; } }
+        }
+        Rectangle {
+            vertical-stretch: 1; min-height: 166px; background: Theme.bg; border-radius: 10px; clip: true;
+            if !ServerUpkeep.ready || root.entries.length == 0 : Text {
+                text: !ServerUpkeep.ready ? "Обслуживание доступно администратору Хаба."
+                    : root.section == 2 ? "Ещё не было очисток кэшей или временных файлов." : "Проверок ещё не было. Можно проверить источники сейчас.";
+                color: Theme.muted; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap;
+            }
+            if ServerUpkeep.ready : VerticalLayout {
+                for index in [0, 1, 2, 3] : Rectangle {
+                    vertical-stretch: 1;
+                    background: mod(index, 2) == 0 ? transparent : Theme.raised.with-alpha(40%);
+                    if root.page * 4 + index < root.entries.length : EntryLine {
+                        width: 100%; height: 100%; item: root.entries[root.page * 4 + index];
+                    }
+                }
+            }
+        }
+        Text {
+            height: 36px; font-size: 13px; wrap: word-wrap; color: ServerUpkeep.confirmation > 0 ? Theme.orange : Theme.muted;
+            text: ServerUpkeep.status != "" ? ServerUpkeep.status : "Поиск временных файлов не затронет библиотеку и личные загрузки. Очистка — только после подтверждения.";
+        }
+        HorizontalLayout {
+            height: 34px; spacing: 8px; alignment: start;
+            if ServerUpkeep.confirmation == 0 : Button {
+                text: "Найти временные файлы"; enabled: root.enabled-actions; clicked => { ServerUpkeep.request(1); }
+            }
+            if ServerUpkeep.confirmation == 0 : Button {
+                text: "Проверить источники…"; enabled: root.enabled-actions;
+                clicked => {
+                    ServerUpkeep.status = "Хаб отправит запрос «Кино — Группа крови» всем подключённым источникам. Проверить сейчас?";
+                    ServerUpkeep.confirmation = 3;
+                }
+            }
+            if ServerUpkeep.confirmation > 0 : Button {
+                text: "Отмена"; clicked => { ServerUpkeep.confirmation = 0; ServerUpkeep.status = ""; }
+            }
+            if ServerUpkeep.confirmation > 0 : Button {
+                text: ServerUpkeep.confirmation == 2 ? "Удалить найденные остатки" : "Начать проверку";
+                enabled: !ServerUpkeep.busy;
+                clicked => {
+                    root.section = ServerUpkeep.confirmation; root.page = 0;
+                    ServerUpkeep.request(ServerUpkeep.confirmation);
+                }
+            }
+        }
+    }
+}

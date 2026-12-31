@@ -12,6 +12,16 @@ import { HifiPanel } from "hifi.slint";
 import { MemoriesPanel } from "memories.slint";
 import { RecoLabPanel } from "reco-lab.slint";
 import { ResourcesPanel } from "resources.slint";
+import { BlendPanel } from "blend.slint";
+import { WorldsPanel } from "worlds.slint";
+import { GalaxyPanel } from "galaxy.slint";
+import { AtmospherePanel } from "atmosphere.slint";
+import { ComparePanel } from "compare.slint";
+import { QueuesPanel } from "queues.slint";
+import { AuditPanel } from "fidelity_check.slint";
+import { EditorPanel } from "editor.slint";
+import { OutputsPanel } from "outputs.slint";
+import { UpkeepPanel } from "upkeep.slint";
 
 export struct QuickRow { title: string, detail: string, icon: string, action: string, bookmark: bool }
 
@@ -43,14 +53,22 @@ export component StudioWindow inherits Window {
     preferred-width: 1040px; preferred-height: 738px; min-width: 840px; min-height: 640px;
     background: Theme.bg; default-font-size: 14px;
     in-out property <int> page;
-    private property <[string]> sections: ["Поиск и закладки", "По описанию", "Статистика", "Библиотека и диск",
-        "Фрагменты", "Музыкальная ДНК", "Приватность", "Маршруты", "Быстрые открытия", "Hi-Fi", "Воспоминания", "Качество", "Ресурсы"];
-    private property <[int]> discovery: [8, 4, 7, 1];
-    private property <[int]> personal: [5, 2, 10, 11, 6];
-    private property <[int]> system: [9, 3, 12];
-    private property <int> group: page == 0 ? 0 : page == 8 || page == 4 || page == 7 || page == 1 ? 1
-        : page == 9 || page == 3 || page == 12 ? 3 : 2;
-    private property <[int]> subpages: group == 2 ? personal : group == 3 ? system : discovery;
+    private property <[{id: int, title: string}]> discovery: [
+        {id: 8, title: "Быстрые открытия"}, {id: 13, title: "По примерам"}, {id: 4, title: "Фрагменты"},
+        {id: 7, title: "Маршруты"}, {id: 15, title: "Галактика"}, {id: 1, title: "По описанию"}];
+    private property <[{id: int, title: string}]> personal: [
+        {id: 5, title: "ДНК"}, {id: 14, title: "Направления"}, {id: 16, title: "Контекст"}, {id: 2, title: "Статистика"},
+        {id: 10, title: "Воспоминания"}, {id: 11, title: "Качество"}, {id: 6, title: "Приватность"}];
+    private property <[{id: int, title: string}]> collection: [
+        {id: 18, title: "Очереди"}, {id: 19, title: "Качество записей"}, {id: 20, title: "Редактор"}, {id: 3, title: "Библиотека и диск"}];
+    private property <[{id: int, title: string}]> system: [
+        {id: 9, title: "Hi-Fi"}, {id: 22, title: "Выходы"}, {id: 17, title: "Сравнение A/B"},
+        {id: 12, title: "Ресурсы"}, {id: 23, title: "Обслуживание"}];
+    private property <int> group: page == 0 ? 0
+        : page == 8 || page == 4 || page == 7 || page == 1 || page == 13 || page == 15 ? 1
+        : page == 18 || page == 19 || page == 20 || page == 3 ? 3
+        : page == 9 || page == 12 || page == 17 || page == 22 || page == 23 ? 4 : 2;
+    private property <[{id: int, title: string}]> subpages: group == 2 ? personal : group == 3 ? collection : group == 4 ? system : discovery;
     in-out property <string> query;
     in property <[QuickRow]> matches;
     in property <string> message;
@@ -83,19 +101,19 @@ export component StudioWindow inherits Window {
             HorizontalLayout {
                 height: 32px; spacing: 6px; cross-axis-alignment: center;
                 Text { text: "СТУДИЯ"; color: Theme.muted; font-size: 11px; font-weight: 700; width: 72px; }
-                for name[i] in ["Поиск и закладки", "Открытия", "Вкус и история", "Звук и система"] : TabButton {
+                for name[i] in ["Поиск и закладки", "Открытия", "Вкус и история", "Коллекция", "Звук и система"] : TabButton {
                     caption: name; selected: root.group == i;
                     clicked => {
                         if i == 0 { root.focus-query(); }
-                        else if i != root.group { root.page = i == 1 ? root.discovery[0] : i == 2 ? root.personal[0] : root.system[0]; }
+                        else if i != root.group { root.page = i == 1 ? root.discovery[0].id : i == 2 ? root.personal[0].id : i == 3 ? root.collection[0].id : root.system[0].id; }
                     }
                 }
             }
             if root.page != 0 : HorizontalLayout {
                 height: 32px; spacing: 4px;
-                for id in root.subpages : TabButton {
-                    caption: root.sections[id]; selected: root.page == id;
-                    clicked => { root.page = id; }
+                for tab in root.subpages : TabButton {
+                    caption: tab.title; selected: root.page == tab.id;
+                    clicked => { root.page = tab.id; }
                 }
             }
             Rectangle { height: 1px; background: Theme.line; }
@@ -113,6 +131,16 @@ export component StudioWindow inherits Window {
                 if root.page == 10 : MemoriesPanel { width: 100%; height: 100%; }
                 if root.page == 11 : RecoLabPanel { width: 100%; height: 100%; }
                 if root.page == 12 : ResourcesPanel { width: 100%; height: 100%; }
+                if root.page == 13 : BlendPanel { width: 100%; height: 100%; }
+                if root.page == 14 : WorldsPanel { width: 100%; height: 100%; }
+                if root.page == 15 : GalaxyPanel { width: 100%; height: 100%; }
+                if root.page == 16 : AtmospherePanel { width: 100%; height: 100%; }
+                if root.page == 17 : ComparePanel { width: 100%; height: 100%; }
+                if root.page == 18 : QueuesPanel { width: 100%; height: 100%; }
+                if root.page == 19 : AuditPanel { width: 100%; height: 100%; }
+                if root.page == 20 : EditorPanel { width: 100%; height: 100%; }
+                if root.page == 22 : OutputsPanel { width: 100%; height: 100%; }
+                if root.page == 23 : UpkeepPanel { width: 100%; height: 100%; }
                 Rectangle {
                     visible: root.page == 0; width: 100%; height: 100%;
                     VerticalLayout {

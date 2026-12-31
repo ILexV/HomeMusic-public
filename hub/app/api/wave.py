@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import StrictBool, StringConstraints
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.medialib import liked
@@ -24,6 +25,20 @@ from app.mixes import discovery, wave
 from app.models import User
 
 router = APIRouter(prefix="/api/wave", tags=["wave"])
+
+# The ordinary wave opts in on every request. Older clients, previews and private
+# playback cannot implicitly inherit a device from a previous request.
+Device = Annotated[str, StringConstraints(max_length=64, pattern=r"^(desktop|mobile|web)-[A-Za-z0-9_-]+$")]
+
+
+class WaveLaunch(WaveStartIn):
+    atmosphere: Device | None = None
+    private_mode: StrictBool = False
+
+
+class WaveMore(WaveNextIn):
+    atmosphere: Device | None = None
+    private_mode: StrictBool = False
 
 
 async def track_outs(s: AsyncSession, cands: list, user_id: int) -> list[WaveTrackOut]:
@@ -77,10 +92,10 @@ async def from_likes(mode: Literal["normal", "exact"] = "normal", user: User = D
 
 
 @router.post("/start", response_model=WaveOut)
-async def start(body: WaveStartIn | None = None, user: User = Depends(current_user),
+async def start(body: WaveLaunch | None = None, user: User = Depends(current_user),
                 s: AsyncSession = Depends(get_session, scope="function")):
     """Start a personal, genre, track or artist wave. Only ready full recordings are handed out."""
-    return await _new_wave(body or WaveStartIn(), user, s)
+    return await _new_wave(body or WaveLaunch(), user, s)
 
 
 @router.post("/preview", response_model=WaveOut)
@@ -90,11 +105,13 @@ async def preview(body: WavePreviewIn, user: User = Depends(current_user),
     return await _new_wave(body, user, s)
 
 
-async def _new_wave(body: WaveStartIn, user: User, s: AsyncSession) -> WaveOut:
+async def _new_wave(body: WaveLaunch | WavePreviewIn, user: User, s: AsyncSession) -> WaveOut:
     try:
         b = await wave.start(user, body.seed.model_dump(exclude_none=True) if body.seed else None, body.mode,
                              origin=body.origin, client=body.client, restart_of=body.restart_of,
-                             request=body.model_dump(mode="json", exclude_none=True, exclude={"avoid"}),
+                             request=body.model_dump(mode="json", exclude_none=True,
+                                                     exclude={"avoid", "private_mode", "atmosphere"}),
+                             device=body.atmosphere if isinstance(body, WaveLaunch) and not body.private_mode else None,
                              preferences=body.preferences.model_dump() if body.preferences is not None else None,
                              preview=body if isinstance(body, WavePreviewIn) else None)
     except wave.WaveError as e:
@@ -125,11 +142,12 @@ async def accept(preview_id: str, user: User = Depends(current_user),
 
 
 @router.post("/{session_id}/next", response_model=WaveOut)
-async def next_(session_id: str, body: WaveNextIn, user: User = Depends(current_user),
+async def next_(session_id: str, body: WaveMore, user: User = Depends(current_user),
                 s: AsyncSession = Depends(get_session, scope="function")):
     """The events since the last call; the next 5 tracks, picked again with them (they replace `queued`)."""
     try:
-        b = await wave.next_batch(user, session_id, body.played, body.queued, steer=body.steer,
+        b = await wave.next_batch(user, session_id, [] if body.private_mode else body.played, body.queued,
+                                 steer=body.steer, device=None if body.private_mode else body.atmosphere,
                                  preferences=body.preferences.model_dump() if body.preferences is not None else None)
     except wave.WaveError as e:
         raise HTTPException(e.status, str(e)) from e

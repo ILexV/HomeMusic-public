@@ -26,6 +26,7 @@ import shutil
 import time
 from pathlib import Path
 
+from app import resources
 from app.config import get_settings
 from app.library.probe import ProbeError, ffmpeg_bin, probe
 from app.library.storage import MIB, read_limits
@@ -115,6 +116,9 @@ async def get(src: Path, ident: str, *, kbps: int | None = None, wait_s: float =
     not be made."""
     if (hit := await cached(ident)) is not None:
         return hit
+    if resources.downloads_paused():
+        served_original(ident)
+        return None, PENDING
     key = key_of(ident)
     if not is_heavy(await bitrate(src, key, kbps)):
         return None, ORIGINAL
@@ -137,7 +141,8 @@ def ensure(src: Path, ident: str, *, kbps: int | None = None) -> asyncio.Task | 
     """Makes the copy in the background if the source is heavy and there is none yet (a mix's songs, a wave's
     tracks). The task ends with the copy; None: nothing to make."""
     key = key_of(ident)
-    if copy_path(key).is_file() or time.monotonic() - _failed.get(key, -FAILED_S) < FAILED_S:
+    if (resources.downloads_paused() or not resources.memory_slots(1) or copy_path(key).is_file()
+            or time.monotonic() - _failed.get(key, -FAILED_S) < FAILED_S):
         return None
     return asyncio.create_task(_ensure(src, key, kbps), context=priority_context(Priority(True)))
 
@@ -236,24 +241,45 @@ def prune(folder: Path, max_bytes: int, busy: set[str] | None = None) -> None:
     encode go too. `busy`: file names to leave alone (being written, just made)."""
     if folder.parent.is_symlink() or folder.is_symlink() or not folder.is_dir():
         return
-    files: list[tuple[float, int, Path]] = []  # what may go
+    files: list[tuple[os.stat_result, Path]] = []
+    opened = None
     total = 0
     for f in folder.iterdir():
         if not re.fullmatch(r"[0-9a-f]{24}\.opus(?:\.part)?", f.name) or f.is_symlink() or not f.is_file():
             continue
-        st = f.stat()
+        st = f.lstat()
+        if st.st_nlink != 1:
+            continue
         if f.name.endswith(".part"):
             if f.name not in (busy or ()) and f.stem not in (busy or ()) and time.time() - st.st_mtime > 3600:
-                f.unlink(missing_ok=True)
+                if opened is None:
+                    opened = resources.open_files()
+                _discard(f, st, opened)
             continue
         total += st.st_size
         if f.name not in (busy or ()):
-            files.append((st.st_mtime, st.st_size, f))
-    for _, size, f in sorted(files, key=lambda x: x[0]):
+            files.append((st, f))
+    for st, f in sorted(files, key=lambda x: x[0].st_mtime):
         if total <= max_bytes:
             break
-        f.unlink(missing_ok=True)
-        total -= size
+        if opened is None:
+            opened = resources.open_files()
+        if _discard(f, st, opened):
+            total -= st.st_size
+
+
+def _discard(path: Path, before: os.stat_result, opened: set[tuple[int, int]]) -> bool:
+    try:
+        if (before.st_dev, before.st_ino) in opened or path.lstat().st_ctime_ns != before.st_ctime_ns:
+            return False
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    if path.parent == root():
+        from app.upkeep import reclaimed
+
+        reclaimed("light", before.st_size)
+    return True
 
 
 def reset() -> None:

@@ -1,0 +1,305 @@
+import { Button, CheckBox } from "std-widgets.slint";
+import { Theme, CoverArt } from "theme.slint";
+
+export enum GalaxyAction { load, previous, next, favorite, discovery, neighbors, play, wave }
+export struct GalaxyDot { u: float, v: float, glow: image, size: int }
+export struct GalaxyLine { u: float, v: float, end-u: float, end-v: float }
+export struct GalaxyCard {
+    shown: bool, u: float, v: float, cover: image, title: string, artist: string, detail: string,
+}
+
+export global MusicGalaxy {
+    in property <[GalaxyDot]> dots;
+    in property <[GalaxyDot]> marks;
+    in property <[GalaxyLine]> lines;
+    in property <GalaxyCard> focus-card;
+    in property <GalaxyCard> tip;
+    in property <float> span-u;
+    in property <float> span-v;
+    in property <int> likes;
+    in property <string> status;
+    in property <string> summary;
+    in property <bool> busy;
+    callback command(GalaxyAction);
+    callback point(float, float, float, bool);
+    callback region(float, float, float, float);
+}
+
+component StarCard inherits Rectangle {
+    in property <GalaxyCard> card;
+    min-width: 0px;
+    HorizontalLayout {
+        spacing: 10px; cross-axis-alignment: center;
+        CoverArt {
+            width: 56px; height: 56px; mark: 30px;
+            cover: root.card.cover; has-cover: root.card.cover.width > 0;
+        }
+        VerticalLayout {
+            alignment: center; spacing: 2px; horizontal-stretch: 1; min-width: 0px;
+            Text { text: root.card.title; color: Theme.text; font-weight: 700; font-size: 15px; overflow: elide; }
+            Text { text: root.card.artist; color: Theme.text; font-size: 13px; overflow: elide; }
+            Text { text: root.card.detail; color: Theme.muted; font-size: 12px; overflow: elide; }
+        }
+    }
+}
+
+export component GalaxyPanel inherits Rectangle {
+    background: Theme.panel;
+    private property <bool> ready: MusicGalaxy.dots.length > 0;
+    private property <bool> selected: MusicGalaxy.marks.length > 0;
+    private property <float> zoom: 1;
+    private property <float> center-u;
+    private property <float> center-v;
+    private property <float> initial-u;
+    private property <float> initial-v;
+    private property <bool> dragging;
+    private property <bool> framing;
+    private property <bool> key-box;
+    private property <length> corner-x;
+    private property <length> corner-y;
+    private property <length> edge-x;
+    private property <length> edge-y;
+    private property <length> scale: zoom * max(1px, min((sky.width - 56px) / max(0.01, MusicGalaxy.span-u),
+        (sky.height - 56px) / max(0.01, MusicGalaxy.span-v)));
+    pure function sx(u: float) -> length { return sky.width / 2 + (u - root.center-u) * root.scale; }
+    pure function sy(v: float) -> length { return sky.height / 2 + (v - root.center-v) * root.scale; }
+    pure function world-u(x: length) -> float { return root.center-u + (x - sky.width / 2) / root.scale; }
+    pure function world-v(y: length) -> float { return root.center-v + (y - sky.height / 2) / root.scale; }
+    function hide-tip() { if MusicGalaxy.tip.shown { MusicGalaxy.point(0, 0, 0, false); } }
+    function pan(u: float, v: float) {
+        root.key-box = false;
+        root.hide-tip();
+        root.center-u = clamp(u, -MusicGalaxy.span-u / 2, MusicGalaxy.span-u / 2);
+        root.center-v = clamp(v, -MusicGalaxy.span-v / 2, MusicGalaxy.span-v / 2);
+    }
+    function resize(factor: float, x: length, y: length) {
+        let u = root.world-u(x);
+        let v = root.world-v(y);
+        root.zoom = clamp(root.zoom * factor, 1, 24);
+        if root.zoom == 1 { root.pan(0, 0); }
+        else { root.pan(u - (x - sky.width / 2) / root.scale, v - (y - sky.height / 2) / root.scale); }
+    }
+    function magnify(factor: float) {
+        root.resize(factor, sky.width / 2, sky.height / 2);
+        if root.selected && root.zoom > 1 { root.pan(MusicGalaxy.focus-card.u, MusicGalaxy.focus-card.v); }
+        keys.focus();
+    }
+    function visit(action: GalaxyAction) {
+        MusicGalaxy.command(action);
+        if root.zoom > 1 && root.selected { root.pan(MusicGalaxy.focus-card.u, MusicGalaxy.focus-card.v); }
+        else { root.pan(0, 0); }
+        keys.focus();
+    }
+    function extend-box(dx: length, dy: length) {
+        if !root.key-box {
+            root.hide-tip();
+            root.corner-x = clamp(root.selected ? root.sx(MusicGalaxy.focus-card.u) : sky.width / 2, 0px, sky.width);
+            root.corner-y = clamp(root.selected ? root.sy(MusicGalaxy.focus-card.v) : sky.height / 2, 0px, sky.height);
+            root.edge-x = root.corner-x; root.edge-y = root.corner-y; root.key-box = true;
+        }
+        root.edge-x = clamp(root.edge-x + dx, 0px, sky.width);
+        root.edge-y = clamp(root.edge-y + dy, 0px, sky.height);
+    }
+    function overview() { root.zoom = 1; root.pan(0, 0); keys.focus(); }
+    init => { MusicGalaxy.command(GalaxyAction.load); keys.focus(); }
+    forward-focus: keys;
+    VerticalLayout {
+        padding: 12px; spacing: 7px;
+        HorizontalLayout {
+            height: 34px; spacing: 10px; cross-axis-alignment: center;
+            Text { text: "Музыкальная галактика"; color: Theme.text; font-size: 20px; font-weight: 600; }
+            Text { text: MusicGalaxy.summary; color: Theme.muted; font-size: 12px; horizontal-stretch: 1; overflow: elide; }
+            Button {
+                text: "Обновить"; enabled: !MusicGalaxy.busy;
+                clicked => { root.overview(); MusicGalaxy.command(GalaxyAction.load); }
+            }
+        }
+        HorizontalLayout {
+            height: 33px; spacing: 6px; cross-axis-alignment: center;
+            Button {
+                text: "−"; width: 38px; enabled: root.ready && root.zoom > 1;
+                accessible-label: "Отдалить"; clicked => { root.magnify(0.67); }
+            }
+            Text { text: "\{round(root.zoom * 100)}%"; width: 52px; horizontal-alignment: center; color: Theme.text; font-size: 13px; }
+            Button {
+                text: "+"; width: 38px; enabled: root.ready && root.zoom < 24;
+                accessible-label: "Приблизить"; clicked => { root.magnify(1.5); }
+            }
+            Button { text: "Вся карта"; enabled: root.ready; clicked => { root.overview(); } }
+            frame := CheckBox {
+                text: "Рамка"; enabled: root.ready;
+                accessible-label: "Выделять область вместо перемещения карты";
+                changed checked => { root.key-box = false; }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Rectangle { width: 10px; height: 10px; border-radius: 5px; background: #ffbd53; }
+            Button {
+                text: "Избранное · \{MusicGalaxy.likes}"; enabled: MusicGalaxy.likes > 0;
+                accessible-label: "Следующая любимая песня"; clicked => { root.visit(GalaxyAction.favorite); }
+            }
+            Rectangle { width: 10px; height: 10px; border-radius: 5px; background: #20d8d0; }
+            Button {
+                text: "Открытия · \{MusicGalaxy.lines.length}"; enabled: MusicGalaxy.lines.length > 0;
+                accessible-label: "Следующая незнакомая песня, похожая на любимую";
+                clicked => { root.visit(GalaxyAction.discovery); }
+            }
+        }
+        sky := Rectangle {
+            vertical-stretch: 1; min-height: 180px; clip: true; border-radius: 12px;
+            background: @linear-gradient(115deg, #111333, #070b20 56%, #101833);
+            Rectangle {
+                x: -0.12 * sky.width; y: -0.45 * sky.height; width: 105%; height: 180%;
+                background: @radial-gradient(circle, #6b409782, #462a8129 54%, #19183800 78%);
+            }
+            Rectangle {
+                x: 0.25 * sky.width; y: -0.55 * sky.height; width: 105%; height: 178%;
+                background: @radial-gradient(circle, #166e8859, #0b3b6000 72%);
+            }
+            if !root.ready : Text {
+                x: 40px; width: parent.width - 80px; color: #d9e5ff; font-size: 15px; wrap: word-wrap;
+                horizontal-alignment: center; vertical-alignment: center;
+                text: MusicGalaxy.busy ? "Строим карту по звучанию песен…" : MusicGalaxy.status;
+            }
+            for line in MusicGalaxy.lines : Path {
+                width: sky.width; height: sky.height; fit: preserve; stroke: #7cfbff60; stroke-width: 1px; fill: transparent;
+                MoveTo { x: root.sx(line.u) / 1px; y: root.sy(line.v) / 1px; }
+                LineTo { x: root.sx(line.end-u) / 1px; y: root.sy(line.end-v) / 1px; }
+            }
+            for star in MusicGalaxy.dots : Image {
+                width: star.size * 1px; height: self.width; source: star.glow;
+                x: root.sx(star.u) - self.width / 2; y: root.sy(star.v) - self.height / 2;
+                visible: self.x > -self.width && self.x < sky.width && self.y > -self.height && self.y < sky.height;
+            }
+            for mark[i] in MusicGalaxy.marks : Rectangle {
+                width: i == 0 ? 26px : 18px; height: self.width; border-radius: self.width / 2;
+                border-width: i == 0 ? 2px : 1px; border-color: i == 0 ? #fff : #d5d8ff;
+                x: root.sx(mark.u) - self.width / 2; y: root.sy(mark.v) - self.height / 2;
+            }
+            if (root.dragging && root.framing) || root.key-box : Rectangle {
+                x: root.key-box ? min(root.corner-x, root.edge-x) : min(area.pressed-x, area.mouse-x);
+                y: root.key-box ? min(root.corner-y, root.edge-y) : min(area.pressed-y, area.mouse-y);
+                width: root.key-box ? abs(root.edge-x - root.corner-x) + 1px : abs(area.mouse-x - area.pressed-x);
+                height: root.key-box ? abs(root.edge-y - root.corner-y) + 1px : abs(area.mouse-y - area.pressed-y);
+                background: #70d4ff29; border-color: #a1ebff; border-width: 1px;
+            }
+            if MusicGalaxy.tip.shown : Rectangle {
+                x: root.sx(MusicGalaxy.tip.u) - 9px; y: root.sy(MusicGalaxy.tip.v) - 9px;
+                width: 18px; height: 18px; border-radius: 9px; border-color: #99fffb; border-width: 1px;
+            }
+            if MusicGalaxy.tip.shown : Rectangle {
+                width: min(sky.width - 16px, 360px); height: 80px;
+                x: clamp(root.sx(MusicGalaxy.tip.u) + 16px, 8px, sky.width - self.width - 8px);
+                y: root.sy(MusicGalaxy.tip.v) > self.height + 22px ? root.sy(MusicGalaxy.tip.v) - self.height - 14px
+                    : root.sy(MusicGalaxy.tip.v) + 14px;
+                background: Theme.panel; border-radius: 9px; border-color: Theme.line; border-width: 1px;
+                StarCard { x: 10px; y: 8px; width: parent.width - 20px; height: parent.height - 16px; card: MusicGalaxy.tip; }
+            }
+            Rectangle { border-width: keys.has-focus ? 2px : 0px; border-color: Theme.orange; border-radius: 12px; }
+            keys := FocusScope {
+                focus-on-click: false;
+                accessible-role: list;
+                accessible-label: root.selected ? "Карта звучания. " + MusicGalaxy.focus-card.artist + " — " + MusicGalaxy.focus-card.title
+                    + ". " + MusicGalaxy.focus-card.detail + ". Выбрано: " + MusicGalaxy.marks.length : "Карта звучания. Выбор стрелками";
+                key-pressed(e) => {
+                    if !root.ready || e.modifiers.control || e.modifiers.alt || e.modifiers.meta { return reject; }
+                    if root.key-box && e.text == Key.Escape { root.key-box = false; return accept; }
+                    if root.key-box && (e.text == Key.Return || e.text == " ") {
+                        MusicGalaxy.region(root.world-u(min(root.corner-x, root.edge-x) - 1px),
+                            root.world-v(min(root.corner-y, root.edge-y) - 1px),
+                            root.world-u(max(root.corner-x, root.edge-x) + 1px),
+                            root.world-v(max(root.corner-y, root.edge-y) + 1px));
+                        root.key-box = false; return accept;
+                    }
+                    if e.text == Key.LeftArrow || e.text == Key.RightArrow || e.text == Key.UpArrow || e.text == Key.DownArrow {
+                        if e.modifiers.shift {
+                            root.pan(root.center-u + (e.text == Key.LeftArrow ? -40px : e.text == Key.RightArrow ? 40px : 0px) / root.scale,
+                                root.center-v + (e.text == Key.UpArrow ? -40px : e.text == Key.DownArrow ? 40px : 0px) / root.scale);
+                        } else if frame.checked {
+                            root.extend-box(e.text == Key.LeftArrow ? -12px : e.text == Key.RightArrow ? 12px : 0px,
+                                e.text == Key.UpArrow ? -12px : e.text == Key.DownArrow ? 12px : 0px);
+                        } else {
+                            root.visit(e.text == Key.LeftArrow ? GalaxyAction.previous : e.text == Key.RightArrow ? GalaxyAction.next
+                                : e.text == Key.UpArrow ? GalaxyAction.favorite : GalaxyAction.discovery);
+                        }
+                        return accept;
+                    }
+                    if e.text == Key.Home { root.overview(); return accept; }
+                    if e.text == "+" || e.text == "=" || e.text == "-" { root.magnify(e.text == "-" ? 0.67 : 1.5); return accept; }
+                    if e.text == " " || e.text == Key.Return {
+                        if !e.repeat && root.selected { MusicGalaxy.command(e.text == " " ? GalaxyAction.neighbors : GalaxyAction.play); }
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+            area := TouchArea {
+                enabled: root.ready;
+                mouse-cursor: frame.checked ? crosshair : MusicGalaxy.tip.shown ? pointer : grab;
+                changed has-hover => { if !self.has-hover { root.hide-tip(); } }
+                scroll-event(event) => {
+                    if !self.pressed && event.delta-y != 0px {
+                        root.resize(event.delta-y > 0px ? 1.22 : 1 / 1.22, self.mouse-x, self.mouse-y);
+                    }
+                    accept
+                }
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                        keys.focus(); root.hide-tip(); root.dragging = false; root.framing = frame.checked; root.key-box = false;
+                        root.initial-u = root.center-u; root.initial-v = root.center-v;
+                    } else if event.kind == PointerEventKind.move {
+                        if self.pressed {
+                            if abs(self.mouse-x - self.pressed-x) + abs(self.mouse-y - self.pressed-y) > 4px { root.dragging = true; }
+                            if root.dragging && !root.framing {
+                                root.pan(root.initial-u + (self.pressed-x - self.mouse-x) / root.scale,
+                                    root.initial-v + (self.pressed-y - self.mouse-y) / root.scale);
+                            }
+                        } else if !root.key-box { MusicGalaxy.point(root.world-u(self.mouse-x), root.world-v(self.mouse-y), 10px / root.scale, false); }
+                    } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                        if !root.dragging {
+                            MusicGalaxy.point(root.world-u(self.mouse-x), root.world-v(self.mouse-y), 12px / root.scale, true);
+                        } else if root.framing {
+                            MusicGalaxy.region(root.world-u(self.pressed-x), root.world-v(self.pressed-y),
+                                root.world-u(clamp(self.mouse-x, 0px, self.width)), root.world-v(clamp(self.mouse-y, 0px, self.height)));
+                        }
+                        root.dragging = false;
+                    } else if event.kind == PointerEventKind.cancel { root.dragging = false; }
+                }
+            }
+        }
+        Text {
+            height: 18px; font-size: 12px; overflow: elide; color: root.ready && MusicGalaxy.status != "" ? Theme.orange : Theme.muted;
+            text: root.key-box ? "Стрелки меняют рамку · Enter — выбрать до 12 звёзд · Esc — отменить"
+                : root.ready && MusicGalaxy.status != "" ? MusicGalaxy.status
+                : frame.checked ? "Выделите до 12 звёзд мышью или стрелками от выбранной песни. Enter — подтвердить рамку."
+                : "Колесо или +/−: масштаб · Перетаскивание или Shift + стрелки: сдвиг · ← → песни · ↑ избранное · ↓ открытия";
+        }
+        HorizontalLayout {
+            height: 66px; spacing: 7px; cross-axis-alignment: center;
+            Rectangle {
+                horizontal-stretch: 1; min-width: 0px; height: 66px;
+                if root.selected : StarCard { width: 100%; height: 100%; card: MusicGalaxy.focus-card; }
+                if !root.selected : Text {
+                    text: "Выберите песню или обведите группу рамкой"; color: Theme.muted; font-size: 13px; overflow: elide;
+                }
+                Tooltip { text: @markdown("\{MusicGalaxy.focus-card.title}\n\{MusicGalaxy.focus-card.artist}\n\{MusicGalaxy.focus-card.detail}"); }
+            }
+            Button {
+                text: "Соседи"; enabled: root.selected && !root.key-box && MusicGalaxy.dots.length > 1;
+                accessible-label: "Выбрать до 12 ближайших звёзд вместе с этой песней";
+                clicked => { MusicGalaxy.command(GalaxyAction.neighbors); }
+            }
+            Button {
+                text: "Слушать · \{MusicGalaxy.marks.length}"; enabled: root.selected && !root.key-box;
+                clicked => { MusicGalaxy.command(GalaxyAction.play); }
+            }
+            Button {
+                text: "Волна по выбору"; enabled: root.selected && !root.key-box;
+                clicked => { MusicGalaxy.command(GalaxyAction.wave); }
+            }
+        }
+        Text {
+            height: 18px; color: Theme.muted; font-size: 12px; overflow: elide;
+            text: "Линии ведут от любимых к незнакомым по звучанию. Расстояния приблизительны. Пробел — соседи, Enter — слушать.";
+        }
+    }
+}

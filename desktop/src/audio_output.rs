@@ -1,5 +1,5 @@
-//! Follow the system playback default used by mpv. Unknown outputs still have an
-//! identity for manual profile assignments; a missing default has none.
+//! Keep the profile identity (including a jack) separate from mpv's AO selector.
+//! An absent default is not the first available speaker.
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -47,8 +47,29 @@ pub(crate) enum Kind {
     Car,
 }
 
-/// Run on the polling worker, not on the UI thread.
-pub(crate) fn detect() -> Option<Output> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Route {
+    pub output: Output,
+    pub device: String,
+    #[cfg(target_os = "linux")]
+    pub pulse_index: Option<u32>,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(crate) struct Inventory {
+    pub routes: Vec<Route>,
+    pub default: Option<String>,
+}
+
+impl Inventory {
+    pub fn find(&self, id: Option<&str>) -> Option<&Route> {
+        let id = id.or(self.default.as_deref())?;
+        self.routes.iter().find(|r| r.output.id == id)
+    }
+}
+
+/// None: monitoring unavailable; Some(empty): the system reports no sinks.
+pub(crate) fn detect() -> Option<Inventory> {
     #[cfg(target_os = "linux")]
     { linux::detect() }
     #[cfg(windows)]
@@ -56,6 +77,9 @@ pub(crate) fn detect() -> Option<Output> {
     #[cfg(not(any(target_os = "linux", windows)))]
     { None }
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) use linux::Subscription;
 
 // Use whole words: "car" in "soundcard" or "Scarlett" isn't a car. Neither
 // a Bluetooth transport/profile nor an analog or digital connector implies a kind.

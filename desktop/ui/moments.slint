@@ -1,5 +1,5 @@
 import { Button } from "std-widgets.slint";
-import { Theme, ScrollPort } from "theme.slint";
+import { Theme, ScrollPort, Glyph, WavePart, WaveMark } from "theme.slint";
 
 export struct MomentRow {
     song-id: string, title: string, artist: string, album: string, label: string,
@@ -13,6 +13,14 @@ export global Moments {
     in property <string> radio-note;
     in property <string> wave-note;
     in property <[float]> wave;
+    in property <[WavePart]> parts;
+    in property <[WaveMark]> marks;
+    in property <string> part-note;
+    in property <string> loop-note;
+    in property <string> loop-range;
+    in property <int> library-seconds;
+    in property <bool> seekable;
+    in property <bool> looping;
     in property <[MomentRow]> rows;
     in property <int> seconds;
     in property <int> start;
@@ -51,14 +59,34 @@ component SelectionWave inherits Rectangle {
         property <float> level: sample < Moments.wave.length ? Moments.wave[sample] : 0;
         x: root.width * t - self.width / 2;
         width: 3px;
-        height: 2px + level * (root.height - 14px);
-        y: (root.height - self.height) / 2;
+        height: 2px + level * (root.height - 32px);
+        y: (root.height - self.height) / 2 + 4px;
         border-radius: 1.5px;
         background: t * Moments.seconds >= Moments.start && t * Moments.seconds <= Moments.end ? Theme.orange : Theme.dim;
     }
+    for part in Moments.parts : Rectangle {
+        x: part.start * parent.width;
+        width: max(0px, (part.end - part.start) * parent.width - 2px);
+        height: 16px; y: 0px;
+        background: (part.label == "Припев" ? Theme.orange : Theme.muted).with-alpha(16%);
+        Text {
+            text: part.label; color: part.label == "Припев" ? Theme.orange : Theme.text;
+            horizontal-alignment: center; vertical-alignment: center; font-size: 10px; overflow: elide;
+        }
+    }
+    for mark in Moments.marks : Rectangle {
+        x: clamp(mark.at * parent.width - self.width / 2, 0px, parent.width - self.width);
+        y: parent.height - self.height;
+        width: 13px; height: 13px; border-radius: 6px; background: Theme.bg;
+        if !mark.replay : Glyph { kind: "heart"; tint: Theme.orange; width: 11px; height: 11px; }
+        if mark.replay : Text {
+            text: "↶"; color: Theme.text; font-weight: 600; font-size: 13px;
+            horizontal-alignment: center; vertical-alignment: center;
+        }
+    }
     if Moments.wave.length == 0 : Text {
         color: Theme.muted; font-size: 13px; horizontal-alignment: center; vertical-alignment: center;
-        text: !Moments.available ? "Нужен трек из библиотеки" : Moments.wave-note != "" ? Moments.wave-note : "Выберите время на шкале";
+        text: !Moments.available ? "Включите трек с перемоткой" : Moments.wave-note != "" ? Moments.wave-note : "Выберите время на шкале";
     }
     for edge in [Moments.start, Moments.end] : Rectangle {
         visible: Moments.available;
@@ -87,11 +115,22 @@ export component MomentsPanel inherits Rectangle {
     background: Theme.panel;
     private property <bool> ready: Moments.available && !Moments.busy;
     private property <int> length-s: Moments.end - Moments.start;
+    private property <bool> searchable: root.ready && root.length-s >= 4 && root.length-s <= 30
+        && Moments.end <= Moments.library-seconds;
     VerticalLayout {
         padding: 14px; spacing: 8px;
         HorizontalLayout {
             spacing: 8px; cross-axis-alignment: center;
-            Text { text: "По фрагменту"; font-size: 20px; font-weight: 600; color: Theme.text; horizontal-stretch: 1; }
+            Text { text: "Фрагменты"; font-size: 20px; font-weight: 600; color: Theme.text; horizontal-stretch: 1; }
+            Button {
+                text: Moments.looping ? "Обновить A–B" : "Повторять A–B";
+                enabled: root.ready && Moments.seekable && !Moments.source-changed;
+                clicked => { Moments.request("loop"); }
+            }
+            Button {
+                text: "Снять повтор"; enabled: Moments.looping;
+                clicked => { Moments.request("release"); }
+            }
             Button {
                 text: Moments.source-changed ? "Взять новый трек" : "От позиции плеера"; enabled: !Moments.busy;
                 clicked => { list.scroll-y = 0px; Moments.current(); }
@@ -101,46 +140,67 @@ export component MomentsPanel inherits Rectangle {
         HorizontalLayout {
             spacing: 8px; cross-axis-alignment: center;
             Text { text: Moments.title; color: Theme.text; font-size: 15px; horizontal-stretch: 1; overflow: elide; }
+            if Moments.parts.length > 0 : Text { text: "Части · оценка по звуку"; color: Theme.muted; font-size: 12px; }
             Text { text: Moments.range-label; color: Theme.orange; font-weight: 600; font-size: 15px; }
         }
-        SelectionWave { height: 78px; }
+        SelectionWave { height: 80px; }
         HorizontalLayout {
             spacing: 6px; cross-axis-alignment: center;
             Text {
-                text: "Выделите 4–30 с мышью или кнопками";
+                color: Moments.loop-note != "" || Moments.looping ? Theme.orange : Theme.muted;
+                font-size: 12px; overflow: elide; horizontal-stretch: 1;
+                text: Moments.loop-note != "" ? Moments.loop-note : Moments.looping ? "Повтор A–B: " + Moments.loop-range
+                    : Moments.available ? Moments.part-note : "Сначала выберите запись";
+            }
+            Text { text: "♥ Любимое   ↶ Возврат"; color: Theme.muted; font-size: 12px; }
+            Button {
+                text: "К части"; accessible-label: "Выделить следующую часть песни · оценка по звуку";
+                enabled: root.ready && Moments.parts.length > 0;
+                clicked => { Moments.request("part"); }
+            }
+            Button {
+                text: "К метке"; accessible-label: "Выделить от следующей отметки любимого момента или возврата";
+                enabled: root.ready && Moments.marks.length > 0;
+                clicked => { Moments.request("mark"); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 6px; cross-axis-alignment: center;
+            Text {
+                text: "На волне плеера выделяйте правой кнопкой";
                 color: Theme.muted; font-size: 12px; horizontal-stretch: 1; overflow: elide;
             }
             Text { text: "Начало"; font-size: 13px; color: Theme.text; }
             Button {
                 text: "−1 с"; accessible-label: "Начало на секунду раньше";
-                enabled: root.ready && Moments.start > 0 && root.length-s < 30;
+                enabled: root.ready && Moments.start > 0;
                 clicked => { Moments.pick(Moments.start - 1, Moments.end); }
             }
             Button {
                 text: "+1 с"; accessible-label: "Начало на секунду позже";
-                enabled: root.ready && root.length-s > 4;
+                enabled: root.ready && root.length-s > 1;
                 clicked => { Moments.pick(Moments.start + 1, Moments.end); }
             }
             Text { text: "Конец"; font-size: 13px; color: Theme.text; }
             Button {
                 text: "−1 с"; accessible-label: "Конец на секунду раньше";
-                enabled: root.ready && root.length-s > 4;
+                enabled: root.ready && root.length-s > 1;
                 clicked => { Moments.pick(Moments.start, Moments.end - 1); }
             }
             Button {
                 text: "+1 с"; accessible-label: "Конец на секунду позже";
-                enabled: root.ready && Moments.end < Moments.seconds && root.length-s < 30;
+                enabled: root.ready && Moments.end < Moments.seconds;
                 clicked => { Moments.pick(Moments.start, Moments.end + 1); }
             }
         }
         HorizontalLayout {
             spacing: 8px;
-            Button { text: "Найти похожее"; enabled: root.ready; clicked => { list.scroll-y = 0px; Moments.request("find"); } }
-            Button { text: "Искать дальше"; enabled: root.ready && Moments.more; clicked => { list.scroll-y = 0px; Moments.request("more"); } }
-            Button { text: "Запустить волну"; enabled: root.ready; clicked => { list.scroll-y = 0px; Moments.request("wave"); } }
+            Button { text: "Найти похожее"; enabled: root.searchable; clicked => { list.scroll-y = 0px; Moments.request("find"); } }
+            Button { text: "Искать дальше"; enabled: root.searchable && Moments.more; clicked => { list.scroll-y = 0px; Moments.request("more"); } }
+            Button { text: "Запустить волну"; enabled: root.searchable; clicked => { list.scroll-y = 0px; Moments.request("wave"); } }
             Button {
                 text: Moments.private-mode ? "Приватный режим" : "Запомнить для меня";
-                enabled: root.ready && !Moments.private-mode;
+                enabled: root.searchable && !Moments.private-mode;
                 clicked => { list.scroll-y = 0px; Moments.request("save"); }
             }
         }
@@ -156,7 +216,9 @@ export component MomentsPanel inherits Rectangle {
                     padding: 10px;
                     Text {
                         text: Moments.busy ? "Запрос к Хабу…" : Moments.status != "" ? Moments.status
-                            : "Поиск сравнит звучание с фрагментами других записей. Очередь изменится только при запуске воспроизведения.";
+                            : Moments.library-seconds == 0 ? "Для поиска и сохранения нужен трек из библиотеки Хаба без замены файла. Повтор A–B работает и для локальных записей."
+                            : !root.searchable ? "Для поиска и сохранения выделите 4–30 секунд в пределах записи Хаба. Повтор A–B не ограничен 30 секундами."
+                            : "Поиск сравнит 4–30 секунд с фрагментами других записей. Для повтора выделите участок и нажмите «Повторять A–B».";
                         wrap: word-wrap; color: Moments.status == "" || Moments.rows.length > 0 ? Theme.muted : Theme.orange;
                         font-size: 13px;
                     }

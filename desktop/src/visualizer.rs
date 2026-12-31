@@ -9,10 +9,12 @@ use crate::{chroma::Chroma, player::{MeterMode, SCOPE_POINTS, VECTOR_RATE, VECTO
 
 mod art;
 
-pub(super) const EFFECTS: [(VisualizationMode, &str); 6] = [
+pub(super) const EFFECTS: [(VisualizationMode, &str); 9] = [
     (VisualizationMode::Aurora, "aurora"), (VisualizationMode::Orbit, "orbit"),
     (VisualizationMode::Plasma, "plasma"), (VisualizationMode::Galaxy, "galaxy"),
-    (VisualizationMode::ScopeDepth, "scope-3d"), (VisualizationMode::LiquidMetal, "liquid-metal"),
+    (VisualizationMode::ScopeDepth, "scope-3d"), (VisualizationMode::SpectralTunnel, "spectral-tunnel"),
+    (VisualizationMode::LiquidMetal, "liquid-metal"), (VisualizationMode::NeonThread, "neon-thread"),
+    (VisualizationMode::SoundSphere, "sound-sphere"),
 ];
 
 pub(super) fn style(look: &mut Appearance, mode: VisualizationMode) -> Option<&mut VisualStyle> {
@@ -23,6 +25,9 @@ pub(super) fn style(look: &mut Appearance, mode: VisualizationMode) -> Option<&m
         VisualizationMode::Galaxy => &mut look.galaxy,
         VisualizationMode::ScopeDepth => &mut look.scope_depth,
         VisualizationMode::LiquidMetal => &mut look.liquid_metal,
+        VisualizationMode::SpectralTunnel => &mut look.spectral_tunnel,
+        VisualizationMode::NeonThread => &mut look.neon_thread,
+        VisualizationMode::SoundSphere => &mut look.sound_sphere,
         _ => return None,
     })
 }
@@ -41,7 +46,9 @@ pub(super) fn bind_previews(ui: &AppWindow, tools: &crate::ToolsWindow) {
     });
     let player = ui.as_weak();
     tools.global::<crate::Theme>().on_show_visual(move |mode| {
-        if let Some(ui) = player.upgrade() { ui.set_visualizer_mode(mode); }
+        if let Some(ui) = player.upgrade() {
+            if ui.get_music_mode() { ui.set_stage_mode(mode); } else { ui.set_visualizer_mode(mode); }
+        }
     });
 }
 
@@ -290,6 +297,11 @@ impl Meter {
         let theme = ui.global::<crate::Theme>();
         let motion = theme.get_motion();
         let playing = ui.get_playing() && !ui.get_playback_busy() && !ui.get_playback_error();
+        let artwork = visible && EFFECTS.iter().any(|&(m, _)| m == view);
+        if stage {
+            let moving = visible && playing && !(artwork && theme.get_look().visual_economy);
+            ui.global::<crate::Stage>().set_backdrop_running(moving);
+        }
         if visible && view == VisualizationMode::Vinyl && motion > 0.0 && playing {
             theme.set_vinyl_degrees(self.vinyl.advance(Instant::now(), motion));
         } else {
@@ -319,13 +331,15 @@ impl Meter {
         let tap = match mode {
             VisualizationMode::Cover | VisualizationMode::Vinyl => MeterMode::Off,
             VisualizationMode::Stereo | VisualizationMode::AnalogVu => MeterMode::Stereo,
-            VisualizationMode::Spectrum | VisualizationMode::CircularSpectrum | VisualizationMode::Waterfall
-            | VisualizationMode::Aurora | VisualizationMode::Plasma | VisualizationMode::Galaxy | VisualizationMode::LiquidMetal => MeterMode::Spectrum,
             VisualizationMode::Scope => MeterMode::Scope,
             VisualizationMode::Chroma => MeterMode::Chroma,
-            VisualizationMode::Vectorscope | VisualizationMode::StereoBloom | VisualizationMode::Orbit | VisualizationMode::ScopeDepth => MeterMode::Vectorscope,
+            VisualizationMode::Vectorscope | VisualizationMode::StereoBloom => MeterMode::Vectorscope,
+            _ if art::uses_stereo(mode) => MeterMode::Vectorscope,
+            _ => MeterMode::Spectrum,
         };
-        player.set_meter_mode(if stage && motion == 0.0 { MeterMode::Off } else { tap });
+        // A stationary camera still shows real audio, just as in the inline view.
+        let suspended = if artwork { !playing || player.processing().pure } else { stage && motion == 0.0 };
+        player.set_meter_mode(if suspended { MeterMode::Off } else { tap });
         if mode != self.active {
             match self.active {
                 VisualizationMode::Stereo | VisualizationMode::AnalogVu => {
@@ -352,7 +366,7 @@ impl Meter {
             self.active = mode;
             self.last_sample = None;
         }
-        if (stage && (motion == 0.0 || !playing)) || (!playing && EFFECTS.iter().any(|&(m, _)| m == mode)) {
+        if suspended || (stage && !playing) {
             self.last_sample = None;
             if let Some(plot) = &mut self.waterfall { plot.freeze(); }
             if let Some(notes) = &mut self.notes { notes.plot.freeze(); }
@@ -444,30 +458,33 @@ impl Meter {
     }
 
     fn update_art(&mut self, ui: &AppWindow, player: &Player) {
-        // The frame timer may fire just before the transport observes a pause.
-        if !ui.get_playing() || ui.get_playback_busy() || ui.get_playback_error() { return; }
+        // The frame timer may fire just before the transport observes a pause or hide.
+        if !ui.get_playing() || ui.get_playback_busy() || ui.get_playback_error() || player.processing().pure
+            || !ui.window().is_visible() || ui.window().is_minimized() { return; }
         let logical = ui.get_vectorscope_edge();
         if logical <= 0.0 { return; }
-        // Limit full-field work to every other display tick. Only consume PCM
-        // when drawing; the tap keeps the unread suffix across skipped ticks.
+        // Only consume PCM when drawing; the tap keeps the unread suffix
+        // across skipped ticks. Keep exposure and motion on elapsed time.
+        let theme = ui.global::<crate::Theme>();
+        let mut look = theme.get_look();
+        let interval = Duration::from_millis(if look.visual_economy { 62 } else { 28 });
         let now = Instant::now();
-        if self.last_sample.is_some_and(|last| now - last < Duration::from_millis(28)) { return; }
+        if self.last_sample.is_some_and(|last| now - last < interval) { return; }
         let elapsed = self.last_sample.replace(now).map_or(1.0 / 30.0, |last| (now - last).as_secs_f32());
         let mode = self.active;
-        let theme = ui.global::<crate::Theme>();
-        let style = *style(&mut theme.get_look(), mode).unwrap();
-        let edge = art::Art::resolution(mode, logical * ui.window().scale_factor());
+        let style = if look.shared_visuals { look.shared_effect } else { *style(&mut look, mode).unwrap() };
+        let edge = art::Art::resolution(mode, logical * ui.window().scale_factor(), look.visual_economy);
         let display = self.art.get_or_insert_with(|| Box::new(ArtDisplay {
             plot: art::Art::new(mode, edge, style), range: StereoRange::new(),
             last_pcm: None,
-            pcm: matches!(mode, VisualizationMode::Orbit | VisualizationMode::ScopeDepth)
+            pcm: art::uses_stereo(mode)
                 .then(|| Box::new([[0.0; 2]; VECTOR_SAMPLES])),
         }));
         let input = if let Some(pcm) = &mut display.pcm {
             let samples = player.vectorscope_samples(pcm);
             if !samples.is_empty() {
                 display.last_pcm = Some(now);
-            } else if mode == VisualizationMode::ScopeDepth && style.trail_ms == 0
+            } else if mode != VisualizationMode::Orbit && style.trail_ms == 0
                 && display.last_pcm.is_some_and(|last| now - last < Duration::from_millis(250))
             {
                 // No new packet is not a silent frame. With no persistence,
@@ -484,7 +501,9 @@ impl Meter {
             art::Input::Bands(bands)
         };
         display.plot.resize(edge);
-        ui.set_visualizer_image(display.plot.draw(input, elapsed, theme.get_motion(), style));
+        let motion = theme.get_motion();
+        let speed = if motion > 0.0 { look.visual_speed as f32 / (100.0 * motion) } else { 0.0 };
+        ui.set_visualizer_image(display.plot.draw(input, elapsed, speed, style));
     }
 
     fn elapsed(&mut self) -> f32 {
@@ -528,6 +547,52 @@ impl Meter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hidden_or_paused_stage_keeps_its_frame_and_resumes_at_the_new_quality() {
+        let (ui, advance) = crate::tests::offscreen_player();
+        let mut player = Player::open(crate::player::PlayerOptions { null_audio: true });
+        let mut meter = Meter::default();
+        ui.window().set_size(slint::PhysicalSize::new(1040, 738));
+        ui.set_music_mode(true);
+        ui.set_stage_mode(VisualizationMode::LiquidMetal);
+        ui.set_playing(true);
+        advance(30);
+        ui.window().take_snapshot().unwrap();
+        advance(30);
+        assert!(meter.sync_mode(&ui, &mut player));
+        meter.update(&ui, &player);
+        let full = ui.get_visualizer_image().size();
+        assert!(full.width > 128);
+        ui.set_playing(false);
+        assert!(!meter.sync_mode(&ui, &mut player));
+        ui.global::<crate::Theme>().set_look(Appearance { visual_economy: true, ..Appearance::default() });
+        meter.update(&ui, &player);
+        assert_eq!(ui.get_visualizer_image().size(), full);
+        ui.hide().unwrap();
+        ui.set_playing(true);
+        assert!(!meter.sync_mode(&ui, &mut player));
+        assert_eq!(ui.get_visualizer_image().size(), full);
+        ui.show().unwrap();
+        assert!(meter.sync_mode(&ui, &mut player));
+        meter.update(&ui, &player);
+        let reduced = ui.get_visualizer_image().size();
+        assert!(reduced.width > 0 && reduced.width < full.width);
+    }
+
+    #[test]
+    fn showing_an_effect_from_settings_targets_the_visible_player() {
+        let (ui, _) = crate::tests::offscreen_player();
+        let tools = crate::ToolsWindow::new().unwrap();
+        bind_previews(&ui, &tools);
+        let theme = tools.global::<crate::Theme>();
+        theme.invoke_show_visual(VisualizationMode::SoundSphere);
+        assert_eq!(ui.get_visualizer_mode(), VisualizationMode::SoundSphere);
+        ui.set_music_mode(true);
+        theme.invoke_show_visual(VisualizationMode::NeonThread);
+        assert_eq!(ui.get_stage_mode(), VisualizationMode::NeonThread);
+        assert_eq!(ui.get_visualizer_mode(), VisualizationMode::SoundSphere);
+    }
 
     #[test]
     fn vinyl_resumes_at_the_same_angle_even_after_a_long_pause() {

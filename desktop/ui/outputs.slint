@@ -1,0 +1,170 @@
+import { Button, CheckBox, Slider } from "std-widgets.slint";
+import { Theme, Glyph, ScrollPort } from "theme.slint";
+
+export struct OutputRow { name: string, driver: string, selected: bool, system: bool, saved: int }
+
+export global AudioOutputs {
+    in property <[OutputRow]> rows;
+    in property <string> current;
+    in property <string> system;
+    in property <string> status;
+    in property <string> warning;
+    in property <bool> blocked;
+    in property <bool> follow;
+    in property <bool> memory;
+    in property <bool> protect;
+    in property <bool> recover;
+    in property <int> volume;
+    callback pick(int);
+    callback confirm(int);
+    callback option(int);
+    callback level(int);
+    callback refresh();
+}
+
+component OutputPick inherits Rectangle {
+    in property <OutputRow> item;
+    in property <bool> enabled;
+    callback choose();
+    callback reveal();
+    width: 120px; height: 32px; border-radius: 7px;
+    background: area.has-hover && root.enabled ? Theme.line : Theme.panel;
+    border-color: key.has-focus ? Theme.orange : Theme.line;
+    border-width: key.has-focus ? 2px : 1px;
+    accessible-role: button;
+    accessible-label: action.text + " · " + root.item.name;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.choose(); } }
+    action := Text {
+        text: root.item.selected ? AudioOutputs.follow ? "Закрепить" : "Закреплено" : "Выбрать";
+        color: root.enabled ? Theme.text : Theme.muted; font-size: 13px;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    key := FocusScope {
+        enabled: root.enabled;
+        changed has-focus => { if self.has-focus { root.reveal(); } }
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " { if !e.repeat { root.choose(); } return accept; }
+            return reject;
+        }
+    }
+    area := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.choose(); } }
+}
+
+export component OutputsPanel inherits Rectangle {
+    background: Theme.panel;
+    vertical-stretch: 1;
+    VerticalLayout {
+        padding: 14px; spacing: 8px;
+        HorizontalLayout {
+            height: 34px; spacing: 10px; cross-axis-alignment: center;
+            Text { text: "Аудиовыходы"; color: Theme.text; font-size: 20px; font-weight: 600; }
+            Text {
+                horizontal-stretch: 1; horizontal-alignment: right; overflow: elide;
+                text: AudioOutputs.system == "" ? "Системный выход не определён" : "Системный: " + AudioOutputs.system;
+                color: Theme.muted; font-size: 13px;
+            }
+            Button { text: "Обновить"; accessible-label: "Обновить список аудиовыходов"; clicked => { AudioOutputs.refresh(); } }
+        }
+        Rectangle {
+            height: 66px; border-radius: 9px;
+            background: @linear-gradient(112deg, Theme.orange.mix(Theme.panel, 12%), Theme.bg 85%);
+            HorizontalLayout {
+                padding: 12px; spacing: 12px; cross-axis-alignment: center;
+                Glyph { kind: "speaker"; tint: Theme.orange; width: 22px; height: 22px; }
+                VerticalLayout {
+                    horizontal-stretch: 1; alignment: center; spacing: 3px;
+                    Text {
+                        text: AudioOutputs.blocked ? "ВЫВОД ПРИОСТАНОВЛЕН" : AudioOutputs.follow ? "ПО ВЫБОРУ СИСТЕМЫ" : "ВЫБРАНО В ПЛЕЕРЕ";
+                        color: Theme.orange; font-size: 11px; font-weight: 700;
+                    }
+                    Text { text: AudioOutputs.current; color: Theme.text; font-size: 15px; font-weight: 600; overflow: elide; }
+                }
+                Slider {
+                    width: 150px; minimum: 0; maximum: 100; step: 1; value: AudioOutputs.volume;
+                    accessible-label: "Громкость плеера в процентах";
+                    changed(value) => { AudioOutputs.level(round(value)); }
+                }
+                Text { width: 46px; horizontal-alignment: right; text: AudioOutputs.volume + "%"; color: Theme.text; }
+                Button {
+                    text: "Как в системе"; enabled: AudioOutputs.system != "" && (!AudioOutputs.follow || AudioOutputs.blocked);
+                    clicked => { AudioOutputs.pick(-1); }
+                }
+            }
+        }
+        Rectangle {
+            height: 45px;
+            if AudioOutputs.warning == "" : Text {
+                text: AudioOutputs.status; wrap: word-wrap; overflow: elide; vertical-alignment: center;
+                color: AudioOutputs.blocked ? Theme.orange : Theme.muted;
+            }
+            if AudioOutputs.warning != "" : HorizontalLayout {
+                spacing: 6px; cross-axis-alignment: center;
+                Text {
+                    text: AudioOutputs.warning; color: Theme.orange; horizontal-stretch: 1; font-weight: 600; overflow: elide;
+                    Tooltip { text: @markdown("\{AudioOutputs.warning}"); }
+                }
+                Button { text: "Не повышать"; clicked => { AudioOutputs.confirm(1); } }
+                Button { text: "Повысить"; accessible-label: AudioOutputs.warning + ". Повысить громкость"; clicked => { AudioOutputs.confirm(2); } }
+                Button { text: "Отмена"; clicked => { AudioOutputs.confirm(0); } }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1; min-height: 60px;
+            if AudioOutputs.rows.length == 0 : Text {
+                text: "Нет доступных устройств. Проверьте подключение и обновите список.";
+                wrap: word-wrap; color: Theme.muted; horizontal-alignment: center; vertical-alignment: center;
+            }
+            list := ScrollPort {
+                for row[index] in AudioOutputs.rows : Rectangle {
+                    height: 57px;
+                    Rectangle { height: 53px; border-radius: 7px; background: row.selected ? Theme.orange.with-alpha(10%) : Theme.raised; }
+                    HorizontalLayout {
+                        padding-left: 12px; padding-right: 10px; padding-bottom: 4px; spacing: 10px; cross-axis-alignment: center;
+                        VerticalLayout {
+                            horizontal-stretch: 1; alignment: center; spacing: 3px;
+                            Text { text: row.name; overflow: elide; color: Theme.text; font-size: 14px; font-weight: 600; }
+                            Text {
+                                text: row.driver + (row.system ? " · Системный" : "") + (row.selected ? " · Выбран" : "");
+                                color: row.selected ? Theme.orange : Theme.muted; font-size: 12px;
+                            }
+                        }
+                        Text {
+                            text: row.selected ? AudioOutputs.volume + "%" : row.saved >= 0 ? "Сохранено: " + row.saved + "%" : "Текущий уровень";
+                            color: Theme.muted; font-size: 13px;
+                        }
+                        OutputPick {
+                            item: row; enabled: !row.selected || AudioOutputs.follow;
+                            choose => { AudioOutputs.pick(index); }
+                            reveal => {
+                                if list.scroll-y + index * 57px < 0px { list.scroll-y = -index * 57px; }
+                                else if list.scroll-y + (index + 1) * 57px > list.height { list.scroll-y = list.height - (index + 1) * 57px; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.line; }
+        HorizontalLayout {
+            spacing: 12px;
+            CheckBox {
+                text: "Громкость для каждого выхода"; checked: AudioOutputs.memory;
+                toggled => { AudioOutputs.option(0); }
+            }
+            CheckBox {
+                text: "Пауза при отключении наушников"; checked: AudioOutputs.protect;
+                toggled => { AudioOutputs.option(1); }
+            }
+        }
+        CheckBox {
+            text: "Продолжить, если те же наушники вернулись в течение 10 секунд";
+            enabled: AudioOutputs.protect; checked: AudioOutputs.recover;
+            toggled => { AudioOutputs.option(2); }
+        }
+        Text {
+            text: "Защита зависит от уведомлений системы: при смене разъёма возможен короткий звук. Сравниваются уровни плеера, а не фактическая громкость устройств.";
+            color: Theme.muted; font-size: 12px; wrap: word-wrap;
+        }
+    }
+}

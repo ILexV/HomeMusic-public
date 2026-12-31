@@ -108,6 +108,19 @@ pub(crate) fn bind(ctx: &Context, browser: &Rc<RefCell<Browser>>, tools: &crate:
         marks: Bookmarks::load(path, account), actions: Vec::new(), search: None, pending: None,
         playlists_loaded: false, sleep: None, last_second: None, now: None,
     }));
+    let target = ui.as_weak();
+    ui.global::<VolumeWheel>().on_outputs(move || {
+        if let Some(ui) = target.upgrade() { ui.invoke_open_studio(22); }
+    });
+    let weak = Rc::downgrade(&state);
+    ui.global::<crate::SignalWave>().on_bookmarks(move || {
+        let Some(state) = weak.upgrade() else { return Default::default() };
+        let Ok(s) = state.try_borrow() else { return Default::default() };
+        let Ok(q) = s.ctx.queue.try_borrow() else { return Default::default() };
+        let (Some(item), Ok(marks)) = (q.current(), &s.marks) else { return Default::default() };
+        ModelRc::new(VecModel::from(marks.entries.iter().filter(|(i, _)| same_recording(i, item))
+            .map(|(_, at)| *at).take(32).collect::<Vec<_>>()))
+    });
     let weak = Rc::downgrade(&state);
     ui.on_open_studio(move |page| {
         let Some(state) = weak.upgrade() else { return };
@@ -302,6 +315,11 @@ impl State {
             ("Быстрые открытия", Action::Page(8)), ("Аудиофильский режим и эквалайзер", Action::Page(9)),
             ("Воспоминания и музыкальный архив", Action::Page(10)), ("Качество рекомендаций", Action::Page(11)),
             ("Монитор ресурсов", Action::Page(12)), ("Библиотека и диск", Action::Page(3)),
+            ("Общее звучание нескольких песен", Action::Page(13)), ("Направления вкуса", Action::Page(14)),
+            ("Музыкальная галактика", Action::Page(15)), ("Контекст Волны", Action::Page(16)),
+            ("Сравнить звучание двух треков", Action::Page(17)), ("Управление очередями", Action::Page(18)),
+            ("Качество файлов и версии записей", Action::Page(19)), ("Редактор тегов и обложек", Action::Page(20)),
+            ("Устройства вывода звука", Action::Page(22)), ("Обслуживание сервера", Action::Page(23)),
             ("Главная", Action::Section("home")), ("Понравившиеся", Action::Section("liked")),
             ("Плейлисты", Action::Section("playlists")), ("Альбомы и исполнители", Action::Section("albums")),
             ("Звук и переходы", Action::Settings(0)), ("Текст песни и перевод", Action::Settings(4)), ("Профили EQ", Action::Settings(9)),
@@ -405,7 +423,15 @@ impl State {
             marks.insert(item, position as f32)
         };
         match result {
-            Ok(()) => { if remove.is_none() { w.set_query(Default::default()); } self.update(&w, false); }
+            Ok(()) => {
+                if remove.is_none() { w.set_query(Default::default()); }
+                self.update(&w, false);
+                // The marks callback reads this State, so release its mutable borrow first.
+                let ui = self.ctx.ui.clone();
+                slint::Timer::single_shot(Duration::ZERO, move || {
+                    if let Some(ui) = ui.upgrade() { ui.global::<crate::SignalWave>().invoke_refresh_marks(); }
+                });
+            }
             Err(e) => w.set_message(e.into()),
         }
     }

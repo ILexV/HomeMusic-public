@@ -100,19 +100,24 @@ async def recover_stale() -> int:
 
 
 def background_slots() -> int:
-    """Reserve playback capacity while allowing one background job to make progress."""
+    """Reserve playback capacity, stopping new background jobs at critical memory pressure."""
     from app import resources
 
     workers = get_settings().cfg.jobs.workers
-    if resources.active():
-        return int(workers > 1)
-    return max(1, workers - 1)
+    slots = int(workers > 1) if resources.active() else max(1, workers - 1)
+    return resources.memory_slots(slots)
+
+
+def _admission() -> dict:
+    from app import resources
+
+    return {"bg": background_slots(), "paused": resources.downloads_paused()}
 
 
 # a queued job a worker may take now: urgent, or background while a background slot is free
 _CLAIMABLE = (
-    "status='queued' AND (priority >= 0 OR "
-    "(SELECT COUNT(*) FROM jobs WHERE status='running' AND priority < 0) < :bg)"
+    "status='queued' AND (priority >= 0 OR ((NOT :paused OR kind != 'download_item') AND "
+    "(SELECT COUNT(*) FROM jobs WHERE status='running' AND priority < 0) < :bg))"
 )
 
 
@@ -126,7 +131,7 @@ async def _claim(worker_id: str) -> Job | None:
                     f"WHERE id = (SELECT id FROM jobs WHERE {_CLAIMABLE} AND run_after <= :now "
                     "ORDER BY priority DESC, run_after, id LIMIT 1) RETURNING id"
                 ),
-                {"w": worker_id, "now": now, "bg": background_slots()},
+                {"w": worker_id, "now": now, **_admission()},
             )
         ).first()
         if row is None:
@@ -156,7 +161,7 @@ async def _finish(job_id: int, *, ok: bool, error: str | None = None, retry_in: 
 async def _next_wakeup_in() -> float:
     async with session_scope() as s:
         row = (
-            await s.execute(text(f"SELECT MIN(run_after) FROM jobs WHERE {_CLAIMABLE}"), {"bg": background_slots()})
+            await s.execute(text(f"SELECT MIN(run_after) FROM jobs WHERE {_CLAIMABLE}"), _admission())
         ).first()
     if not row or row[0] is None:
         return 30.0

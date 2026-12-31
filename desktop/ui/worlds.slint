@@ -1,0 +1,245 @@
+import { Button, Slider } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+export struct WorldSong {
+    song-id: string, title: string, artist: string, album: string, seconds: int, detail: string,
+}
+
+export struct WorldAxis { title: string, low-label: string, high-label: string, reading: string, bias: int }
+
+export struct WorldRow {
+    id: string, name: string, note: string, sources: [WorldSong], recommendations: [WorldSong], axes: [WorldAxis],
+}
+
+export global MusicWorlds {
+    in property <[WorldRow]> worlds;
+    in property <WorldRow> current;
+    in property <[WorldAxis]> draft;
+    in property <string> summary;
+    in property <string> note;
+    in property <string> status;
+    in property <bool> busy;
+    in property <bool> dirty;
+    callback request(bool);
+    callback choose(int);
+    callback adjust(int, int);
+    callback restore(bool);
+    callback play(bool, int);
+    callback wave();
+}
+
+component Choice inherits Rectangle {
+    in property <string> label;
+    in property <string> detail;
+    in property <bool> active;
+    in property <bool> enabled: true;
+    callback choose();
+    min-width: 0px; horizontal-stretch: 1;
+    border-radius: 7px;
+    border-width: key.has-focus || root.active ? 1px : 0;
+    border-color: key.has-focus ? Theme.text : Theme.orange;
+    background: root.active ? Theme.orange.with-alpha(14%) : touch.has-hover ? Theme.line : Theme.raised;
+    accessible-role: button;
+    accessible-label: root.label + " " + root.detail + (root.active ? ", выбрано" : "");
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.choose(); } }
+    VerticalLayout {
+        padding-left: 8px; padding-right: 8px; alignment: center; spacing: 2px;
+        Text {
+            text: root.label; color: root.active ? Theme.orange : Theme.text; font-size: 13px;
+            font-weight: 600; overflow: elide; horizontal-alignment: center;
+        }
+        if root.detail != "" : Text {
+            text: root.detail; color: Theme.muted; font-size: 12px; overflow: elide; horizontal-alignment: center;
+        }
+    }
+    key := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " { if !e.repeat { root.choose(); } return accept; }
+            return reject;
+        }
+    }
+    touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.choose(); } }
+    Tooltip { text: @markdown("\{root.label}"); }
+}
+
+component ListeningList inherits Rectangle {
+    in property <bool> ready;
+    private property <bool> sources;
+    private property <int> offset;
+    private property <string> active-id: MusicWorlds.current.id;
+    private property <[WorldSong]> songs: root.sources ? MusicWorlds.current.sources : MusicWorlds.current.recommendations;
+    private property <int> count: root.songs.length;
+    changed count => { if root.offset >= root.count { root.offset = 0; } }
+    changed active-id => { root.offset = 0; root.sources = MusicWorlds.current.recommendations.length == 0; }
+    init => { root.sources = MusicWorlds.current.recommendations.length == 0; }
+    background: Theme.bg; border-radius: 9px; min-width: 0px; horizontal-stretch: 1;
+    VerticalLayout {
+        padding: 6px; spacing: 4px;
+        HorizontalLayout {
+            height: 31px; spacing: 5px;
+            Choice {
+                label: "Советуем · " + MusicWorlds.current.recommendations.length; active: !root.sources;
+                choose => { root.sources = false; root.offset = 0; }
+            }
+            Choice {
+                label: "Основа · " + MusicWorlds.current.sources.length; active: root.sources;
+                choose => { root.sources = true; root.offset = 0; }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            if root.songs.length == 0 : Text {
+                text: MusicWorlds.current.note != "" ? MusicWorlds.current.note
+                    : "В проверенной части библиотеки нет новых песен, достаточно близких только к этому направлению. Попробуйте волну.";
+                color: Theme.muted; wrap: word-wrap; horizontal-alignment: center; vertical-alignment: center;
+            }
+            for i in min(5, max(0, root.songs.length - root.offset)) : Rectangle {
+                property <WorldSong> song: root.songs[root.offset + i];
+                property <string> caption: song.artist == "" ? song.title : song.artist + " — " + song.title;
+                y: i * self.height; height: parent.height / 5; width: parent.width;
+                background: mod(i, 2) == 0 ? Theme.panel : transparent;
+                HorizontalLayout {
+                    padding-left: 7px; padding-right: 4px; spacing: 6px; cross-axis-alignment: center;
+                    VerticalLayout {
+                        horizontal-stretch: 1; min-width: 0px; alignment: center; spacing: 3px;
+                        Text { text: caption; color: Theme.text; font-size: 13px; font-weight: 600; overflow: elide; }
+                        Text { text: song.detail; color: Theme.muted; font-size: 12px; overflow: elide; }
+                    }
+                    Button {
+                        text: "Играть"; accessible-label: "Играть список с песни «" + caption + "»"; enabled: root.ready;
+                        clicked => { MusicWorlds.play(root.sources, root.offset + i); }
+                    }
+                }
+                Tooltip { text: @markdown("\{caption}"); }
+            }
+        }
+        HorizontalLayout {
+            height: 31px; spacing: 4px; cross-axis-alignment: center;
+            Button { text: "Назад"; enabled: root.offset > 0; clicked => { root.offset -= 5; } }
+            Text {
+                text: root.songs.length > 0 ? "\{root.offset + 1}–\{min(root.songs.length, root.offset + 5)} из \{root.songs.length}" : "";
+                horizontal-alignment: center; color: Theme.muted; font-size: 12px; horizontal-stretch: 1;
+            }
+            Button { text: "Далее"; enabled: root.offset + 5 < root.songs.length; clicked => { root.offset += 5; } }
+        }
+    }
+}
+
+component WorldDna inherits Rectangle {
+    background: Theme.bg; border-radius: 9px;
+    VerticalLayout {
+        padding: 5px; spacing: 2px;
+        Text {
+            height: 20px; text: "ДНК · замер и число песен     /     Поправка · 0 без влияния";
+            color: Theme.muted; font-weight: 600; font-size: 12px; overflow: elide; vertical-alignment: center;
+        }
+        for row[i] in MusicWorlds.draft : Rectangle {
+            vertical-stretch: 1; background: mod(i, 2) == 0 ? Theme.panel : transparent;
+            HorizontalLayout {
+                padding-left: 4px; padding-right: 3px; spacing: 4px; cross-axis-alignment: center;
+                VerticalLayout {
+                    width: 112px; alignment: center;
+                    Text { text: row.title; color: Theme.text; font-size: 12px; font-weight: 600; overflow: elide; }
+                    Text { text: row.reading; color: Theme.muted; font-size: 11px; overflow: elide; }
+                }
+                Text {
+                    width: 73px; text: row.low-label; color: row.bias < 0 ? Theme.orange : Theme.muted;
+                    horizontal-alignment: right; overflow: elide; font-size: 11px;
+                }
+                Slider {
+                    accessible-label: row.title + ", замер: " + row.reading + ". От «" + row.low-label + "» до «" + row.high-label + "»";
+                    enabled: !MusicWorlds.busy; minimum: -100; maximum: 100; step: 1;
+                    min-width: 72px; horizontal-stretch: 1; value: row.bias;
+                    changed(value) => { MusicWorlds.adjust(i, round(value)); }
+                }
+                Text {
+                    width: 79px; text: row.high-label; color: row.bias > 0 ? Theme.orange : Theme.muted;
+                    overflow: elide; font-size: 11px;
+                }
+                Text {
+                    width: 33px; text: (row.bias > 0 ? "+" : "") + row.bias; horizontal-alignment: right;
+                    color: row.bias != 0 ? Theme.orange : Theme.muted; font-size: 12px;
+                }
+            }
+        }
+        HorizontalLayout {
+            height: 31px; spacing: 5px;
+            Button { text: "Обнулить"; enabled: !MusicWorlds.busy; clicked => { MusicWorlds.restore(true); } }
+            Rectangle { horizontal-stretch: 1; }
+            Button { text: "Отменить"; enabled: MusicWorlds.dirty && !MusicWorlds.busy; clicked => { MusicWorlds.restore(false); } }
+            Button { text: "Сохранить"; enabled: MusicWorlds.dirty && !MusicWorlds.busy; clicked => { MusicWorlds.request(true); } }
+        }
+    }
+}
+
+export component WorldsPanel inherits Rectangle {
+    background: Theme.panel;
+    private property <bool> ready: !MusicWorlds.busy && !MusicWorlds.dirty;
+    init => { if MusicWorlds.worlds.length == 0 && root.ready { MusicWorlds.request(false); } }
+    VerticalLayout {
+        padding: 9px; spacing: 5px;
+        HorizontalLayout {
+            height: 34px; spacing: 10px; cross-axis-alignment: center;
+            Text { text: "Направления вкуса"; font-size: 20px; font-weight: 600; color: Theme.text; }
+            Text {
+                text: MusicWorlds.summary; horizontal-stretch: 1; horizontal-alignment: right;
+                color: Theme.muted; font-size: 13px; overflow: elide;
+            }
+            Button { text: "Обновить"; enabled: root.ready; clicked => { MusicWorlds.request(false); } }
+        }
+        if MusicWorlds.worlds.length == 0 : Rectangle {
+            vertical-stretch: 1; background: Theme.bg; border-radius: 10px;
+            VerticalLayout {
+                alignment: center; spacing: 9px; padding: 24px;
+                Text {
+                    text: "Что объединяет ваши любимые песни?"; font-size: 18px; color: Theme.text;
+                    font-weight: 600; horizontal-alignment: center;
+                }
+                Text {
+                    text: "Ищем разные направления по звучанию песен из лайков и истории.\nНужно хотя бы 15 разных записей из библиотеки с аудиоанализом.\nУ каждого направления свои рекомендации, волна и поправки ДНК.";
+                    color: Theme.muted; horizontal-alignment: center; wrap: word-wrap;
+                }
+            }
+        }
+        if MusicWorlds.worlds.length > 0 : HorizontalLayout {
+            height: 49px; spacing: 5px;
+            for world[i] in MusicWorlds.worlds : Choice {
+                label: "\{i + 1}. \{world.name}"; detail: "В ядре: " + world.sources.length;
+                enabled: root.ready; active: MusicWorlds.current.id == world.id;
+                choose => { MusicWorlds.choose(i); }
+            }
+        }
+        if MusicWorlds.worlds.length > 0 : HorizontalLayout {
+            height: 38px; spacing: 8px; cross-axis-alignment: center;
+            VerticalLayout {
+                horizontal-stretch: 1; alignment: center; spacing: 2px;
+                Text {
+                    text: "Ближе всего к центру: " + MusicWorlds.current.name;
+                    font-size: 14px; color: Theme.text; font-weight: 600; overflow: elide;
+                }
+                Text {
+                    text: "Основа — близкие по звуку песни из лайков и истории. Волна берёт до 12 ближайших.";
+                    font-size: 12px; color: Theme.muted; overflow: elide;
+                }
+            }
+            Button { text: "Волна направления"; enabled: root.ready; clicked => { MusicWorlds.wave(); } }
+        }
+        if MusicWorlds.worlds.length > 0 : HorizontalLayout {
+            vertical-stretch: 1; spacing: 8px;
+            ListeningList { ready: root.ready; }
+            WorldDna { width: parent.width * 0.56; }
+        }
+        Rectangle {
+            height: 34px;
+            status := Text {
+                text: MusicWorlds.status != "" ? MusicWorlds.status : MusicWorlds.current.note != "" ? MusicWorlds.current.note
+                    : MusicWorlds.note != "" ? MusicWorlds.note : "Сходство с центром: чем ближе к 1, тем лучше. Поправки меняют только советы и волну этого направления.";
+                vertical-alignment: center; wrap: word-wrap; overflow: elide; font-size: 13px;
+                color: MusicWorlds.status != "" || MusicWorlds.current.note != "" || MusicWorlds.note != "" ? Theme.orange : Theme.muted;
+            }
+            Tooltip { text: @markdown("\{status.text}"); }
+        }
+    }
+}

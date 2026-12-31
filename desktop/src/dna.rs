@@ -7,7 +7,7 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use crate::{feature_context::Context, hub::Hub, DnaRow, MusicDna, StudioWindow};
 
-const AXES: [(&str, &str, &str, &str); 8] = [
+pub(crate) const AXES: [(&str, &str, &str, &str); 8] = [
     ("bass", "Бас", "Глубокий", "Ударный"),
     ("vocals", "Вокал", "Мягкий", "Агрессивный"),
     ("melody", "Мелодия", "Фоновая", "Выраженная"),

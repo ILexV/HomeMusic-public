@@ -184,6 +184,8 @@ impl State {
         }
     }
 
+    pub(crate) fn device(&self) -> &str { &self.device }
+
     pub fn private_attempt(&self) -> bool {
         self.attempt.as_ref().is_some_and(|a| a.private)
     }

@@ -1,0 +1,232 @@
+import { Button, CheckBox, LineEdit } from "std-widgets.slint";
+import { ScrollPort, Theme } from "theme.slint";
+
+export struct EditorRow {
+    track-id: string, album-id: string, label: string, detail: string, album-query: string, selected: bool,
+}
+export struct EditorCover { key: string, label: string, thumbnail: image }
+
+export global MusicEditor {
+    in property <[EditorRow]> rows;
+    in property <[EditorRow]> changes;
+    in property <[EditorCover]> offers;
+    in property <EditorCover> cover;
+    in property <bool> busy;
+    in property <bool> more;
+    in property <int> offset;
+    in property <int> count;
+    in property <string> token;
+    in property <bool> undo;
+    in-out property <int> screen; // 0 — выбор, 1 — обложки, 2 — подтверждение
+    in-out property <string> message: "Изменения видны всем слушателям. Нужны права администратора.";
+    in-out property <string> query;
+    in-out property <string> cover-query;
+    in-out property <string> artist;
+    in-out property <string> aliases;
+    in-out property <string> album;
+    in-out property <string> genre;
+    in-out property <string> year;
+    in-out property <string> song-title;
+    in-out property <bool> correction;
+    callback search(int); // -1 — поиск, -2 — текущий трек, -3/-4 — страницы, иначе альбом строки
+    callback select(int, bool);
+    callback find-art();
+    callback pick-art(int);
+    callback preview(bool);
+    callback confirm();
+}
+
+component Field inherits VerticalLayout {
+    in property <string> caption;
+    in property <string> hint;
+    in property <bool> available: true;
+    in-out property <string> value;
+    spacing: 2px; horizontal-stretch: 1;
+    Text { text: root.caption; color: Theme.muted; font-size: 12px; overflow: elide; }
+    LineEdit {
+        accessible-label: root.caption; placeholder-text: root.hint;
+        enabled: !MusicEditor.busy && root.available; text <=> root.value;
+    }
+}
+
+component Selection inherits VerticalLayout {
+    spacing: 7px; horizontal-stretch: 1;
+    function search(mode: int) {
+        if !MusicEditor.busy { list.scroll-y = 0px; MusicEditor.search(mode); }
+    }
+    HorizontalLayout {
+        spacing: 5px;
+        LineEdit {
+            accessible-label: "Найти в коллекции Хаба"; placeholder-text: "Песня, артист, альбом";
+            text <=> MusicEditor.query; enabled: !MusicEditor.busy; accepted(value) => { root.search(-1); }
+        }
+        Button { text: "Найти"; enabled: !MusicEditor.busy; clicked => { root.search(-1); } }
+        Button { text: "Текущий"; enabled: !MusicEditor.busy; clicked => { root.search(-2); } }
+    }
+    HorizontalLayout {
+        spacing: 5px; cross-axis-alignment: center;
+        Button {
+            text: MusicEditor.count < MusicEditor.rows.length ? "Выбрать все" : "Снять выбор";
+            enabled: !MusicEditor.busy && MusicEditor.rows.length > 0;
+            clicked => { MusicEditor.select(-1, MusicEditor.count < MusicEditor.rows.length); }
+        }
+        Text {
+            text: "Выбрано: " + MusicEditor.count; horizontal-stretch: 1; overflow: elide;
+            font-size: 13px; color: Theme.orange;
+        }
+        Button { text: "Назад"; enabled: !MusicEditor.busy && MusicEditor.offset > 0; clicked => { root.search(-3); } }
+        Button { text: "Далее"; enabled: !MusicEditor.busy && MusicEditor.more; clicked => { root.search(-4); } }
+    }
+    Rectangle {
+        min-height: 105px; vertical-stretch: 1; background: Theme.bg; border-radius: 8px;
+        if MusicEditor.rows.length == 0 : Text {
+            text: "Нажмите «Найти», чтобы увидеть песни Хаба.\n\n«Альбом» выберет релиз целиком. Это нужно для смены названия альбома, года или обложки.";
+            color: Theme.muted; wrap: word-wrap; font-size: 14px; horizontal-alignment: center; vertical-alignment: center;
+            x: 18px; width: parent.width - 36px;
+        }
+        list := ScrollPort {
+            for row[i] in MusicEditor.rows : Rectangle {
+                height: 59px; background: row.selected ? Theme.orange.with-alpha(10%) : mod(i, 2) == 1 ? Theme.panel : transparent;
+                HorizontalLayout {
+                    padding-left: 6px; padding-right: 6px; spacing: 5px; cross-axis-alignment: center;
+                    CheckBox {
+                        accessible-label: "Выбрать «" + row.label + "»"; checked: row.selected; enabled: !MusicEditor.busy;
+                        toggled => { MusicEditor.select(i, self.checked); }
+                    }
+                    VerticalLayout {
+                        spacing: 3px; alignment: center; horizontal-stretch: 1;
+                        Text { text: row.label; font-size: 14px; font-weight: 600; color: Theme.text; overflow: elide; }
+                        Text { text: row.detail; font-size: 12px; color: Theme.muted; overflow: elide; }
+                    }
+                    Button {
+                        text: "Альбом"; accessible-label: "Выбрать альбом песни «" + row.label + "»";
+                        enabled: !MusicEditor.busy && row.album-id != ""; clicked => { root.search(i); }
+                    }
+                }
+                Tooltip { text: @markdown("\{row.label}\n\{row.detail}"); }
+            }
+        }
+    }
+    Text {
+        text: "Поиск и переход на другую страницу заменят выбор.";
+        font-size: 12px; color: Theme.muted; overflow: elide;
+    }
+}
+
+component Changes inherits VerticalLayout {
+    spacing: 6px; alignment: start;
+    Text { text: "Пустые поля не меняют метки"; font-size: 13px; font-weight: 600; color: Theme.text; }
+    Field { caption: "Исполнитель"; hint: "Новое имя основного артиста"; value <=> MusicEditor.artist; }
+    Field { caption: "Объединить варианты имени · через ;"; hint: "Вместо замены основного артиста"; value <=> MusicEditor.aliases; }
+    Field { caption: "Альбом"; hint: "Для всего релиза"; value <=> MusicEditor.album; }
+    HorizontalLayout {
+        spacing: 8px;
+        Field { caption: "Жанр"; value <=> MusicEditor.genre; }
+        Field { caption: "Год"; hint: "Например, 1995"; value <=> MusicEditor.year; }
+    }
+    Field { caption: "Название песни · выберите один трек"; available: MusicEditor.count == 1; value <=> MusicEditor.song-title; }
+    CheckBox {
+        text: "Песня определена неверно"; enabled: MusicEditor.count == 1 && !MusicEditor.busy;
+        checked: MusicEditor.correction; toggled => { MusicEditor.correction = self.checked; }
+    }
+    Text {
+        text: MusicEditor.correction ? "Уберём связь с неверной записью каталога. Звук останется прежним." : "Соавторы останутся в списке участников. Проверьте его перед записью.";
+        wrap: word-wrap; color: Theme.muted; font-size: 12px; height: 35px;
+    }
+    HorizontalLayout {
+        height: 36px; spacing: 6px; cross-axis-alignment: center;
+        Button {
+            text: "Обложки"; enabled: MusicEditor.count > 0 && !MusicEditor.busy;
+            clicked => { MusicEditor.screen = 1; MusicEditor.message = "Ищем в каталоге Deezer изображения от 800 × 800 точек."; }
+        }
+        if MusicEditor.cover.key != "" : Image { source: MusicEditor.cover.thumbnail; width: 32px; height: 32px; }
+        Text { text: MusicEditor.cover.key == "" ? "Без замены" : MusicEditor.cover.label; color: Theme.muted; overflow: elide; font-size: 12px; horizontal-stretch: 1; }
+        if MusicEditor.cover.key != "" : Button { text: "Убрать"; enabled: !MusicEditor.busy; clicked => { MusicEditor.pick-art(-1); } }
+    }
+}
+
+component ArtSearch inherits VerticalLayout {
+    spacing: 8px;
+    HorizontalLayout {
+        spacing: 6px;
+        LineEdit {
+            placeholder-text: "Исполнитель и название релиза"; accessible-label: "Запрос для поиска обложки";
+            text <=> MusicEditor.cover-query; enabled: !MusicEditor.busy;
+            accepted(s) => { if !MusicEditor.busy { MusicEditor.find-art(); } }
+        }
+        Button { text: "Найти обложки"; enabled: !MusicEditor.busy && MusicEditor.cover-query != ""; clicked => { MusicEditor.find-art(); } }
+    }
+    Rectangle {
+        vertical-stretch: 1; background: Theme.bg;
+        ScrollPort {
+            for offer[i] in MusicEditor.offers : Rectangle {
+                height: 108px; background: mod(i, 2) == 1 ? Theme.panel : transparent;
+                HorizontalLayout {
+                    padding-left: 8px; padding-right: 8px; spacing: 12px; cross-axis-alignment: center;
+                    Image { source: offer.thumbnail; height: 96px; width: 96px; }
+                    Text { text: offer.label; wrap: word-wrap; color: Theme.text; font-size: 14px; horizontal-stretch: 1; overflow: elide; }
+                    Button { text: "Выбрать"; accessible-label: "Выбрать обложку «" + offer.label + "»"; enabled: !MusicEditor.busy; clicked => { MusicEditor.pick-art(i); } }
+                }
+            }
+        }
+    }
+}
+
+component Review inherits VerticalLayout {
+    spacing: 9px;
+    HorizontalLayout {
+        spacing: 12px; cross-axis-alignment: center;
+        if MusicEditor.cover.key != "" && !MusicEditor.undo : Image { width: 64px; height: 64px; source: MusicEditor.cover.thumbnail; }
+        Text {
+            text: MusicEditor.undo ? "Вернуть исходные файлы и метки до перечисленных изменений?" : "Изменятся файлы и общая коллекция. Отменить можно только вашу последнюю запись.";
+            color: Theme.text; wrap: word-wrap; horizontal-stretch: 1; font-size: 14px;
+        }
+    }
+    Rectangle {
+        vertical-stretch: 1; background: Theme.bg;
+        ScrollPort {
+            for change in MusicEditor.changes : VerticalLayout {
+                padding: 10px; spacing: 4px;
+                Text { text: change.label; color: Theme.text; font-weight: 600; wrap: word-wrap; font-size: 14px; }
+                Text { text: change.detail; color: Theme.muted; wrap: word-wrap; font-size: 13px; }
+                Rectangle { height: 1px; background: Theme.line; }
+            }
+        }
+    }
+    HorizontalLayout {
+        cross-axis-alignment: center;
+        Text { text: "Песен: " + MusicEditor.changes.length; horizontal-stretch: 1; color: Theme.text; }
+        Button { text: MusicEditor.undo ? "Подтверждаю отмену" : "Подтверждаю запись"; enabled: !MusicEditor.busy && MusicEditor.token != ""; clicked => { MusicEditor.confirm(); } }
+    }
+}
+
+export component EditorPanel inherits Rectangle {
+    background: Theme.panel;
+    VerticalLayout {
+        padding: 12px; spacing: 8px;
+        HorizontalLayout {
+            height: 34px; spacing: 8px; cross-axis-alignment: center;
+            Text {
+                text: MusicEditor.screen == 0 ? "Редактор коллекции" : MusicEditor.screen == 1 ? "Поиск обложки" : MusicEditor.undo ? "Отмена последней записи" : "Предпросмотр";
+                color: Theme.text; font-weight: 600; font-size: 19px; horizontal-stretch: 1;
+            }
+            if MusicEditor.screen == 0 : Button { text: "Отменить последнюю запись…"; enabled: !MusicEditor.busy; clicked => { MusicEditor.preview(true); } }
+            if MusicEditor.screen == 0 : Button { text: "Предпросмотр"; enabled: !MusicEditor.busy && MusicEditor.count > 0; clicked => { MusicEditor.preview(false); } }
+            if MusicEditor.screen != 0 : Button { text: "К редактированию"; enabled: !MusicEditor.busy; clicked => { MusicEditor.screen = 0; MusicEditor.message = ""; } }
+        }
+        Text { text: MusicEditor.busy ? "Хаб обрабатывает запрос…" : MusicEditor.message; color: Theme.orange; font-size: 13px; wrap: word-wrap; height: 34px; overflow: elide; }
+        Rectangle {
+            vertical-stretch: 1;
+            if MusicEditor.screen == 0 : HorizontalLayout {
+                spacing: 14px;
+                Selection { }
+                Rectangle {
+                    width: min(390px, root.width * 0.44);
+                    ScrollPort { Changes { } }
+                }
+            }
+            if MusicEditor.screen == 1 : ArtSearch { }
+            if MusicEditor.screen == 2 : Review { }
+        }
+    }
+}

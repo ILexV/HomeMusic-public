@@ -1,0 +1,105 @@
+import { Button } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+export global WaveAtmosphere {
+    in property <bool> busy;
+    in property <bool> loaded;
+    in property <bool> enabled;
+    in property <bool> is-private;
+    in property <bool> can-start;
+    in property <string> summary;
+    in property <string> status;
+    callback refresh();
+    callback sync();
+    callback save(bool);
+    callback start();
+}
+
+component Note inherits Text {
+    font-size: 13px; color: Theme.muted; wrap: word-wrap; overflow: elide;
+}
+
+component Signal inherits Rectangle {
+    in property <string> heading;
+    in property <string> description;
+    horizontal-stretch: 1; min-width: 0px;
+    background: Theme.bg; border-radius: 10px;
+    VerticalLayout {
+        padding: 12px; spacing: 6px; alignment: start;
+        Text { text: root.heading; font-size: 14px; font-weight: 600; color: Theme.text; overflow: elide; }
+        Note { text: root.description; }
+    }
+}
+
+export component AtmospherePanel inherits Rectangle {
+    background: Theme.panel;
+    init => { WaveAtmosphere.sync(); WaveAtmosphere.refresh(); }
+    Timer { interval: 1s; running: true; triggered => { WaveAtmosphere.sync(); } }
+    VerticalLayout {
+        padding: 14px; spacing: 7px;
+        HorizontalLayout {
+            height: 36px; spacing: 8px; cross-axis-alignment: center;
+            Text { text: "Контекст «Моей волны»"; font-size: 20px; font-weight: 600; color: Theme.text; horizontal-stretch: 1; }
+            Button { text: "Обновить"; enabled: !WaveAtmosphere.busy; clicked => { WaveAtmosphere.refresh(); } }
+            Button {
+                min-width: 172px;
+                text: WaveAtmosphere.enabled ? "Выключить контекст" : "Включить контекст";
+                enabled: WaveAtmosphere.loaded && !WaveAtmosphere.busy;
+                clicked => { WaveAtmosphere.save(!WaveAtmosphere.enabled); }
+            }
+        }
+        Rectangle {
+            height: 144px; border-radius: 12px;
+            background: @linear-gradient(115deg, Theme.orange.mix(Theme.panel, 12%), Theme.bg 90%);
+            VerticalLayout {
+                padding: 13px; spacing: 7px;
+                HorizontalLayout {
+                    height: 34px; spacing: 8px; cross-axis-alignment: center;
+                    Text {
+                        text: WaveAtmosphere.is-private ? "Приватное прослушивание" : !WaveAtmosphere.loaded ? "Нет подтверждения Хаба"
+                            : WaveAtmosphere.enabled ? "Контекст включён" : "Контекст выключен";
+                        color: Theme.orange; font-size: 16px; font-weight: 600; horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "Запустить мою волну";
+                        enabled: WaveAtmosphere.enabled && WaveAtmosphere.can-start && !WaveAtmosphere.busy;
+                        clicked => { WaveAtmosphere.start(); }
+                    }
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    Note { text: WaveAtmosphere.summary; color: Theme.text; font-size: 14px; vertical-alignment: top; }
+                    Tooltip { text: @markdown("\{WaveAtmosphere.summary}"); }
+                }
+            }
+        }
+        Text { text: "Как меняется следующий подбор"; color: Theme.text; font-size: 15px; font-weight: 600; }
+        HorizontalLayout {
+            spacing: 9px; height: 137px;
+            Signal {
+                heading: "Время и устройство";
+                description: "По часам Хаба вечером чаще звучат спокойные песни. В выходные и за компьютером есть место для более длинных записей.";
+            }
+            Signal {
+                heading: "Последние пять песен";
+                description: "Аудиомодель отслеживает энергию и настроение песен. После частых быстрых пропусков Волна чаще предлагает короткие записи.";
+            }
+            Signal {
+                heading: "Только этот сеанс";
+                description: "До 90 минут на этом устройстве после включения. После паузы в 20 минут начинаем заново. Контекст не меняет профиль вкуса.";
+            }
+        }
+        Note {
+            text: "Выбор звучания и направления вручную важнее контекста. Исключения, дизлайки и доля новых песен сохраняются. Уже собранная очередь не меняется.";
+        }
+        Note {
+            text: "Настройка общая для аккаунта. Хаб использует обычную историю и идентификатор текущего плеера. В приватном режиме контекст приостановлен.";
+        }
+        Rectangle { vertical-stretch: 1; }
+        Rectangle {
+            height: 36px;
+            Note { text: WaveAtmosphere.status; color: Theme.orange; }
+            Tooltip { text: @markdown("\{WaveAtmosphere.status}"); }
+        }
+    }
+}

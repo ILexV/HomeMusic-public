@@ -161,7 +161,12 @@ impl State {
             let _ = tx.send(Reply { job, result });
         });
     }
-    fn request(&self, job: Job, method: &'static str, path: String, body: Option<Value>) {
+    fn request(&self, job: Job, method: &'static str, path: String, mut body: Option<Value>) {
+        if let (Job::Wave { .. }, Some(payload)) = (&job, &mut body) {
+            if let Some(device) = crate::atmosphere::device(&self.ctx.hub) {
+                payload["atmosphere"] = Value::String(device);
+            }
+        }
         if !matches!(&job, Job::Claim) {
             self.requests.set(self.requests.get() + 1);
             if let Some(t) = self.tools.upgrade() { t.set_recommendations_busy(true); }
@@ -269,7 +274,7 @@ impl State {
         let mut rows = Vec::new();
         let mut items = Vec::new();
         for (i, item) in q.items().iter().enumerate().skip(q.index().map_or(0, |i| i + 1)) {
-            if !recommended(&q, i) { continue; }
+            if !q.suggested(i) { continue; }
             rows.push(q.row_token(i).unwrap());
             items.push(json!({"ref": optional(&item.listen_ref), "nd_song_id": optional(&item.id),
                 "artist": optional(&item.artist), "title": optional(&item.title)}));
@@ -544,18 +549,13 @@ fn restriction_label(row: &Value) -> String {
     format!("{label} · до {}", text(row, "expires_at"))
 }
 
-fn recommended(q: &crate::queue::Queue, i: usize) -> bool {
-    q.recommendation(i).is_some() || q.row_source(i).is_none()
-        && (q.context().starts_with("mix:") || q.context().starts_with("wave:"))
-}
-
 fn prune_track(q: &mut crate::queue::Queue, pause: &Value) -> bool {
     if !matches!(text(pause, "action"), "today" | "week" | "block_track" | "block_artist") { return false; }
     let start = q.index().map_or(0, |i| i + 1);
     let mut changed = false;
     for i in (start..q.items().len()).rev() {
         let item = &q.items()[i];
-        if recommended(q, i) && ((!item.listen_ref.is_empty() && item.listen_ref == text(pause, "ref"))
+        if q.suggested(i) && ((!item.listen_ref.is_empty() && item.listen_ref == text(pause, "ref"))
             || (!item.id.is_empty() && item.id == text(pause, "nd_song_id"))) { changed |= q.remove(i); }
     }
     changed
@@ -568,7 +568,7 @@ fn prune_blocked(q: &mut crate::queue::Queue, rows: &[u64], result: &Value) -> b
     let mut changed = false;
     let start = q.index().map_or(0, |i| i + 1);
     for i in (start..q.items().len()).rev() {
-        if recommended(q, i) && q.row_token(i).is_some_and(|row| blocked.contains(&row)) { changed |= q.remove(i); }
+        if q.suggested(i) && q.row_token(i).is_some_and(|row| blocked.contains(&row)) { changed |= q.remove(i); }
     }
     changed
 }
@@ -577,21 +577,22 @@ fn replace_upcoming(queue: &RefCell<crate::queue::Queue>, tracks: &[hub::Playabl
     let mut q = queue.borrow_mut();
     let start = q.index().map_or(0, |i| i + 1);
     let at_end = start == q.items().len();
-    // Refill the old wave slots first. Handpicked rows keep their tokens, order and
-    // positions even when interspersed with recommendations during an HTTP request.
-    let mut slots = Vec::new();
-    for i in (start..q.items().len()).rev() {
-        if q.row_source(i).is_none() {
-            q.remove(i);
-            slots.push(i);
-        }
-    }
+    let pins = q.fixed_slots();
+    // Remove in one pass: a pin may temporarily shift while the queue is shorter.
+    let slots: Vec<_> = (start..q.items().len())
+        .filter(|&i| q.row_source(i).is_none() && !q.pinned(i)).collect();
+    let outgoing = slots.iter().filter_map(|&i| q.row_token(i)).collect();
+    q.remove_rows(&outgoing, false);
     let first_new = q.items().len();
     drop(q);
     crate::append_playables(queue, tracks);
     let mut q = queue.borrow_mut();
-    for (from, to) in (first_new..q.items().len()).zip(slots.into_iter().rev()) {
-        if from != to { q.move_item(from, to); }
+    let replacements: Vec<_> = (first_new..q.items().len()).filter_map(|i| q.row_token(i)).collect();
+    q.refit_pins(pins);
+    for (row, to) in replacements.into_iter().zip(slots) {
+        if let Some(from) = q.row_index(row) {
+            if from != to { q.move_item(from, to); }
+        }
     }
     at_end
 }
@@ -748,6 +749,27 @@ mod tests {
         assert_eq!(q.current_token(), playing);
         assert_eq!(manual, [q.row_token(2), q.row_token(4)]);
         assert_eq!([1, 3, 5].map(|i| q.items()[i].listen_ref.as_str()), ["dz:1", "dz:2", "dz:3"]);
+    }
+    #[test]
+    fn reranking_keeps_manual_and_pinned_tail_in_place() {
+        use crate::queue::{Item, Queue};
+        let mut q = Queue::from_tracks("wave", vec![Item::file("old", "Прежняя"); 5]);
+        q.select(0);
+        q.set_source(3..4, "search");
+        let manual = q.row_token(3);
+        let pin = q.row_token(4).unwrap();
+        q.pin_rows(&[pin].into(), true);
+        let queue = RefCell::new(q);
+        let fresh = ["dz:1", "dz:2"].map(|reference| hub::Playable {
+            reference: reference.into(), nd_song_id: String::new(), title: "Новая".into(),
+            album: String::new(), artist: "Артист".into(), duration_s: 200,
+        });
+        replace_upcoming(&queue, &fresh);
+        let q = queue.borrow();
+        assert_eq!(manual, q.row_token(3));
+        assert_eq!(Some(pin), q.row_token(4));
+        assert!(q.pinned(4));
+        assert_eq!(q.items()[2].listen_ref, "dz:2");
     }
     #[test]
     fn reranking_preserves_current_occurrence_and_history() {

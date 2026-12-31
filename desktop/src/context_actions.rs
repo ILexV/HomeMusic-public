@@ -187,11 +187,7 @@ fn home_track(hub: &HubState, source: usize) -> Option<queue::Item> {
 fn place_new_track(queue: &mut queue::Queue, item: queue::Item, placement: TrackPlacement, source: &str) -> bool {
     let was_empty = queue.is_empty();
     let at = match placement {
-        TrackPlacement::Next => {
-            let at = queue.index().map_or(0, |i| i + 1);
-            queue.insert_next(item);
-            at
-        }
+        TrackPlacement::Next => queue.insert_next(item),
         TrackPlacement::End => {
             let at = queue.items().len();
             queue.extend(std::iter::once(item));

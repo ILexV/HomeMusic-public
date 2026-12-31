@@ -20,6 +20,7 @@ pub(super) struct Profiles {
     pub volumes: BTreeMap<String, f32>,
     pub remember_volume: bool,
     pub pause_headphones: bool,
+    pub resume_headphones: bool,
 }
 
 pub(super) const NAMES: [&str; 3] = ["Наушники", "Колонки", "Автомобиль"];
@@ -28,7 +29,7 @@ impl Profiles {
     pub fn initial(current: Settings) -> Self {
         // Until auto-switching is explicitly enabled, retain the existing window EQ.
         Self { active: 1, automatic: false, assigned: BTreeMap::new(),
-            volumes: BTreeMap::new(), remember_volume: false, pause_headphones: false,
+            volumes: BTreeMap::new(), remember_volume: true, pause_headphones: true, resume_headphones: false,
             curves: [Profile::default(), Profile { curve: current, model: String::new() }, Profile::default()] }
     }
 
@@ -69,6 +70,7 @@ impl Profiles {
             "version": 1, "active": self.active, "automatic": self.automatic,
             "profiles": profiles, "devices": self.assigned,
             "volumes": self.volumes, "remember_volume": self.remember_volume, "pause_headphones": self.pause_headphones,
+            "resume_headphones": self.resume_headphones,
         })).map_err(|e| e.to_string())?;
         atomic_write(path, &bytes).map_err(|e| format!("Не удалось сохранить профили EQ: {e}"))
     }
@@ -96,8 +98,9 @@ impl Profiles {
         } else { BTreeMap::new() };
         if volumes.values().any(|v| !(0.0..=1.0).contains(v)) { return Err(BAD.into()); }
         Ok(Self { active, automatic, assigned, curves, volumes,
-            remember_volume: data["remember_volume"].as_bool().unwrap_or(false),
-            pause_headphones: data["pause_headphones"].as_bool().unwrap_or(false) })
+            remember_volume: data["remember_volume"].as_bool().unwrap_or(true),
+            pause_headphones: data["pause_headphones"].as_bool().unwrap_or(true),
+            resume_headphones: data["resume_headphones"].as_bool().unwrap_or(false) })
     }
 }
 
@@ -146,14 +149,17 @@ mod tests {
         let speakers = output("built-in", Some(Kind::Speakers));
         p.automatic = true;
         p.choose(0, Some(&headset));
+        p.pause_headphones = false;
         assert!(!p.disconnected(Some(&headset), None));
         p.pause_headphones = true;
         p.remember_volume = true;
+        p.resume_headphones = true;
         p.volumes.insert(headset.id.clone(), 0.2);
         p.volumes.insert(speakers.id.clone(), 0.6);
         p.save(&path).unwrap();
         let restored = Profiles::load(&path, Settings::default()).unwrap();
         assert!(restored.disconnected(Some(&headset), Some(&speakers)));
+        assert!(restored.resume_headphones);
         assert!(restored.disconnected(Some(&headset), None));
         assert!(!restored.disconnected(None, Some(&headset)));
         assert!(!restored.disconnected(Some(&headset), Some(&headset)));

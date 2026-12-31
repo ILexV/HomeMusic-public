@@ -25,6 +25,7 @@ export global SimilarBrowser {
     callback browse(DiscoveryMode);
     in property <string> sample-id;
     callback sample(SimilarRow);
+    callback compare(SimilarRow);
     callback choose(SimilarRow, bool); // true: play now; false: insert next
     callback start-wave();
 }
@@ -193,14 +194,20 @@ component SimilarCard inherits Rectangle {
             text: root.no-evidence ? "Хаб не передал причины подбора этого трека." : root.item.explanation;
             color: root.no-evidence ? Theme.muted : Theme.text; font-size: 13px; wrap: word-wrap;
         }
-        if root.item.sources != "" || root.item.familiarity != "" : HorizontalLayout {
-            spacing: 8px;
+        if root.item.sources != "" || root.item.familiarity != "" || SimilarBrowser.seed-ref != "" : HorizontalLayout {
+            spacing: 8px; cross-axis-alignment: center;
             Text {
                 text: root.item.sources == "" ? "" : "Источники: " + root.item.sources;
                 color: Theme.muted; font-size: 12px; wrap: word-wrap; horizontal-stretch: 1;
             }
             if root.item.familiarity != "" : Text {
                 text: root.item.familiarity; color: Theme.orange; font-size: 12px; horizontal-stretch: 0;
+            }
+            if SimilarBrowser.seed-ref != "" : DiscoveryButton {
+                width: 172px; icon: "spectrum"; label: "Сравнить звучание";
+                tip: "Сравнить звучание с исходным треком: " + root.item.title;
+                clicked => { SimilarBrowser.compare(root.item); }
+                reveal => { root.reveal(); }
             }
         }
     }

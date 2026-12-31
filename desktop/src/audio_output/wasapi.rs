@@ -1,4 +1,4 @@
-use super::{endpoint_kind, Output};
+use super::{endpoint_kind, Inventory, Output, Route};
 use std::ffi::c_void;
 use std::sync::mpsc::{self, Sender, SyncSender};
 use std::time::Duration;
@@ -10,21 +10,21 @@ use windows_core::{interface, IUnknown, IUnknown_Vtbl, GUID, HRESULT, PWSTR};
 
 // MMDevice calls are synchronous and have no deadline. Keep one COM apartment
 // for the polling worker's lifetime, without spawning more if a driver hangs.
-type Reply = Sender<Option<Output>>;
+type Reply = Sender<Option<Inventory>>;
 thread_local! {
     static PROBE: Option<SyncSender<Reply>> = {
         let (tx, rx) = mpsc::sync_channel::<Reply>(1);
         std::thread::Builder::new().name("audio-endpoint".into()).spawn(move || unsafe {
             if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() { return; }
             for reply in rx {
-                let _ = reply.send(default_endpoint());
+                let _ = reply.send(endpoints());
             }
             CoUninitialize();
         }).ok().map(|_| tx)
     };
 }
 
-pub(super) fn detect() -> Option<Output> {
+pub(super) fn detect() -> Option<Inventory> {
     PROBE.with(|probe| {
         let (tx, rx) = mpsc::channel();
         probe.as_ref()?.try_send(tx).ok()?;
@@ -32,12 +32,18 @@ pub(super) fn detect() -> Option<Output> {
     })
 }
 
-// Vtable prefixes from mmdeviceapi.h and propsys.h. Only the default endpoint
-// and its read-only properties are needed; no audio client is opened.
+// Vtable prefixes from mmdeviceapi.h and propsys.h. Only active render
+// endpoints and their read-only properties are needed; no client is opened.
 #[interface("a95664d2-9614-4f35-a746-de8db63617e6")]
 unsafe trait IMMDeviceEnumerator: IUnknown {
-    fn enum_audio_endpoints(&self, flow: i32, mask: u32, list: *mut *mut c_void) -> HRESULT;
+    fn enum_audio_endpoints(&self, flow: i32, mask: u32, list: *mut Option<IMMDeviceCollection>) -> HRESULT;
     fn get_default_audio_endpoint(&self, flow: i32, role: i32, device: *mut Option<IMMDevice>) -> HRESULT;
+}
+
+#[interface("0bd7a1be-7a1a-44db-8397-cc5392387b5e")]
+unsafe trait IMMDeviceCollection: IUnknown {
+    fn get_count(&self, count: *mut u32) -> HRESULT;
+    fn item(&self, index: u32, device: *mut Option<IMMDevice>) -> HRESULT;
 }
 
 #[interface("d666063f-1587-4e43-81f1-b948e807363f")]
@@ -93,8 +99,40 @@ unsafe fn property(store: &IPropertyStore, key: &PropertyKey) -> Option<PropVari
     Some(value.assume_init())
 }
 
-unsafe fn default_endpoint() -> Option<Output> {
+unsafe fn endpoints() -> Option<Inventory> {
     const ENUMERATOR: GUID = GUID::from_u128(0xbcde0395_e52f_467c_8e3d_c4579291692e);
+    let devices: IMMDeviceEnumerator = CoCreateInstance(&ENUMERATOR, None, CLSCTX_INPROC_SERVER).ok()?;
+    let mut default = None;
+    // eRender, eMultimedia: the same role as mpv's WASAPI output.
+    let _ = devices.get_default_audio_endpoint(0, 1, &mut default);
+    let mut list = None;
+    if devices.enum_audio_endpoints(0, 1, &mut list).is_err() { return None; } // DEVICE_STATE_ACTIVE
+    let list = list?;
+    let mut count = 0;
+    if list.get_count(&mut count).is_err() { return None; }
+    let mut inventory = Inventory { default: default.as_ref().and_then(|d| endpoint_id(d)), routes: Vec::new() };
+    for index in 0..count.min(256) {
+        let mut device = None;
+        if list.item(index, &mut device).is_err() { continue; }
+        if let Some(output) = device.as_ref().and_then(|d| endpoint(d)) {
+            // mpv strips the common render prefix from the endpoint ID.
+            let id = output.id.strip_prefix("wasapi:")?;
+            let id = id.strip_prefix("{0.0.0.00000000}.").unwrap_or(id);
+            inventory.routes.push(Route { device: format!("wasapi/{id}"), output });
+        }
+    }
+    Some(inventory)
+}
+
+unsafe fn endpoint_id(device: &IMMDevice) -> Option<String> {
+    let mut ptr = PWSTR::null();
+    if device.get_id(&mut ptr).is_err() || ptr.is_null() { return None; }
+    let id = ptr.to_string();
+    CoTaskMemFree(Some(ptr.0.cast()));
+    Some(format!("wasapi:{}", id.ok()?))
+}
+
+unsafe fn endpoint(device: &IMMDevice) -> Option<Output> {
     const FRIENDLY_NAME: PropertyKey = PropertyKey {
         fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14,
     };
@@ -104,16 +142,7 @@ unsafe fn default_endpoint() -> Option<Output> {
     const VT_UI4: u16 = 19;
     const VT_LPWSTR: u16 = 31;
 
-    let devices: IMMDeviceEnumerator = CoCreateInstance(&ENUMERATOR, None, CLSCTX_INPROC_SERVER).ok()?;
-    let mut device = None;
-    // eRender, eMultimedia: the same role as mpv's WASAPI output.
-    if devices.get_default_audio_endpoint(0, 1, &mut device).is_err() { return None; }
-    let device = device?;
-    let mut ptr = PWSTR::null();
-    if device.get_id(&mut ptr).is_err() || ptr.is_null() { return None; }
-    let id = ptr.to_string();
-    CoTaskMemFree(Some(ptr.0.cast()));
-    let id = format!("wasapi:{}", id.ok()?);
+    let id = endpoint_id(device)?;
 
     let mut store = None;
     let _ = device.open_property_store(0, &mut store); // STGM_READ

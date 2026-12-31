@@ -50,7 +50,7 @@ from typing import Any, BinaryIO, Literal
 import httpx
 from sqlalchemy import select
 
-from app import light
+from app import light, resources
 from app.catalog.cache import cache_delete, cache_get, cache_set, cache_set_many
 from app.catalog.deezer import CatalogNotFound
 from app.catalog.models import split_ref
@@ -368,6 +368,11 @@ async def open_media(ref: str, range_header: str | None, *, ahead: bool = False,
         if known is not None and known[0] is not None:  # the light copy is on disk: no need for the file at all
             _heard(c, audition)
             return _variant(c, known)
+        if resources.downloads_paused():
+            copy = _copies.get(c.backing_ref or c.ref)
+            if not copy or not _same_file(copy.cand, c.candidate) or copy.failed or (copy.done and not copy.path.is_file()):
+                # Stream from the source instead of creating a discretionary whole-file copy.
+                break
         cp = _server_copy(c, background=ahead)
         await cp.until(lambda cp=cp: cp.size is not None or cp.settled())
         from app.recording_feedback import rejected_candidates
@@ -477,6 +482,8 @@ def warm_light(refs: list[str]) -> None:
 
 async def _warm_light(refs: list[str]) -> None:
     for ref in refs:
+        if resources.downloads_paused() or not resources.memory_slots(1):
+            return
         try:
             c = await choose(ref, background=True)
             if c.kind == "full" and await light.cached(_file_ident(c)) is not None:
@@ -690,8 +697,8 @@ def _start_prefetch() -> None:
     if _wake is None:
         _wake = asyncio.Event()
     if not _workers:
-        for _ in range(PREFETCH_WORKERS):
-            _workers.append(asyncio.create_task(_worker(), context=priority_context(Priority(True))))
+        for slot in range(PREFETCH_WORKERS):
+            _workers.append(asyncio.create_task(_worker(slot), context=priority_context(Priority(True))))
 
 
 async def prepare_full(user_id: int, refs: list[str], *, timeout_s: float = 2.0) -> dict[str, str]:
@@ -1001,10 +1008,14 @@ def _next_wanted() -> str | None:
     return None
 
 
-async def _worker() -> None:
+async def _worker(slot: int) -> None:
     assert _wake is not None
     prefer_full = True
     while True:
+        if resources.downloads_paused() or slot >= resources.memory_slots(PREFETCH_WORKERS):
+            # Leave references queued; their foreground requests never wait on this worker.
+            await asyncio.sleep(resources.INTERVAL)
+            continue
         full = prefer_full
         ref = _next_full_wanted() if full else _next_wanted()
         if ref is None:
@@ -1431,24 +1442,38 @@ def prune_local(root: Path, busy: set[str], now: float | None = None) -> None:
         return
     budget = policy.stream_mib * MIB if policy else LOCAL_MAX_BYTES
     now = time.time() if now is None else now
-    dirs: list[tuple[float, int, Path]] = []
+    dirs: list[tuple[float, int, Path, int]] = []
     for d in root.iterdir():
         if d.name in busy or not re.fullmatch(r"[0-9a-f]{16}", d.name) or d.is_symlink() or not d.is_dir():
             continue
         try:
+            folder = d.stat()
             files = [f.lstat() for f in d.iterdir()]
-            if any(not stat.S_ISREG(st.st_mode) for st in files):
+            if any(not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 for st in files):
                 continue
-            used = max(d.stat().st_mtime, max((st.st_mtime for st in files), default=0.0))
+            used = max(folder.st_mtime, max((st.st_mtime for st in files), default=0.0))
         except OSError:
             continue  # a concurrent trim or download may have moved the copy
-        dirs.append((used, sum(st.st_size for st in files), d))
-    total = sum(size for _, size, _ in dirs)
-    for used, size, d in sorted(dirs, key=lambda x: x[0]):
+        dirs.append((used, sum(st.st_size for st in files), d, folder.st_ctime_ns))
+    total = sum(size for _, size, _, _ in dirs)
+    opened = None
+    for used, size, d, ctime in sorted(dirs, key=lambda x: x[0]):
         if now - used < LOCAL_KEEP_S and total <= budget:
             break
-        shutil.rmtree(d, ignore_errors=True)
+        try:
+            if opened is None:
+                opened = resources.open_files()
+            if d.lstat().st_ctime_ns != ctime or any(
+                    (st.st_dev, st.st_ino) in opened for st in (f.lstat() for f in d.iterdir())):
+                continue
+            shutil.rmtree(d)
+        except OSError:
+            continue
         total -= size
+        if root == get_settings().staging_dir / LOCAL_DIR:
+            from app.upkeep import reclaimed
+
+            reclaimed("stream", size)
 
 
 async def trim_cache() -> None:
@@ -1516,7 +1541,7 @@ async def _yield_to_played(cp: _Copy) -> None:
 
 def _busy_dirs() -> set[str]:
     return ({_local_name(r) for r in _fetching}
-            | {cp.path.parent.name for cp in _copies.values() if not cp.settled()}
+            | {cp.path.parent.name for cp in _copies.values() if not cp.settled() or cp.readers}
             | {_local_name(ref) for ref in _full_active})
 
 

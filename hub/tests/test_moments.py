@@ -58,6 +58,39 @@ async def env(hub_env):
                 yield client, root, me.id, other.id
 
 
+async def test_wave_marks_never_reveal_another_listener_upload_or_disabled_cues(env):
+    from datetime import datetime
+
+    from app.db import session_scope
+    from app.models import PlayEvent
+    from app.recording_models import RecordingPreference
+    from tests.support import cand
+
+    client, _, me, other = env
+    async with session_scope() as s:
+        hidden = _track("hidden")
+        hidden.source, hidden.added_by = "upload", other
+        s.add_all([_track("seed"), hidden])
+        for user, point, duration in [(me, 7, 12), (me, 7, 12), (me, 3, 50), (other, 1, 12)]:
+            s.add(PlayEvent(user_id=user, event_id=f"{user}-{point}-{len(s.new)}", nd_song_id="seed",
+                            client="desktop", kind="finish", ts=datetime(2026, 1, 1), duration_s=duration,
+                            listened_ms=8000, target_data={"behavior": {"rewind_s": point}}))
+    for user, start in [(me, 4), (other, 5)]:
+        await moments.update(user, moments.Span("seed", start, start + 4),
+                             dict(SELECTION, start_s=start, end_s=start + 4, weights={"nd:other": .1}))
+    url = URL + "/marks"
+    body = {"nd_song_id": "seed"}
+    assert (await client.post(url, json=body)).json() == {"duration_s": 12, "saved": [4], "returns": [7]}
+    assert (await client.post(url, json={"nd_song_id": "hidden"})).status_code == 404
+    assert (await client.post(url, json={"nd_song_id": "../path"})).status_code == 422
+    assert (await client.put("/api/plays/behavior", json={"expected_user_id": me, "enabled": False})).is_success
+    assert (await client.post(url, json=body)).json() == {"duration_s": 12, "saved": [4], "returns": []}
+    async with session_scope() as s:
+        s.add(RecordingPreference(user_id=me, ref="nd:seed",
+                                  candidate_json=cand("other", "https://audio.test/t").model_dump(mode="json")))
+    assert (await client.post(url, json=body)).status_code == 409
+
+
 @needs_decoder
 async def test_real_excerpt_excludes_other_versions_and_dislikes_and_only_learns_by_request(env, monkeypatch):
     from app.db import session_scope

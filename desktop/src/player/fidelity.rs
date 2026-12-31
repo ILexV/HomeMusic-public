@@ -113,6 +113,7 @@ pub(super) struct Engine {
     measuring: bool,
     filter_error: &'static str,
     pub route_error: &'static str,
+    pub device: Option<String>,
     #[cfg(windows)]
     pub endpoint: Option<crate::audio_output::WasapiFormat>,
     #[cfg(windows)]
@@ -157,7 +158,7 @@ impl Engine {
         { self.endpoint = None; self.unverified_since = None; }
         // Both options trigger mpv's native audio-output reload. Force a single
         // driver so failure cannot silently select DirectSound or a null AO.
-        if exclusive && self.can_exclusive && mpv.set_property("audio-device", "wasapi").is_ok()
+        if exclusive && self.can_exclusive && mpv.set_property("audio-device", self.device.as_deref().unwrap_or("wasapi")).is_ok()
             && mpv.set_property("audio-exclusive", true).is_ok() {
             self.route_error = "";
             return true;
@@ -165,11 +166,20 @@ impl Engine {
         self.choices.exclusive = false;
         let shared = !self.can_exclusive || {
             let disabled = mpv.set_property("audio-exclusive", false).is_ok();
-            mpv.set_property("audio-device", "auto").is_ok() && disabled
+            mpv.set_property("audio-device", self.device.as_deref().unwrap_or("auto")).is_ok() && disabled
         };
         self.route_error = if !shared { "Не удалось восстановить общий вывод. Перезапустите плеер." }
             else if exclusive { EXCLUSIVE_FAILED } else { "" };
         shared && !exclusive
+    }
+
+    pub fn select_device(&mut self, mpv: &Mpv, device: &str) -> Result<(), String> {
+        mpv.set_property("audio-device", device)
+            .map_err(|_| "Плеер не принял аудиовыход. Проверьте устройство и повторите выбор.")?;
+        self.device = Some(device.to_owned());
+        #[cfg(windows)]
+        { self.endpoint = None; self.unverified_since = None; }
+        Ok(())
     }
 
     pub fn recover_shared(&mut self, mpv: &Mpv, entry: i64) -> bool {

@@ -324,12 +324,14 @@ impl Hub {
         Ok(parse_mix_settings(&value))
     }
 
-    pub(super) fn wave_start(&self, seed: Option<&WaveSeed>, origin: &str, preferences: &Value) -> Result<WaveBatch, String> {
+    pub(super) fn wave_start(&self, seed: Option<&WaveSeed>, origin: &str, preferences: &Value,
+                             atmosphere: Option<&str>) -> Result<WaveBatch, String> {
         let body = self.send(
             "POST",
             "/api/wave/start",
             Some(serde_json::json!({
                 "seed": seed.map(WaveSeed::json),
+                "atmosphere": atmosphere,
                 "origin": origin,
                 "client": CLIENT,
                 "preferences": preferences,
@@ -344,6 +346,7 @@ impl Hub {
         played: &[Value],
         queued: &[String],
         preferences: Option<&Value>,
+        atmosphere: Option<&str>,
     ) -> Result<WaveBatch, String> {
         let path = format!("/api/wave/{}/next", encode(session_id));
         let body = self.send(
@@ -352,6 +355,7 @@ impl Hub {
             Some(serde_json::json!({
                 "played": played,
                 "queued": queued,
+                "atmosphere": atmosphere,
                 "preferences": preferences,
             })),
         )?;

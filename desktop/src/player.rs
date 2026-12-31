@@ -11,9 +11,11 @@ use crate::playback_flow::beat;
 pub(crate) mod analysis;
 pub use analysis::{AudioTrack, Normalization};
 
+mod segments;
 mod sound_lab;
 pub(crate) use sound_lab::Processing;
 pub(crate) mod fidelity;
+mod output;
 
 #[path = "spectrum.rs"]
 mod spectrum;
@@ -124,6 +126,7 @@ pub struct Player {
     mpv: Option<Mpv>,
     pub(crate) decoder: std::sync::Arc<crate::wave::Decoder>,
     fidelity: fidelity::Engine,
+    output: output::Guard,
     volume: f32,
     sleep_gain: f64,
     processing: Processing,
@@ -150,6 +153,7 @@ pub struct Player {
     null_audio: bool,
     prepared: Option<Prepared>,
     audition: Option<Box<Player>>,
+    segment: Option<(f64, f64)>,
     calibration: bool,
     audition_generation: u64,
     sample_start: f32,
@@ -266,6 +270,7 @@ impl Player {
                 let player = Self {
                     decoder: Default::default(),
                     fidelity: fidelity::Engine::open(&mpv, options.null_audio),
+                    output: Default::default(),
                     audition_generation: 0, sample_start: 0., sample_limit: 30.,
                     mpv: Some(mpv),
                     volume: 0.8, sleep_gain: 1.0,
@@ -281,7 +286,7 @@ impl Player {
                     user_stopped: false,
                     skip_failed_media: false,
                     null_audio: options.null_audio,
-                    prepared: None, audition: None, calibration: false, promoted: None, native_ending: false, fade: None,
+                    prepared: None, audition: None, segment: None, calibration: false, promoted: None, native_ending: false, fade: None,
                     fade_factor: 1.0, crossfade_s: 0.0, overlap_album: false, beat_mix: false,
                     normalization: Normalization::Off, gain_db: 0.0,
                     audio_track: None, album_tracks: Vec::new(), analyzer: None,
@@ -294,6 +299,7 @@ impl Player {
                 mpv: None,
                 decoder: Default::default(),
                 fidelity: fidelity::Engine::default(),
+                output: Default::default(),
                 audition_generation: 0, sample_start: 0., sample_limit: 30.,
                 volume: 0.8, sleep_gain: 1.0,
                 processing: Processing::default(), signal: sound_lab::Signal::default(),
@@ -308,7 +314,7 @@ impl Player {
                 user_stopped: false,
                 skip_failed_media: false,
                 null_audio: options.null_audio,
-                prepared: None, audition: None, calibration: false, promoted: None, native_ending: false, fade: None,
+                prepared: None, audition: None, segment: None, calibration: false, promoted: None, native_ending: false, fade: None,
                 fade_factor: 1.0, crossfade_s: 0.0, overlap_album: false, beat_mix: false,
                 normalization: Normalization::Off, gain_db: 0.0,
                 audio_track: None, album_tracks: Vec::new(), analyzer: None,
@@ -343,11 +349,13 @@ impl Player {
     }
 
     fn start_sample(&mut self, target: &str, cookie: &str, calibration: bool, start: f32, limit: f32) -> Result<(), String> {
+        if let Some(reason) = self.output.reason { return Err(reason.into()); }
         if self.audition.is_some() { self.stop_audition(); }
         self.pause_foreground(true);
         self.finish_fade();
         if self.snapshot().playing { return Err("Не удалось приостановить воспроизведение".into()); }
         let mut deck = Box::new(Self::open(PlayerOptions { null_audio: self.null_audio }));
+        deck.inherit_output(self)?;
         deck.sleep_gain = self.sleep_gain;
         deck.calibration = calibration;
         deck.sample_start = start;
@@ -444,11 +452,14 @@ impl Player {
 
     /// Key identifies the predicted queue occurrence. Invalidate on queue changes.
     pub fn prepare_next(&mut self, target: &str, cookie: &str, key: &str, same_album: bool) -> Result<(), String> {
+        if self.segment.is_some() { return Ok(()); }
+        if self.output.reason.is_some() { return Ok(()); }
         if self.prepared.as_ref().is_some_and(|p| p.key == key) { return Ok(()); }
         self.cancel_preload();
         if self.is_idle() || self.promoted.is_some() { return Ok(()); }
         let deck = if self.needs_deck(same_album) {
             let mut next = Box::new(Self::open(PlayerOptions { null_audio: self.null_audio }));
+            next.inherit_output(self)?;
             next.volume = self.volume;
             next.sleep_gain = self.sleep_gain;
             next.processing = self.processing;
@@ -545,6 +556,7 @@ impl Player {
         self.ease_gain();
         if self.fidelity.pending { self.install_fidelity(); }
         if self.tap_pending { self.attach_side_tap(); }
+        if self.segment.is_some() { return; }
         if let Some(prepared) = &mut self.prepared {
             Self::refresh_duration(prepared);
         }
@@ -639,7 +651,7 @@ impl Player {
     }
 
     pub fn notice(&self) -> Option<&str> {
-        self.notice.as_deref().or_else(|| self.fidelity.warning())
+        self.output.reason.or(self.notice.as_deref()).or_else(|| self.fidelity.warning())
     }
 
     pub fn load(&mut self, target: &str) -> Result<(), String> {
@@ -661,7 +673,11 @@ impl Player {
         position_s: f32,
         paused: bool,
     ) -> Result<(), String> {
+        self.clear_segment();
         self.stop_audition();
+        self.output.interrupted = None;
+        self.output.failed = false;
+        let paused = self.output.request(paused);
         self.skip_failed_media = false;
         self.cancel_preload();
         self.finish_fade();
@@ -740,6 +756,8 @@ impl Player {
     /// Also works before FileLoaded, so loading does not swallow pause requests.
     pub fn set_paused(&mut self, paused: bool) {
         self.stop_audition();
+        self.output.interrupted = None;
+        let paused = self.output.request(paused);
         self.pause_foreground(paused);
     }
 
@@ -757,7 +775,11 @@ impl Player {
     }
 
     pub fn stop(&mut self) {
+        self.clear_segment();
         self.stop_audition();
+        self.output.interrupted = None;
+        self.output.failed = false;
+        self.output.start = false;
         self.skip_failed_media = false;
         self.cancel_preload();
         self.finish_fade();
@@ -872,7 +894,18 @@ impl Player {
                         }
                         continue;
                     }
-                    self.skip_failed_media = !flag(mpv, "pause").unwrap_or(true);
+                    // A missing audio endpoint is not a broken track. In particular,
+                    // never walk the queue (or play an appended file) on device loss.
+                    let playing = !flag(mpv, "pause").unwrap_or(true);
+                    if error == libmpv2::mpv_error::AoInitFailed {
+                        let _ = mpv.set_property("pause", true);
+                        if playing && self.phase == PlaybackPhase::Playing && self.fidelity.device.is_some() {
+                            self.output.interrupted = Some(self.fidelity.resume.get());
+                        }
+                        self.output.failed = true;
+                    } else {
+                        self.skip_failed_media = playing;
+                    }
                     // mpv may already have started the appended entry. Queue policy
                     // (not its native playlist) decides the successor after failure.
                     if self.prepared.as_ref().is_some_and(|p| p.deck.is_none()) {
@@ -923,6 +956,7 @@ impl Player {
     pub fn seek_seconds(&mut self, seconds: f64) {
         self.stop_audition();
         if !seconds.is_finite() || !self.snapshot().seekable { return; }
+        if self.segment.is_some_and(|(a, b)| seconds < a || seconds >= b) { self.clear_segment(); }
         self.signal.head_checked = true;
         self.signal.tail_skipped = self.signal.edges.is_some_and(|e| seconds >= e.duration - e.tail);
         self.finish_fade();
@@ -949,11 +983,20 @@ impl Player {
         if let Some(tap) = &self.side_tap { tap.clear(); }
     }
 
+    fn audible_position(&self, mpv: &Mpv) -> Option<f64> {
+        let Some((a, b)) = self.segment else { return prop_f64(mpv, "time-pos"); };
+        // During gapless A–B playback mpv can be decoding the next iteration
+        // while the output still drains the previous one. Its clock subtracts
+        // that latency from A, even reporting negative time on short loops.
+        let pos = mpv.get_property::<f64>("time-pos").ok().filter(|t| t.is_finite())?;
+        Some(if pos < a || pos >= b { a + (pos - a).rem_euclid(b - a) } else { pos })
+    }
+
     /// Native timestamp and seekability; unseekable streams still have a playhead.
     pub fn playback_position(&self) -> Option<(f64, bool)> {
         if self.is_idle() || self.phase == PlaybackPhase::Loading { return None; }
         let mpv = self.mpv.as_ref()?;
-        let position = prop_f64(mpv, "time-pos")?;
+        let position = self.audible_position(mpv)?;
         let seekable = prop_f64(mpv, "duration").is_some_and(|duration| duration > 0.0)
             && flag(mpv, "seekable").unwrap_or(false);
         Some((position, seekable))
@@ -1191,8 +1234,8 @@ impl Player {
         state.phase = active_phase(paused, flag(mpv, "paused-for-cache").unwrap_or(false));
         state.duration_s = prop_f64(mpv, "duration").unwrap_or(0.0) as f32;
         // A live stream can have a real position without a known duration.
-        state.position_s = prop_f64(mpv, "time-pos").unwrap_or(0.0) as f32;
-        if self.fidelity.choices.exclusive && state.position_s > 0. {
+        state.position_s = self.audible_position(mpv).unwrap_or_else(|| self.segment.map_or(0., |(a, _)| a)) as f32;
+        if (self.fidelity.choices.exclusive || self.fidelity.device.is_some()) && state.position_s > 0. {
             self.fidelity.resume.set(state.position_s);
         }
         state.seekable = state.duration_s > 0.0 && flag(mpv, "seekable").unwrap_or(false);
@@ -1391,6 +1434,34 @@ mod tests {
         assert!((rms[3] / rms[0] - 0.5).abs() < 0.005);
         let _ = std::fs::remove_file(source);
         let _ = std::fs::remove_file(output);
+    }
+
+    #[test]
+    fn output_guard_keeps_replacements_and_samples_silent_and_honours_pause_during_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("music.wav");
+        std::fs::write(&path, tone_wav(3.)).unwrap();
+        let path = path.to_string_lossy();
+        let mut player = open_null();
+        player.begin_output_probe();
+        player.load(&path).unwrap();
+        wait_until(&mut player, |s| s.phase == PlaybackPhase::Paused);
+        player.set_paused(true);
+        assert!(!player.hold_output("Проверка"));
+        player.release_output();
+        assert!(!player.snapshot().playing);
+        player.set_paused(false);
+        wait_until(&mut player, |s| s.position_s > 0.);
+        assert!(player.hold_output("Нет наушников"));
+        assert!(!player.snapshot().playing);
+        assert_eq!(player.audition(&path, ""), Err("Нет наушников".into()));
+        player.set_paused(false);
+        assert!(!player.snapshot().playing);
+        player.load(&path).unwrap();
+        wait_until(&mut player, |s| s.phase == PlaybackPhase::Paused);
+        player.release_output();
+        assert!(!player.snapshot().playing);
+        player.stop();
     }
 
     #[test]

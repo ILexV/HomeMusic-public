@@ -62,19 +62,28 @@ def backup_hub_db() -> Path | None:
 
 async def smoke_test_providers() -> dict[str, str]:
     """Search a well-known track on every provider; a parser that returns nothing means the layout changed."""
+    from app import upkeep
+    from app.net import Priority, priority_context
     from app.providers.base import TrackQuery
     from app.services import svc
 
     q = TrackQuery(artist="Кино", title="Группа крови")
-    out: dict[str, str] = {}
-    for name, p in svc.providers.items():
+
+    async def check(provider) -> str:
         try:
-            res = await p.search(q, limit=5)
-            out[name] = f"ok ({len(res)})" if res else "EMPTY — возможно, сменилась вёрстка"
-        except Exception as e:
-            out[name] = f"error: {e!r}"[:200]
-    bad = {k: v for k, v in out.items() if not v.startswith("ok")}
-    (log.warning if bad else log.info)("provider smoke test: %s", out)
+            async with asyncio.timeout(15):
+                return "ok" if await provider.search(q, limit=5) else "empty"
+        except TimeoutError:
+            return "timeout"
+        except Exception:
+            # Provider errors can include request URLs, credentials or raw server output.
+            return "error"
+
+    tasks = {name: asyncio.create_task(check(p), context=priority_context(Priority(True)))
+             for name, p in svc.providers.items()}
+    out = dict(zip(tasks, await asyncio.gather(*tasks.values()), strict=True))
+    (log.warning if any(v != "ok" for v in out.values()) else log.info)("provider smoke test: %s", out)
+    await upkeep.report_sources(out)
     return out
 
 
@@ -114,7 +123,10 @@ async def run_daily() -> None:
         log.info("housekeeping: stale uploads %s, cache rows %s, email codes %s removed", m, c, e)
     except Exception:
         log.exception("housekeeping failed")
-    await smoke_test_providers()
+    try:
+        await smoke_test_providers()
+    except Exception:
+        log.exception("provider report failed")
 
 
 async def scheduler_loop() -> None:

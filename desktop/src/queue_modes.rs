@@ -103,6 +103,12 @@ pub(crate) fn bind(ctx: &Context, tools: &ToolsWindow) -> Rc<State> {
 }
 
 impl State {
+    pub(crate) fn policy_revision(&self) -> u64 { self.policy.get() }
+    pub(crate) fn action_pending(&self, row: u64) -> bool { self.actions.borrow().contains(&row) }
+    pub(crate) fn switching_blocked(&self) -> bool {
+        self.smoothing.get() || self.busy.get() || !self.actions.borrow().is_empty()
+    }
+
     pub(crate) fn policy_changed(&self) {
         self.policy.set(self.policy.get().wrapping_add(1));
         self.pending.set(true);
@@ -219,6 +225,7 @@ impl State {
                                     let own: Vec<_> = value["own"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
                                     self.ctx.queue.borrow_mut().apply_smart_order(&own);
                                 }
+                                self.ctx.queue.borrow_mut().set_smart_session(session);
                             }
                             if policy == self.policy.get() { self.insert_recs(&value); }
                             self.pending.set(self.pending.get() || value["pending"].as_bool().unwrap_or(false) || !self.events.borrow().is_empty());
@@ -286,7 +293,9 @@ impl State {
             // A persisted queue carries the real session, not a new recommendation run.
             let restored = {
                 let q = self.ctx.queue.borrow();
-                (0..q.items().len()).find_map(|i| q.recommendation(i).map(|r| r.session.clone()))
+                if q.smart_session().is_empty() {
+                    (0..q.items().len()).find_map(|i| q.recommendation(i).map(|r| r.session.clone()))
+                } else { Some(q.smart_session().to_owned()) }
             };
             if let Some(session) = restored {
                 *self.session.borrow_mut() = session;

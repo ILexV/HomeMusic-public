@@ -1,0 +1,129 @@
+import { Button } from "std-widgets.slint";
+import { Theme, ScrollPort } from "theme.slint";
+
+export struct CompareLine { title: string, detail: string, first: string, second: string, verdict: string }
+
+export global Compare {
+    in property <string> first-title;
+    in property <string> second-title;
+    in property <string> first-range;
+    in property <string> second-range;
+    in property <string> levels;
+    in property <string> status;
+    in property <string> note;
+    in property <[CompareLine]> lines;
+    in property <bool> busy;
+    in property <bool> selected;
+    in property <bool> ready;
+    in property <bool> private-mode;
+    in property <int> playing;
+    in property <float> elapsed;
+    in property <int> seconds;
+    callback prepare(string, string);
+    callback action(string);
+}
+
+component Side inherits Rectangle {
+    in property <bool> first;
+    private property <string> name: first ? "A" : "B";
+    private property <string> title: first ? Compare.first-title : Compare.second-title;
+    private property <bool> playing: Compare.playing == (first ? 1 : 2);
+    private property <color> tone: first ? Theme.orange : Theme.light ? #7047b8 : #c3a6ff;
+    height: 100px; min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
+    background: root.tone.mix(Theme.panel, root.playing ? 17% : 5%);
+    border-radius: 12px; border-width: 1px;
+    border-color: root.playing ? root.tone : root.tone.with-alpha(27%);
+    VerticalLayout {
+        padding: 11px; spacing: 7px;
+        HorizontalLayout {
+            spacing: 10px; cross-axis-alignment: center;
+            Text { text: root.name; color: root.tone; font-size: 20px; font-weight: 700; }
+            Text {
+                text: root.title == "" ? (root.first ? "Исходный трек" : "Второй трек") : root.title;
+                font-size: 15px; font-weight: 600; color: Theme.text; overflow: elide; horizontal-stretch: 1;
+                Tooltip { text: @markdown("\{root.title}"); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px; height: 34px; cross-axis-alignment: center;
+            Text {
+                text: root.first ? Compare.first-range : Compare.second-range;
+                color: Theme.muted; font-size: 13px; horizontal-stretch: 1; overflow: elide;
+            }
+            Button {
+                width: 152px; enabled: Compare.ready;
+                text: (root.playing ? "Пауза " : Compare.playing != 0 ? "Перейти к " : "Слушать ") + root.name;
+                accessible-label: self.text + " · " + root.title;
+                clicked => { Compare.action(root.name); }
+            }
+        }
+    }
+}
+
+export component ComparePanel inherits Rectangle {
+    background: Theme.panel;
+    VerticalLayout {
+        padding: 12px; spacing: 8px;
+        HorizontalLayout {
+            height: 34px; spacing: 8px; cross-axis-alignment: center;
+            Text { text: "Сравнить звучание"; color: Theme.text; font-size: 20px; font-weight: 600; horizontal-stretch: 1; }
+            Button { text: "Текущий и следующий"; enabled: !Compare.busy; clicked => { Compare.action("queue"); } }
+            Button {
+                text: "Сравнить ещё раз"; enabled: Compare.selected && !Compare.busy;
+                clicked => { Compare.action("retry"); }
+            }
+        }
+        HorizontalLayout { spacing: 10px; height: 100px; Side { first: true; } Side { first: false; } }
+        HorizontalLayout {
+            height: 32px; spacing: 12px; cross-axis-alignment: center;
+            Rectangle {
+                horizontal-stretch: 1; height: 6px; border-radius: 3px; background: Theme.raised;
+                Rectangle {
+                    height: 6px; width: parent.width * clamp(Compare.elapsed / max(1, Compare.seconds), 0, 1);
+                    border-radius: 3px; background: Theme.orange;
+                }
+            }
+            Text {
+                width: 94px; horizontal-alignment: center; color: Theme.text; font-size: 13px;
+                text: Compare.seconds == 0 ? "—" : "\{floor(Compare.elapsed)} / \{Compare.seconds} с";
+            }
+            Button { text: "К началу"; enabled: Compare.ready; clicked => { Compare.action("reset"); } }
+        }
+        Text {
+            height: 38px; color: Compare.ready ? Theme.text : Theme.orange; font-size: 13px; wrap: word-wrap;
+            text: Compare.status != "" ? Compare.status : Compare.levels != "" ? Compare.levels
+                : "Выберите пару из очереди или нажмите «Сравнить звучание» в похожих треках или в подборе по примерам.";
+        }
+        Rectangle {
+            vertical-stretch: 1; min-height: 100px; background: Theme.bg; border-radius: 9px;
+            if Compare.lines.length > 0 : ScrollPort {
+                for line in Compare.lines : Rectangle {
+                    height: 48px;
+                    HorizontalLayout {
+                        padding-left: 12px; padding-right: 12px; spacing: 9px; cross-axis-alignment: center;
+                        VerticalLayout {
+                            alignment: center; spacing: 2px; horizontal-stretch: 1; min-width: 0px;
+                            Text { text: line.title; color: Theme.text; font-size: 14px; font-weight: 600; }
+                            Text { text: line.detail; color: Theme.muted; font-size: 12px; overflow: elide; }
+                        }
+                        Text { width: 110px; text: "A   " + line.first; color: Theme.orange; font-size: 13px; font-weight: 600; }
+                        Text { width: 110px; text: "B   " + line.second; color: Theme.light ? #7047b8 : #c3a6ff; font-size: 13px; font-weight: 600; }
+                        Text { width: 196px; text: line.verdict; color: Theme.text; font-size: 13px; wrap: word-wrap; }
+                    }
+                    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+                }
+            }
+            if Compare.lines.length == 0 : Text {
+                color: Theme.muted; font-size: 14px; wrap: word-wrap; vertical-alignment: center; horizontal-alignment: center;
+                text: Compare.busy ? "Ищем совпадающие участки по тембру, атаке и динамике…"
+                    : Compare.selected ? "Нет парных измерений. Пробелы не заменяются средними значениями."
+                    : "Здесь появятся сходства и различия, подтверждённые анализом обеих записей.";
+            }
+        }
+        Text { height: 34px; font-size: 12px; color: Theme.muted; wrap: word-wrap; text: Compare.note; }
+        Text {
+            height: 34px; font-size: 12px; color: Theme.muted; wrap: word-wrap;
+            text: (Compare.private-mode ? "Приватно · " : "") + "A и B продолжают с той же секунды. Основной трек останется на паузе на своём месте. Очередь, история и рекомендации не изменятся.";
+        }
+    }
+}

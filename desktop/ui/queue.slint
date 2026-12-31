@@ -1,6 +1,7 @@
 import { TrackList } from "item-menus.slint";
 import { CoverArt, EmptyNote, Glyph, LiveMark, PlaybackSignal, Theme, TitleButton, TrackActions, VerticalScrollBar } from "theme.slint";
 import { QueueItem } from "types.slint";
+import { QueueDesk } from "queues.slint";
 
 // Independent viewports share the cover cache, not their scroll positions.
 export struct ArtworkTile {
@@ -110,6 +111,11 @@ export component QueueView inherits Rectangle {
             flick.content-y = min(0px, flick.height - top - root.row-height);
         }
     }
+    function move-group(source: int, to: int) {
+        if source >= 0 && source < QueueDesk.rows.length && QueueDesk.rows[source].selected && QueueDesk.selected > 1 {
+            QueueDesk.edit("move", to);
+        } else { root.move-queue-row(source, to); }
+    }
     function reset-drag() {
         root.drag-source = -1;
         root.dragging = false;
@@ -135,6 +141,14 @@ export component QueueView inherits Rectangle {
 
     VerticalLayout {
         spacing: 2px;
+        if QueueDesk.selected > 0 || QueueDesk.duplicates > 0 : HorizontalLayout {
+            height: 25px; spacing: 3px; cross-axis-alignment: center;
+            Text { text: QueueDesk.selected > 0 ? "Выбрано: " + QueueDesk.selected : "Есть повторы · " + QueueDesk.duplicates; color: Theme.orange; font-size: 11px; horizontal-stretch: 1; overflow: elide; }
+            TitleButton { width: 24px; glyph: "≡"; tip: "Управление очередями"; clicked => { QueueDesk.edit("open", 0); } }
+            if QueueDesk.selected > 0 : TitleButton { width: 24px; icon: "play-next"; tip: "Выбранные следом"; clicked => { QueueDesk.edit("next", -1); } }
+            if QueueDesk.selected > 0 : TitleButton { width: 24px; glyph: "×"; tip: "Убрать выбранные из очереди"; clicked => { QueueDesk.edit("remove", -1); } }
+            if QueueDesk.selected > 0 : TitleButton { width: 24px; glyph: "−"; tip: "Снять выделение"; clicked => { QueueDesk.edit("clear", 0); } }
+        }
         if root.queue.length > 0 && (root.busy || root.error != "") : Text {
             text: root.busy ? "Загрузка новой очереди…" : root.error;
             color: root.busy ? Theme.muted : Theme.orange;
@@ -162,9 +176,15 @@ export component QueueView inherits Rectangle {
                     y: index * root.row-height;
                     property <string> track-status: item.current && root.current-status != "" ? root.current-status : item.playback-error;
                     property <bool> actions: root.show-actions(index, item.source);
+                    property <bool> known: item.source >= 0 && item.source < QueueDesk.rows.length;
+                    property <bool> selected: self.known && QueueDesk.rows[item.source].selected;
+                    property <string> badge: !self.known ? "" :
+                        (QueueDesk.rows[item.source].pinned ? "Закреплён · " : "") +
+                        (QueueDesk.rows[item.source].duplicate ? "Повтор · " : "") +
+                        (QueueDesk.rows[item.source].suggested ? "Подбор · " : "");
                     height: root.row-height;
                     width: flick.width;
-                    background: item.current ? Theme.orange.with-alpha(root.hovered-row == index ? 18% : 11%)
+                    background: row.selected ? Theme.orange.with-alpha(23%) : item.current ? Theme.orange.with-alpha(root.hovered-row == index ? 18% : 11%)
                         : root.hovered-row == index ? Theme.raised : transparent;
                     border-width: root.row-focused(index) && root.keyboard-action == 0 ? 1px : 0px;
                     border-color: Theme.orange;
@@ -184,9 +204,9 @@ export component QueueView inherits Rectangle {
                             alignment: center;
                             spacing: 2px;
                             Text { text: item.title; color: Theme.text; font-size: 12px; overflow: elide; }
-                            if row.track-status != "" || item.meta != "" : Text {
-                                text: row.track-status != "" ? row.track-status : item.meta;
-                                color: row.track-status != "" ? Theme.orange.mix(Theme.text, 50%)
+                            if row.track-status != "" || item.meta != "" || row.badge != "" : Text {
+                                text: row.track-status != "" ? row.track-status : row.badge + item.meta;
+                                color: row.track-status != "" || row.badge != "" ? Theme.orange.mix(Theme.text, 50%)
                                     : item.current ? Theme.text.with-alpha(80%) : Theme.dim;
                                 font-size: 10px;
                                 overflow: elide;
@@ -200,14 +220,29 @@ export component QueueView inherits Rectangle {
                     }
                     row-touch := TouchArea {
                         width: parent.width - 78px;
+                        property <bool> additive;
+                        property <bool> range;
+                        pointer-event(e) => {
+                            if e.kind == PointerEventKind.down {
+                                self.additive = e.modifiers.control;
+                                self.range = e.modifiers.shift;
+                            }
+                        }
                         mouse-cursor: MouseCursor.pointer;
                         clicked => {
                             // A scroll or a long pointer movement is never a play action.
                             if abs(self.mouse-y - self.pressed-y) < 6px && abs(self.mouse-x - self.pressed-x) < 6px {
-                                root.play-row(item.source);
+                                if self.additive || self.range {
+                                    list-keys.focus();
+                                    root.focus-row(index);
+                                    QueueDesk.mark(item.source, self.additive, self.range);
+                                } else {
+                                    if QueueDesk.selected > 0 { QueueDesk.edit("clear", 0); }
+                                    root.play-row(item.source);
+                                }
                             }
                         }
-                        Tooltip { text: @markdown("\{row.track-status}"); }
+                        Tooltip { text: row.track-status != "" ? @markdown("\{row.track-status}") : @markdown("Ctrl или Shift — выбрать несколько · Ctrl+Z — отменить"); }
                     }
                     TitleButton {
                         x: parent.width - 76px; y: (parent.height - self.height) / 2; width: 24px;
@@ -263,7 +298,7 @@ export component QueueView inherits Rectangle {
                 for item[index] in root.queue : Text {
                     y: index * root.row-height + flick.content-y;
                     height: root.row-height; width: 24px;
-                    text: index == root.current-row && root.show-state ? "" : (root.show-actions(index, item.source) ? "≡" : "");
+                    text: index == root.current-row && root.show-state ? "" : item.source >= 0 && item.source < QueueDesk.rows.length && QueueDesk.rows[item.source].selected ? "✓" : (root.show-actions(index, item.source) ? "≡" : "");
                     color: root.drag-source == item.source ? Theme.orange : Theme.dim;
                     font-size: 18px;
                     horizontal-alignment: center; vertical-alignment: center;
@@ -301,7 +336,7 @@ export component QueueView inherits Rectangle {
                             let target = root.target;
                             let commit = root.dragging && source >= 0 && target >= 0 && target < root.queue.length && self.mouse-y >= 0px && self.mouse-y <= self.height && self.mouse-x >= 0px && self.mouse-x <= pointer.width;
                             root.reset-drag();
-                            if commit { root.move-queue-row(source, root.queue[target].source); }
+                            if commit { root.move-group(source, root.queue[target].source); }
                         } else if event.kind == PointerEventKind.cancel { root.reset-drag(); }
                     }
                     scroll-event(event) => {
@@ -342,12 +377,26 @@ export component QueueView inherits Rectangle {
                         ? root.current-row : root.row-at(0px));
                 }
                 key-pressed(event) => {
-                    if root.keyboard-row < 0 || root.keyboard-row >= root.queue.length ||
-                        event.modifiers.control || event.modifiers.meta || event.modifiers.shift { return reject; }
+                    if root.keyboard-row < 0 || root.keyboard-row >= root.queue.length || event.modifiers.meta { return reject; }
+                    if event.modifiers.control && event.text == " " {
+                        if !event.repeat { QueueDesk.mark(root.queue[root.keyboard-row].source, true, event.modifiers.shift); }
+                        return accept;
+                    }
+                    if event.modifiers.shift && (event.text == Key.UpArrow || event.text == Key.DownArrow) {
+                        if QueueDesk.selected == 0 { QueueDesk.mark(root.queue[root.keyboard-row].source, false, false); }
+                        root.focus-row(root.keyboard-row + (event.text == Key.UpArrow ? -1 : 1));
+                        QueueDesk.mark(root.queue[root.keyboard-row].source, event.modifiers.control, true);
+                        return accept;
+                    }
+                    if event.modifiers.control || event.modifiers.shift { return reject; }
+                    if QueueDesk.selected > 0 && (event.text == Key.Delete || event.text == Key.Escape) {
+                        if !event.repeat { QueueDesk.edit(event.text == Key.Delete ? "remove" : "clear", -1); }
+                        return accept;
+                    }
                     if event.text == Key.UpArrow || event.text == Key.DownArrow {
                         let target = clamp(root.keyboard-row + (event.text == Key.UpArrow ? -1 : 1), 0, root.queue.length - 1);
                         if event.modifiers.alt && target != root.keyboard-row {
-                            root.move-queue-row(root.queue[root.keyboard-row].source, root.queue[target].source);
+                            root.move-group(root.queue[root.keyboard-row].source, root.queue[target].source);
                         }
                         root.focus-row(target);
                         return accept;

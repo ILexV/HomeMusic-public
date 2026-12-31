@@ -11,6 +11,9 @@ use tempfile::NamedTempFile;
 
 use crate::media_cache::{Cache, Entry};
 
+#[path = "wave_parts.rs"]
+mod parts;
+
 const BARS: usize = 4096;
 // About 21 ms at 48 kHz. Avoid emitting four text records per decoder frame.
 const CHUNK: usize = 1024;
@@ -32,6 +35,36 @@ pub enum Update {
 pub(crate) struct Envelope {
     pub levels: Vec<f32>,
     pub color: Vec<u8>,
+    parts: Vec<parts::Part>,
+}
+
+impl Envelope {
+    fn new(levels: Vec<f32>, color: Vec<u8>) -> Self {
+        let parts = parts::estimate(&levels, &color);
+        Self { levels, color, parts }
+    }
+}
+
+pub(crate) fn show_parts(ui: &crate::AppWindow, update: &Update) {
+    use slint::{ComponentHandle, Model, ModelRc, VecModel};
+    let wave = ui.global::<crate::SignalWave>();
+    let rows = match update {
+        Update::Ready(data) if !data.parts.is_empty() => {
+            ModelRc::new(VecModel::from(data.parts.iter().map(|part| crate::WavePart {
+                start: part.start, end: part.end, label: part.name.into(),
+            }).collect::<Vec<_>>()))
+        }
+        _ => ModelRc::default(),
+    };
+    wave.set_parts(rows);
+    // A preloaded track can replace a visible wave with no Loading step.
+    if matches!(update, Update::Loading | Update::Cleared) || ui.get_wave().row_count() > 0 {
+        wave.set_buffer_end(0.);
+        wave.set_loop_start(0.);
+        wave.set_loop_end(0.);
+        wave.set_marks(ModelRc::default());
+        wave.invoke_refresh_marks();
+    }
 }
 
 pub(crate) struct Decoded {
@@ -270,7 +303,7 @@ fn read_wave(entry: &Entry) -> Option<Envelope> {
         if !(0.0..=1.0).contains(&peak) { return None; }
         levels.push(peak);
     }
-    levels.contains(&1.0).then(|| Envelope { levels, color: color.into() })
+    levels.contains(&1.0).then(|| Envelope::new(levels, color.into()))
 }
 
 fn load_or_analyze(
@@ -407,7 +440,7 @@ fn analyze_file(path: &Path, active: impl Fn() -> bool) -> Option<Decoded> {
         let bass = read_levels(&low, &active)?;
         let treble = read_levels(&high, &active)?;
         let color = spectrum(&all, &bass, &treble, BARS)?;
-        Some(Arc::new(Envelope { levels, color }))
+        Some(Arc::new(Envelope::new(levels, color)))
     };
     (wave.is_some() || measurement.is_some()).then_some(Decoded { wave, measurement })
 }
@@ -583,12 +616,24 @@ mod tests {
             assert!(playing.iter().all(|&i| (i % width).abs_diff(cursor) <= 1
                 || hover.as_slice()[i as usize] == rendered.as_slice()[i as usize]),
                 "preview obscured the seek target in {mode:?}");
+            let selection = Rc::new(std::cell::Cell::new((0., 0.)));
+            let selected = selection.clone();
+            ui.global::<crate::SignalWave>().on_select_range(move |a, b| selected.set((a, b)));
+            let button = PointerEventButton::Right;
+            let end = slint::LogicalPosition::new(position.x - 25., position.y);
+            ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+            ui.window().dispatch_event(WindowEvent::PointerMoved { position: end });
+            ui.window().dispatch_event(WindowEvent::PointerReleased { position: end, button });
+            let (a, b) = selection.get();
+            assert!((a - 0.625).abs() < 0.02 && b < a, "no reverse A–B drag in {mode:?}: {a}..{b}");
+            assert_eq!(seek.get(), 0., "selection must not seek in {mode:?}");
             let button = PointerEventButton::Left;
             seek.set(0.0);
             ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
             ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
             ui.window().dispatch_event(WindowEvent::PointerExited);
             assert!((seek.get() - 0.625).abs() < 0.02, "seek in {mode:?}: {}", seek.get());
+            seek.set(0.);
 
             // On a two-second track a normal 200 ms sample spans 10% of the
             // bar. Measure the moving boundary using the same unplayed pixels.
@@ -621,6 +666,36 @@ mod tests {
             advance(1);
             assert!((boundary() - 0.25).abs() < 0.02, "rewind lagged in {mode:?}");
         }
+    }
+
+    #[test]
+    fn network_buffer_fills_gradually_and_drops_stale_progress_on_seek() {
+        use slint::{ComponentHandle, PhysicalSize};
+        let (ui, advance) = crate::tests::offscreen_player();
+        ui.set_mode(crate::Mode::Mini);
+        ui.window().set_size(PhysicalSize::new(600, 180));
+        ui.set_duration(120.);
+        ui.set_position(30.);
+        ui.set_seek_enabled(true);
+        ui.window().take_snapshot().unwrap();
+        advance(1500);
+        let empty = ui.window().take_snapshot().unwrap();
+        let changed = || {
+            let frame = ui.window().take_snapshot().unwrap();
+            frame.as_slice().iter().zip(empty.as_slice()).filter(|(a, b)| a != b).count()
+        };
+        let wave = ui.global::<crate::SignalWave>();
+        wave.set_buffer_end(110.);
+        advance(1);
+        changed();
+        advance(200);
+        let filling = changed();
+        advance(200);
+        let full = changed();
+        assert!(filling > 0 && full > filling, "cached playback range must grow across frames");
+        wave.set_buffer_end(0.);
+        advance(1);
+        assert_eq!(changed(), 0, "an invalidated cache must not appear seekable");
     }
 
     #[test]

@@ -1,0 +1,219 @@
+import { Button, LineEdit, SpinBox } from "std-widgets.slint";
+import { Theme, ScrollPort, VerticalScrollBar } from "theme.slint";
+
+export struct DeskRow {
+    source: int, title: string, artist: string, duration: string, start: int,
+    selected: bool, pinned: bool, current: bool, suggested: bool, duplicate: bool,
+}
+export struct SavedLine { name: string, detail: string, active: bool }
+
+export global QueueDesk {
+    in property <[DeskRow]> rows;
+    in property <[SavedLine]> saved;
+    in property <int> selected;
+    in property <int> count;
+    in property <int> duplicates;
+    in property <int> position;
+    in property <int> filter;
+    in property <bool> undo;
+    in property <bool> unpin;
+    in property <bool> replaceable;
+    in property <bool> busy;
+    in property <bool> private-mode;
+    in property <string> notice;
+    callback refresh();
+    callback can-edit() -> bool;
+    callback mark(int, bool, bool);
+    callback edit(string, int);
+    callback workspace(string, int, string);
+    public pure function time(start: int) -> string {
+        if start < 0 { return "—"; }
+        let seconds = max(0, start - QueueDesk.position);
+        let tail = mod(seconds, 60);
+        return "+" + floor(seconds / 60) + ":" + (tail < 10 ? "0" : "") + tail;
+    }
+}
+
+export component QueuesPanel inherits Rectangle {
+    background: Theme.panel;
+    private property <int> deleting: -1;
+    private property <int> cursor: 0;
+    private property <int> size: QueueDesk.rows.length;
+    private property <bool> writable: !QueueDesk.private-mode;
+    private property <length> row-height: 51px;
+    changed size => { root.reveal(min(root.cursor, root.size - 1)); }
+    init => { QueueDesk.refresh(); }
+    function reveal(index: int) {
+        root.cursor = clamp(index, 0, max(0, root.size - 1));
+        let y = root.cursor * root.row-height;
+        if y + songs.content-y < 0px { songs.content-y = -y; }
+        if y + root.row-height + songs.content-y > songs.height { songs.content-y = songs.height - y - root.row-height; }
+        songs.content-y = clamp(songs.content-y, min(0px, songs.height - songs.content-height), 0px);
+    }
+    forward-focus: focus-area;
+    focus-area := FocusScope {
+        key-pressed(e) => {
+            if e.modifiers.control && !e.modifiers.shift && !e.modifiers.alt && (e.text == "z" || e.text == "Z" || e.text == "я" || e.text == "Я") {
+                if !e.repeat { QueueDesk.edit("undo", 0); }
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 12px; spacing: 8px;
+            HorizontalLayout {
+                height: 34px; spacing: 8px; cross-axis-alignment: center;
+                Text { text: "Мои очереди"; color: Theme.text; font-weight: 700; font-size: 19px; }
+                Text { text: QueueDesk.private-mode ? "Приватно · без сохранения и запроса замен" : "На этом компьютере · при смене запоминается позиция";
+                    color: Theme.muted; overflow: elide; font-size: 12px; horizontal-stretch: 1; }
+                Button { text: "Отменить · Ctrl+Z"; enabled: QueueDesk.undo; clicked => { QueueDesk.edit("undo", 0); } }
+            }
+            HorizontalLayout {
+                spacing: 12px; vertical-stretch: 1;
+                Rectangle {
+                    width: 204px; background: Theme.bg; border-radius: 8px;
+                    VerticalLayout {
+                        spacing: 7px; padding: 8px;
+                        name := LineEdit {
+                            placeholder-text: "Название очереди"; accessible-label: "Название новой или активной очереди";
+                            enabled: root.writable; accepted(text) => { QueueDesk.workspace("create", -1, text); }
+                        }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            Button { text: "Создать"; enabled: root.writable && name.text != "";
+                                clicked => { root.deleting = -1; QueueDesk.workspace("create", -1, name.text); } }
+                            Button { text: "Назвать"; accessible-label: "Переименовать активную очередь"; enabled: root.writable && name.text != "";
+                                clicked => { root.deleting = -1; QueueDesk.workspace("rename", -1, name.text); } }
+                        }
+                        Text { text: "Новая очередь будет пустой"; font-size: 11px; color: Theme.muted; overflow: elide; }
+                        Rectangle {
+                            vertical-stretch: 1;
+                            ScrollPort {
+                                for slot[i] in QueueDesk.saved : Rectangle {
+                                    height: 97px;
+                                    Rectangle {
+                                        height: 92px; width: parent.width - 5px; border-radius: 6px;
+                                        background: slot.active ? Theme.orange.with-alpha(12%) : Theme.panel;
+                                        VerticalLayout {
+                                            padding: 7px; spacing: 3px;
+                                            Text { text: slot.name; color: slot.active ? Theme.orange : Theme.text; font-weight: 600; overflow: elide; }
+                                            Text { text: slot.detail; color: Theme.muted; font-size: 11px; overflow: elide; }
+                                            if slot.active : Text { text: "Активная очередь"; color: Theme.orange; font-size: 12px; height: 30px; vertical-alignment: center; }
+                                            if !slot.active : HorizontalLayout {
+                                                spacing: 4px; height: 30px;
+                                                Button { text: root.deleting == i ? "Нет" : "Открыть"; enabled: root.writable;
+                                                    accessible-label: (root.deleting == i ? "Оставить " : "Открыть ") + slot.name;
+                                                    clicked => { if root.deleting != i { QueueDesk.workspace("open", i, ""); } root.deleting = -1; } }
+                                                Button { text: root.deleting == i ? "Удалить?" : "×"; enabled: root.writable;
+                                                    accessible-label: (root.deleting == i ? "Подтвердить удаление " : "Удалить ") + slot.name;
+                                                    clicked => { if root.deleting == i { root.deleting = -1; QueueDesk.workspace("delete", i, ""); } else { root.deleting = i; } } }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1; spacing: 7px;
+                    HorizontalLayout {
+                        height: 32px; spacing: 4px;
+                        for label[i] in ["Все · " + QueueDesk.count, "Вручную", "Рекомендации", "Повторы · " + QueueDesk.duplicates] : Button {
+                            text: label; enabled: QueueDesk.filter != i;
+                            clicked => { root.reveal(0); QueueDesk.edit("filter", i); }
+                        }
+                    }
+                    HorizontalLayout {
+                        height: 31px; spacing: 5px; cross-axis-alignment: center;
+                        Text { text: "Выбрано: " + QueueDesk.selected; color: Theme.text; font-size: 12px; horizontal-stretch: 1; overflow: elide; }
+                        Button { text: "Снять"; enabled: QueueDesk.selected > 0; clicked => { QueueDesk.edit("clear", 0); } }
+                        Button { text: QueueDesk.unpin ? "Открепить" : "Закрепить"; enabled: QueueDesk.selected > 0; clicked => { QueueDesk.edit("pin", -1); } }
+                        Button { text: "Убрать"; enabled: QueueDesk.selected > 0; clicked => { QueueDesk.edit("remove", -1); } }
+                        Button { text: QueueDesk.busy ? "Поиск…" : "Заменить"; enabled: root.writable && QueueDesk.replaceable && !QueueDesk.busy;
+                            accessible-label: "Найти похожую запись вместо одной будущей рекомендации"; clicked => { QueueDesk.edit("replace", -1); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 5px; height: 32px; cross-axis-alignment: center;
+                        Text { text: "На место"; color: Theme.muted; font-size: 12px; }
+                        target := SpinBox { minimum: 1; maximum: max(1, QueueDesk.count); value: 1; width: 100px; accessible-label: "Номер позиции в полной очереди"; }
+                        Button { text: "Перенести"; enabled: QueueDesk.selected > 0; clicked => { QueueDesk.edit("move", target.value - 1); } }
+                        Button { text: "Следом"; enabled: QueueDesk.selected > 0; clicked => { QueueDesk.edit("next", -1); } }
+                        Text { text: "Старт от сейчас"; color: Theme.muted; font-size: 12px; overflow: elide; horizontal-alignment: right; horizontal-stretch: 1; }
+                    }
+                    Rectangle {
+                        vertical-stretch: 1; clip: true;
+                        if root.size == 0 : Text { text: QueueDesk.count == 0 ? "Добавьте треки в плеере" : "Здесь пока нет треков";
+                            color: Theme.muted; horizontal-alignment: center; vertical-alignment: center; }
+                        songs := Flickable {
+                            width: parent.width - 8px; height: parent.height;
+                            content-width: self.width; content-height: root.size * root.row-height;
+                            property <int> first: clamp(floor(-self.content-y / root.row-height), 0, root.size);
+                            property <int> end: clamp(ceil((self.height - self.content-y) / root.row-height), self.first, root.size);
+                            for offset in songs.end - songs.first : card := Rectangle {
+                                property <int> index: songs.first + offset;
+                                property <DeskRow> track: QueueDesk.rows[self.index];
+                                y: self.index * root.row-height; height: root.row-height - 3px; width: songs.width;
+                                border-radius: 6px; border-color: Theme.orange;
+                                border-width: keys.has-focus && root.cursor == self.index ? 1px : 0px;
+                                background: track.selected ? Theme.orange.with-alpha(18%) : point.has-hover ? Theme.raised : Theme.bg;
+                                HorizontalLayout {
+                                    padding-left: 7px; padding-right: 8px; spacing: 7px; cross-axis-alignment: center;
+                                    Text { width: 41px; text: (card.track.selected ? "✓ " : "") + (card.track.source + 1); color: card.track.selected ? Theme.orange : Theme.muted; font-size: 11px; overflow: elide; }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1; alignment: center; spacing: 3px;
+                                        Text { text: card.track.title; color: card.track.current ? Theme.orange : Theme.text; font-weight: 600; font-size: 13px; overflow: elide; }
+                                        Text { text: card.track.artist; color: Theme.muted; font-size: 11px; overflow: elide; }
+                                    }
+                                    VerticalLayout {
+                                        width: 110px; alignment: center; spacing: 3px;
+                                        Text { text: card.track.suggested ? "Рекомендация" : "Вручную"; color: card.track.suggested ? Theme.orange : Theme.text; font-size: 11px; }
+                                        Text { text: (card.track.pinned ? "Закреплён " : "") + (card.track.duplicate ? "Повтор" : ""); color: Theme.orange; font-size: 10px; }
+                                    }
+                                    Text { text: card.track.duration; width: 53px; color: Theme.muted; font-size: 11px; overflow: elide; horizontal-alignment: right; }
+                                    Text { text: card.track.current ? "Текущий" : QueueDesk.time(card.track.start); width: 68px; color: Theme.text; font-size: 12px; overflow: elide; horizontal-alignment: right; }
+                                }
+                                point := TouchArea {
+                                    property <bool> add;
+                                    property <bool> range;
+                                    pointer-event(e) => { if e.kind == PointerEventKind.down { self.add = e.modifiers.control; self.range = e.modifiers.shift; } }
+                                    clicked => {
+                                        let source = card.track.source;
+                                        root.cursor = card.index;
+                                        keys.focus();
+                                        QueueDesk.mark(source, self.add, self.range);
+                                    }
+                                }
+                            }
+                        }
+                        VerticalScrollBar { x: parent.width - self.width; height: songs.height; content-height: songs.content-height; scroll-y <=> songs.content-y; }
+                        keys := FocusScope {
+                            focus-on-click: false; enabled: root.size > 0;
+                            accessible-role: list;
+                            accessible-label: root.cursor >= root.size ? "Очередь" : QueueDesk.rows[root.cursor].title + (QueueDesk.rows[root.cursor].selected ? " · выбрано" : "");
+                            focus-gained => { root.reveal(root.cursor); }
+                            key-pressed(e) => {
+                                if e.text == Key.UpArrow || e.text == Key.DownArrow || e.text == Key.Home || e.text == Key.End {
+                                    let target = clamp(e.text == Key.Home ? 0 : e.text == Key.End ? root.size - 1 : root.cursor + (e.text == Key.UpArrow ? -1 : 1), 0, root.size - 1);
+                                    if e.modifiers.shift && QueueDesk.selected == 0 { QueueDesk.mark(QueueDesk.rows[root.cursor].source, false, false); }
+                                    if e.modifiers.shift { QueueDesk.mark(QueueDesk.rows[target].source, e.modifiers.control, true); }
+                                    root.reveal(target); return accept;
+                                }
+                                if e.text == " " || e.text == Key.Return {
+                                    if !e.repeat { QueueDesk.mark(QueueDesk.rows[root.cursor].source, e.modifiers.control, e.modifiers.shift); } return accept;
+                                }
+                                if e.text == Key.Delete { if !e.repeat { QueueDesk.edit("remove", -1); } return accept; }
+                                return reject;
+                            }
+                        }
+                    }
+                    Text { text: "Ctrl — выбор нескольких · Shift — диапазон · Старт указан в минутах и секундах";
+                        color: Theme.muted; font-size: 11px; overflow: elide; }
+                }
+            }
+            Text { height: 32px; text: QueueDesk.notice != "" ? QueueDesk.notice : QueueDesk.duplicates > 0 ? "Есть повторяющиеся записи. Проверьте вкладку «Повторы»." : "Закреплённые позиции сохраняются при перемешивании. Заменить можно одну будущую рекомендацию.";
+                color: QueueDesk.notice != "" || QueueDesk.duplicates > 0 ? Theme.orange : Theme.muted;
+                font-size: 12px; wrap: word-wrap; overflow: elide; vertical-alignment: center; }
+        }
+    }
+}

@@ -15,7 +15,8 @@ from app.mixes import moment_audio as audio
 from app.mixes import smooth
 from app.mixes.resolve import library_track
 from app.mixes.taste import artist_key
-from app.models import Dislike, ListenerOption, Track
+from app.models import Dislike, ListenerOption, PlayEvent, Track
+from app.plays import behavior_enabled
 from app.recommendation_policy import read_policy
 
 _KEY = "moments"
@@ -107,11 +108,47 @@ def _sources(tracks: list[Track]) -> dict[str, smooth.Source]:
     return {k: v for k, v in smooth._sources(paths).items() if v.path.is_relative_to(root)}
 
 
+def _library(user_id: int):
+    return select(Track).where(Track.nd_song_id != "", Track.title != "",
+                               or_(Track.source.is_(None), Track.source != "upload", Track.added_by == user_id))
+
+
+async def marks(user_id: int, song: str) -> dict:
+    """No decode and no new history: read only the listener's measured returns and saved ranges."""
+    async with session_scope() as s:
+        seed = await s.scalar(_library(user_id).where(Track.nd_song_id == song).order_by(Track.id.desc()).limit(1))
+        if not seed or not seed.duration_s or not 0 < seed.duration_s <= 86400:
+            raise MomentError(404, "Запись не найдена в библиотеке Хаба.")
+        duration = seed.duration_s
+        saved = [r["start_s"] for r in await _read(s, user_id)
+                 if r["nd_song_id"] == song and 0 <= r["start_s"] < r["end_s"] <= duration
+                 and abs(r.get("duration_s", duration) - duration) <= 3]
+        returns = []
+        if await behavior_enabled(s, user_id):
+            recent = select(PlayEvent.target_data).where(
+                PlayEvent.user_id == user_id, PlayEvent.nd_song_id == song,
+                PlayEvent.kind.in_(("skip", "finish")), PlayEvent.listened_ms >= 5000,
+                PlayEvent.duration_s.between(duration - 3, duration + 3),
+            ).order_by(PlayEvent.ts.desc(), PlayEvent.id.desc()).limit(128)
+            for data in await s.scalars(recent):
+                if not data or data.get("no_behavior"):
+                    continue
+                point = data.get("behavior", {}).get("rewind_s")
+                if type(point) is int and 0 <= point < duration and point not in returns:
+                    returns.append(point)
+                    if len(returns) == 32:
+                        break
+    if saved or returns:
+        ref = f"nd:{song}"
+        if ref in await recording_feedback.preferences(user_id, [ref]):
+            raise MomentError(409, "Для трека выбрана другая запись. Верните версию из библиотеки.")
+    return {"duration_s": duration, "saved": saved, "returns": returns}
+
+
 async def _pool(user_id: int, span: Span, exclude: list[str], before_id: int | None):
     from app.mixes.build import Cand
 
-    library = select(Track).where(Track.nd_song_id != "", Track.title != "",
-                                  or_(Track.source.is_(None), Track.source != "upload", Track.added_by == user_id))
+    library = _library(user_id)
     async with session_scope() as s:
         seed = await s.scalar(library.where(Track.nd_song_id == span.nd_song_id).order_by(Track.id.desc()).limit(1))
         if not seed:

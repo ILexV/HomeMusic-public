@@ -7,6 +7,7 @@ export global Stage {
     in property <string> next-artist;
     in-out property <int> activity;
     in-out property <bool> pressed;
+    in property <bool> backdrop-running;
 }
 
 component StageButton inherits Rectangle {
@@ -159,7 +160,7 @@ export component MusicView inherits Rectangle {
 
     // Only the tiny pre-blurred image moves. Accumulate time at the previous
     // speed on a pause or preference change, not on seeks or decoder ticks.
-    private property <float> speed: root.running && root.backdrop.width > 0 && Theme.motion > 0 ? 1 / Theme.motion : 0;
+    private property <float> speed: root.running && Stage.backdrop-running && root.backdrop.width > 0 && Theme.motion > 0 ? 1 / Theme.motion : 0;
     private property <float> previous-speed;
     private property <duration> started;
     private property <float> elapsed;
@@ -369,10 +370,16 @@ export component MusicView inherits Rectangle {
             Glyph { kind: "speaker"; tint: Theme.text; }
             VolumeBar { width: 136px; volume: root.volume; set-volume(value) => { root.set-volume(value); } }
         }
-        if !root.narrow : Text {
+        if !root.narrow && !root.plot : Text {
             x: picker.x - self.width - 6px; y: 100px; width: 155px; height: 40px;
             color: Theme.text.with-alpha(85%); font-size: 14px;
             text: "Визуализация"; horizontal-alignment: right; vertical-alignment: center;
+        }
+        if !root.narrow && root.plot : StageButton {
+            x: picker.x - self.width - 10px; y: 103px;
+            label: root.zoom ? "Свернуть" : "Развернуть";
+            tip: root.zoom ? "Вернуть обложку и текст" : "Развернуть визуализацию";
+            clicked => { root.zoom = !root.zoom; }
         }
         picker := VisualizerButton {
             x: root.width - root.gutter - self.width; y: 105px;

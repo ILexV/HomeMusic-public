@@ -31,14 +31,18 @@ component Adjustment inherits HorizontalLayout {
 export component AppearancePanel inherits Rectangle {
     in-out property <Appearance> look;
     private property <VisualizationMode> effect: Theme.effects[Theme.edit-effect];
-    private property <VisualStyle> style: Theme.effect-styles[Theme.edit-effect];
+    private property <VisualStyle> style: root.look.shared-visuals ? root.look.shared-effect : Theme.effect-styles[Theme.edit-effect];
 
     function set-style(value: VisualStyle) {
-        if root.effect == VisualizationMode.aurora { root.look.aurora = value; }
+        if root.look.shared-visuals { root.look.shared-effect = value; }
+        else if root.effect == VisualizationMode.aurora { root.look.aurora = value; }
         else if root.effect == VisualizationMode.orbit { root.look.orbit = value; }
         else if root.effect == VisualizationMode.plasma { root.look.plasma = value; }
         else if root.effect == VisualizationMode.galaxy { root.look.galaxy = value; }
         else if root.effect == VisualizationMode.scope-depth { root.look.scope-depth = value; }
+        else if root.effect == VisualizationMode.spectral-tunnel { root.look.spectral-tunnel = value; }
+        else if root.effect == VisualizationMode.neon-thread { root.look.neon-thread = value; }
+        else if root.effect == VisualizationMode.sound-sphere { root.look.sound-sphere = value; }
         else { root.look.liquid-metal = value; }
     }
 
@@ -68,9 +72,14 @@ export component AppearancePanel inherits Rectangle {
                     HorizontalLayout {
                         spacing: 8px;
                         Button { text: "Показать в плеере"; clicked => { Theme.show-visual(root.effect); } }
-                        Button { text: "Сбросить эффект"; clicked => { root.set-style({}); } }
+                        Button { text: "Сбросить стиль"; clicked => { root.set-style({}); } }
                     }
                 }
+            }
+            CheckBox {
+                text: "Общая палитра, свечение и след для всех эффектов";
+                checked: root.look.shared-visuals;
+                toggled => { root.look.shared-visuals = self.checked; }
             }
             HorizontalLayout {
                 spacing: 12px;
@@ -91,6 +100,19 @@ export component AppearancePanel inherits Rectangle {
             Adjustment {
                 label: "Длительность следа"; unit: " мс"; maximum: 1500; step: 10; amount: root.style.trail-ms;
                 adjust(value) => { root.set-style({ glow: root.style.glow, trail-ms: value, palette: root.style.palette }); }
+            }
+            Adjustment {
+                label: "Скорость движения"; minimum: 25; maximum: 200; step: 5; amount: root.look.visual-speed;
+                adjust(value) => { root.look.visual-speed = value; }
+            }
+            CheckBox {
+                text: "Экономичный режим визуализаций";
+                checked: root.look.visual-economy;
+                toggled => { root.look.visual-economy = self.checked; }
+            }
+            Text {
+                text: "Скорость и экономия действуют на все эффекты с миниатюрами. В экономичном режиме ниже разрешение и частота кадров.";
+                color: Theme.muted; wrap: word-wrap;
             }
             Rectangle { height: 1px; background: Theme.line; }
             HorizontalLayout {

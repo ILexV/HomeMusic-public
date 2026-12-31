@@ -1,0 +1,170 @@
+import { Button, ComboBox, LineEdit, ListView, SpinBox } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+export struct AuditRow {
+    key: string, nd: string, title: string, artist: string, album: string, seconds: int,
+    label: string, summary: string, detail: string, duplicate: string, problem: bool, gap: string, backup: bool,
+}
+
+export global FidelityCheck {
+    in property <[AuditRow]> rows;
+    in property <[AuditRow]> versions;
+    in property <AuditRow> target;
+    in property <string> proposed;
+    in property <bool> restore;
+    in property <bool> busy;
+    in property <bool> resumable;
+    in property <string> progress;
+    in property <string> status;
+    in property <string> note;
+    in-out property <bool> scanning;
+    in-out property <bool> comparing;
+    in-out property <string> query;
+    in-out property <int> category;
+    in-out property <int> offset: 0;
+    callback scan(bool);
+    callback filter();
+    callback compare(AuditRow);
+    callback play(AuditRow);
+    callback catalog(string);
+    callback apply();
+    callback received();
+}
+
+component Recording inherits Rectangle {
+    in property <AuditRow> item;
+    in property <string> prefix;
+    in property <bool> accent;
+    height: 80px; border-radius: 7px;
+    background: root.accent ? Theme.orange.mix(Theme.panel, 11%) : Theme.raised;
+    HorizontalLayout {
+        padding: 9px; spacing: 8px; cross-axis-alignment: center;
+        VerticalLayout {
+            horizontal-stretch: 1; spacing: 3px; alignment: center;
+            Text { text: root.prefix + root.item.label; color: Theme.text; font-size: 14px; font-weight: 600; overflow: elide; }
+            Text { text: root.item.summary; color: Theme.muted; font-size: 12px; overflow: elide; }
+            Text { text: root.item.detail; color: root.accent ? Theme.orange : Theme.text; font-size: 13px; overflow: elide; }
+        }
+        if !FidelityCheck.comparing && root.item.gap != "" : Button {
+            text: "Искать альбом"; accessible-label: "Искать альбом «" + root.item.album + "» в каталоге";
+            enabled: !FidelityCheck.busy;
+            clicked => { FidelityCheck.catalog(root.item.artist + " " + root.item.album); }
+        }
+        if !FidelityCheck.comparing : Button {
+            text: root.item.backup ? "К откату" : "Сравнить";
+            accessible-label: self.text + " · " + root.item.label;
+            enabled: !FidelityCheck.busy; clicked => { FidelityCheck.compare(root.item); }
+        }
+        if FidelityCheck.comparing : Button {
+            text: "Слушать"; accessible-label: "Слушать · " + root.prefix + root.item.label;
+            enabled: !FidelityCheck.busy && root.item.nd != "" && root.item.seconds > FidelityCheck.offset;
+            clicked => { FidelityCheck.play(root.item); }
+        }
+    }
+    Tooltip { text: @markdown("\{root.item.label}\n\n\{root.item.summary}\n\n\{root.item.detail}"); }
+}
+
+component Results inherits VerticalLayout {
+    spacing: 8px;
+    HorizontalLayout {
+        height: 36px; spacing: 8px; cross-axis-alignment: center;
+        Button {
+            text: FidelityCheck.scanning ? "Пауза после группы" : FidelityCheck.progress == "" ? "Начать проверку" : "Начать заново";
+            enabled: FidelityCheck.scanning || !FidelityCheck.busy;
+            clicked => { if FidelityCheck.scanning { FidelityCheck.scanning = false; } else { FidelityCheck.scan(false); } }
+        }
+        if !FidelityCheck.scanning && FidelityCheck.resumable : Button {
+            text: "Продолжить"; enabled: !FidelityCheck.busy; clicked => { FidelityCheck.scan(true); }
+        }
+        Text { text: FidelityCheck.progress; color: Theme.text; font-size: 13px; horizontal-stretch: 1; overflow: elide; }
+    }
+    HorizontalLayout {
+        height: 36px; spacing: 8px; cross-axis-alignment: center;
+        LineEdit {
+            placeholder-text: "Найти среди проверенных записей"; accessible-label: "Отбор по песне, исполнителю или альбому";
+            text <=> FidelityCheck.query; edited(value) => { FidelityCheck.filter(); }
+        }
+        ComboBox {
+            model: ["Все записи", "С замечаниями", "Похожий звук", "Пропуски в альбомах", "Резервные копии"];
+            current-index: FidelityCheck.category;
+            selected(value) => { FidelityCheck.category = self.current-index; FidelityCheck.filter(); }
+        }
+        Text { text: "Найдено: \{FidelityCheck.rows.length}"; color: Theme.muted; font-size: 13px; }
+    }
+    Rectangle {
+        vertical-stretch: 1; background: Theme.bg; border-radius: 8px;
+        if FidelityCheck.rows.length == 0 : Text {
+            text: FidelityCheck.progress == "" ? "Проверка файлов Хаба ничего не меняет.\nИщем повреждения, обрывы, искажения, клиппинг, перекодировку,\nпохожие фонограммы и пропуски по нумерации альбомов.\nДо 15 минут и 500 МиБ на файл." : "Подходящих записей пока нет.";
+            horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; color: Theme.muted; font-size: 14px;
+        }
+        ListView {
+            for entry in FidelityCheck.rows : Rectangle {
+                height: 84px;
+                Recording { width: 100%; item: entry; accent: entry.problem || entry.backup; }
+            }
+        }
+    }
+    Text { text: "Оценки по выборкам звука и названиям неточны. Остановите проверку, чтобы сравнить версии.";
+           color: Theme.muted; font-size: 12px; overflow: elide; }
+}
+
+component Versions inherits VerticalLayout {
+    private property <bool> confirming;
+    spacing: 8px;
+    HorizontalLayout {
+        height: 36px; spacing: 8px; cross-axis-alignment: center;
+        Button { text: "К проверке"; enabled: !FidelityCheck.busy; clicked => { FidelityCheck.comparing = false; } }
+        Button { text: "Найти в каталоге"; enabled: !FidelityCheck.busy && !root.confirming;
+            clicked => { FidelityCheck.catalog(FidelityCheck.target.artist + " " + FidelityCheck.target.title); } }
+        Text { text: "Начать с секунды"; color: Theme.muted; font-size: 13px; horizontal-alignment: right; horizontal-stretch: 1; }
+        SpinBox { accessible-label: "Начало прослушивания в секундах"; minimum: 0; maximum: 899; value <=> FidelityCheck.offset; }
+    }
+    Recording { item: FidelityCheck.target; prefix: "Сейчас · "; accent: true; }
+    Text { text: "«Слушать» откроет выбранную запись в новой очереди. Варианты для замены — только из библиотеки.";
+           color: Theme.muted; font-size: 12px; overflow: elide; }
+    ListView {
+        vertical-stretch: 1;
+        for entry[i] in FidelityCheck.versions : Rectangle {
+            height: 84px;
+            Recording { width: 100%; item: entry; prefix: "Вариант \{i+1} · "; accent: entry.key == FidelityCheck.proposed; }
+        }
+    }
+    Rectangle {
+        height: 88px; border-radius: 8px; background: Theme.bg;
+        VerticalLayout {
+            padding: 8px; spacing: 3px;
+            Text { text: FidelityCheck.note; color: Theme.text; font-size: 13px; overflow: elide; }
+            HorizontalLayout {
+                spacing: 8px; cross-axis-alignment: center;
+                Text {
+                    text: root.confirming ? "Изменить для всех? Сохраним копию, лайки и историю." : "При несовпадении версии замена запрещена.";
+                    color: root.confirming ? Theme.orange : Theme.muted; font-size: 13px; horizontal-stretch: 1; overflow: elide;
+                }
+                if root.confirming : Button { text: "Отмена"; clicked => { root.confirming = false; } }
+                if !root.confirming && (FidelityCheck.restore || FidelityCheck.proposed != "") : Button {
+                    text: FidelityCheck.restore ? "Откатить…" : "Заменить запись…"; enabled: !FidelityCheck.busy;
+                    clicked => { root.confirming = true; }
+                }
+                if root.confirming : Button {
+                    text: FidelityCheck.restore ? "Подтвердить откат" : "Подтвердить замену"; enabled: !FidelityCheck.busy;
+                    clicked => { root.confirming = false; FidelityCheck.apply(); }
+                }
+            }
+        }
+    }
+}
+
+export component AuditPanel inherits Rectangle {
+    background: Theme.panel;
+    VerticalLayout {
+        padding: 14px; spacing: 8px;
+        HorizontalLayout {
+            height: 28px; cross-axis-alignment: center;
+            Text { text: FidelityCheck.comparing ? "Сравнение записей" : "Качество коллекции"; font-size: 20px; font-weight: 600; color: Theme.text; horizontal-stretch: 1; }
+            Text { text: "Только для администратора"; color: Theme.muted; font-size: 13px; }
+        }
+        Text { text: FidelityCheck.status; height: 34px; color: Theme.orange; font-size: 13px; wrap: word-wrap; overflow: elide; }
+        if !FidelityCheck.comparing : Results {}
+        if FidelityCheck.comparing : Versions {}
+    }
+}

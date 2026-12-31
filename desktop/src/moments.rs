@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 
-use crate::{feature_context::Context, queue, MomentRow, Moments, StudioWindow};
+use crate::{feature_context::Context, queue, MomentRow, Moments, SignalWave, StudioWindow};
+
+#[path = "wave_marks.rs"]
+mod wave_marks;
 
 const INVALID: &str = "Некорректный ответ о фрагментах. Обновите Хаб и повторите.";
 const LIMIT: usize = 256;
@@ -57,6 +60,8 @@ struct State {
     before: Option<u64>,
     job: Option<Job>,
     radio: Option<Radio>,
+    marks: wave_marks::Marks,
+    revision: u64,
 }
 
 pub(crate) struct Binding {
@@ -67,8 +72,25 @@ pub(crate) struct Binding {
 pub(crate) fn bind(ctx: &Context, window: &StudioWindow) -> Binding {
     let state = Rc::new(RefCell::new(State {
         ctx: ctx.clone(), source: None, id: String::new(), visible: false,
-        page: None, before: None, job: None, radio: None,
+        page: None, before: None, job: None, radio: None, marks: Default::default(), revision: 0,
     }));
+    if let Some(ui) = ctx.ui.upgrade() {
+        state.borrow().marks.bind(&ui);
+        let weak = Rc::downgrade(&state);
+        let target = window.as_weak();
+        ui.global::<SignalWave>().on_select_range(move |a, b| {
+            let (Some(state), Some(w)) = (weak.upgrade(), target.upgrade()) else { return };
+            let mut state = state.borrow_mut();
+            let panel = w.global::<Moments>();
+            if state.job.is_some() {
+                panel.set_loop_note("Дождитесь ответа Хаба и повторите выделение.".into());
+                return;
+            }
+            state.current(&panel);
+            let n = panel.get_seconds() as f32;
+            state.pick(&panel, (a * n).round() as i32, (b * n).round() as i32);
+        });
+    }
     let panel = window.global::<Moments>();
     let weak = Rc::downgrade(&state);
     let target = window.as_weak();
@@ -109,12 +131,26 @@ pub(crate) fn bind(ctx: &Context, window: &StudioWindow) -> Binding {
     Binding { _state: state, _tick: tick }
 }
 
+fn library_id<'a>(ctx: &Context, item: &'a queue::Item, seconds: i32) -> Option<&'a str> {
+    let id = item.listen_ref.strip_prefix("nd:").unwrap_or(&item.id);
+    if id.is_empty() || !item.path.is_empty() || ctx.hub.recordings.borrow().selected(item).is_some()
+        || (item.duration_s > 0 && item.duration_s.abs_diff(seconds as u32) > 3) {
+        return None;
+    }
+    Some(id)
+}
+
 fn bounds(duration: i32, anchor: i32, edge: i32) -> (i32, i32) {
     let anchor = anchor.clamp(0, duration);
     let edge = edge.clamp(0, duration);
-    let length = if anchor == edge { 15 } else { (anchor - edge).abs().clamp(4, 30) }.min(duration);
-    let start = if edge < anchor { anchor - length } else { anchor }.clamp(0, duration - length);
+    if anchor != edge { return (anchor.min(edge), anchor.max(edge)); }
+    let length = duration.min(15);
+    let start = anchor.min(duration - length);
     (start, start + length)
+}
+
+fn searchable(start: i32, end: i32, library_seconds: i32) -> bool {
+    start >= 0 && end <= library_seconds && (4..=30).contains(&(end - start))
 }
 
 fn stamp(start: i32, end: i32) -> String {
@@ -136,8 +172,12 @@ impl State {
         let Some(ui) = self.ctx.ui.upgrade() else { return };
         self.clear_results(p);
         self.id.clear();
-        p.set_title("Включите трек из библиотеки Хаба".into());
+        p.set_title("Включите трек с перемоткой".into());
         p.set_available(false);
+        p.set_library_seconds(0);
+        p.set_parts(ModelRc::default());
+        p.set_marks(ModelRc::default());
+        p.set_loop_note(Default::default());
         p.set_source_changed(false);
         p.set_range_label(Default::default());
         p.set_wave(ModelRc::default());
@@ -145,32 +185,29 @@ impl State {
         p.set_seconds(0);
         let queue = self.ctx.queue.borrow();
         self.source = queue.current_token();
+        self.revision = self.ctx.hub.recording_revision.get();
         let Some(item) = queue.current() else { return };
-        p.set_title(format!("{} — {}", item.artist, item.title).into());
-        let id = item.listen_ref.strip_prefix("nd:").unwrap_or(&item.id);
-        if id.is_empty() || !item.path.is_empty() || self.ctx.hub.recordings.borrow().selected(item).is_some() {
-            p.set_status("Нужна запись из библиотеки Хаба, без замены файла. Превью и локальные файлы не отправляются.".into());
-            return;
-        }
+        p.set_title(if item.artist.is_empty() { item.title.as_str().into() }
+                    else { format!("{} — {}", item.artist, item.title).into() });
         let mut seconds = ui.get_duration().floor() as i32;
         if seconds == 0 { seconds = item.duration_s as i32; }
-        if item.duration_s > 0 {
-            if seconds.abs_diff(item.duration_s as i32) > 3 {
-                p.set_status("Длительность отличается от версии в библиотеке. Выберите полную запись.".into());
-                return;
-            }
-            seconds = seconds.min(item.duration_s as i32);
-        }
-        if !(4..=86400).contains(&seconds) {
-            p.set_status("Нужна известная длительность от 4 секунд до суток.".into());
+        if !(1..=86400).contains(&seconds) {
+            p.set_status("Нужна запись известной длительности до суток.".into());
             return;
         }
-        self.id = id.to_owned();
+        if let Some(id) = library_id(&self.ctx, item, seconds) {
+            self.id = id.to_owned();
+            p.set_library_seconds(if item.duration_s == 0 { seconds } else { seconds.min(item.duration_s as i32) });
+        }
         drop(queue);
         p.set_available(true);
         p.set_seconds(seconds);
         p.set_wave(ui.get_wave());
         p.set_wave_note(ui.get_wave_message());
+        let wave = ui.global::<SignalWave>();
+        if (35..=1200).contains(&seconds) { p.set_parts(wave.get_parts()); }
+        p.set_marks(wave.get_marks());
+        p.set_seekable(ui.get_seek_enabled());
         let position = ui.get_position() as i32;
         self.pick(p, position, position);
     }
@@ -183,6 +220,66 @@ impl State {
         p.set_start(start);
         p.set_end(end);
         p.set_range_label(format!("{}  ·  {} с", stamp(start, end), end - start).into());
+        p.set_loop_note(Default::default());
+        self.describe(p);
+    }
+
+    fn describe(&self, p: &Moments<'_>) {
+        let at = p.get_start() as f32 / p.get_seconds() as f32;
+        let note = if let Some(part) = p.get_parts().iter().find(|part| at >= part.start && at < part.end) {
+            format!("{} · оценка по звуку", part.label).into()
+        } else { "Части песни не определены".into() };
+        p.set_part_note(note);
+    }
+
+    fn same_recording(&self) -> bool {
+        self.source.is_some() && self.source == self.ctx.queue.borrow().current_token()
+            && self.revision == self.ctx.hub.recording_revision.get()
+    }
+
+    fn private(&self) -> bool {
+        self.ctx.hub.private_mode.get() || self.ctx.hub.listening.borrow().private_attempt()
+    }
+
+    fn next_point(&mut self, p: &Moments<'_>, part: bool) {
+        fn next(mut points: impl Iterator<Item = (i32, i32)>, start: i32) -> Option<(i32, i32)> {
+            let first = points.next()?;
+            if first.0 > start { return Some(first); }
+            points.find(|&(a, _)| a > start).or(Some(first))
+        }
+        let seconds = p.get_seconds() as f32;
+        let start = p.get_start();
+        let point = if part {
+            // Round into the selected passage, never back into the previous one.
+            next(p.get_parts().iter().map(|s| ((s.start * seconds).ceil() as i32, (s.end * seconds).ceil() as i32)), start)
+        } else {
+            next(p.get_marks().iter().map(|m| {
+                let at = ((m.at * seconds).round() as i32).min(p.get_seconds() - 1);
+                (at, (at + 15).min(p.get_seconds()))
+            }), start)
+        };
+        if let Some((a, b)) = point { self.pick(p, a, b); }
+    }
+
+    fn toggle_loop(&self, p: &Moments<'_>, play: bool) {
+        let mut player = self.ctx.player.borrow_mut();
+        if !play {
+            player.clear_segment();
+        } else {
+            if !self.same_recording() || !p.get_available() {
+                p.set_loop_note("Запись сменилась. Возьмите новый трек.".into());
+                return;
+            }
+            if let Err(err) = player.loop_segment(f64::from(p.get_start()), f64::from(p.get_end())) {
+                p.set_loop_note(err.into());
+                return;
+            }
+        }
+        p.set_loop_note(Default::default());
+        if let Some(ui) = self.ctx.ui.upgrade() {
+            crate::push_playback(&ui, &player.snapshot());
+            update_loop(&ui, p, player.segment());
+        }
     }
 
     fn selection(&self, p: &Moments<'_>) -> Selection {
@@ -190,6 +287,10 @@ impl State {
     }
 
     fn request(&mut self, p: &Moments<'_>, kind: &str) {
+        if kind == "release" || (kind == "loop" && self.job.is_none()) {
+            self.toggle_loop(p, kind == "loop");
+            return;
+        }
         if kind == "stop" {
             self.radio = None;
             p.set_active(false);
@@ -202,9 +303,14 @@ impl State {
             return;
         }
         if !p.get_available() { return; }
+        if kind == "part" || kind == "mark" {
+            self.next_point(p, kind == "part");
+            return;
+        }
+        if self.id.is_empty() || !searchable(p.get_start(), p.get_end(), p.get_library_seconds()) { return; }
         let action = match kind {
             "find" | "more" => Action::Find,
-            "save" if !self.ctx.hub.private_mode.get() => Action::Remember,
+            "save" if !self.private() => Action::Remember,
             "wave" => Action::Start(self.ctx.queue.borrow().revision()),
             _ => return,
         };
@@ -259,6 +365,7 @@ impl State {
             }
         }
         let data = result?;
+        if matches!(action, Action::Remove | Action::Remember) { self.marks.invalidate(); }
         if matches!(action, Action::Saved | Action::Remove) {
             let rows = parse(&data["items"], true).ok_or(INVALID)?;
             self.clear_results(p);
@@ -333,9 +440,16 @@ impl State {
     }
 
     fn tick(&mut self, window: &StudioWindow) {
+        let Some(ui) = self.ctx.ui.upgrade() else { return };
         let visible = window.window().is_visible() && window.get_page() == 4;
-        if !visible && self.job.is_none() && self.radio.is_none() { self.visible = false; return; }
         let p = window.global::<Moments>();
+        self.marks.tick(&self.ctx, &ui, window);
+        {
+            let player = self.ctx.player.borrow();
+            ui.global::<SignalWave>().set_buffer_end(player.network_buffer_end().unwrap_or(0.));
+            update_loop(&ui, &p, player.segment());
+        }
+        if !visible && self.job.is_none() && self.radio.is_none() { self.visible = false; return; }
         if self.job.as_ref().is_some_and(|job| job.handle.is_finished()) {
             let job = self.job.take().unwrap();
             p.set_busy(false);
@@ -348,19 +462,31 @@ impl State {
                 } else { p.set_status(message.into()); }
             }
         }
-        let Some(ui) = self.ctx.ui.upgrade() else { return };
         if visible {
-            let same = self.source == self.ctx.queue.borrow().current_token();
-            if !self.visible && (!same || self.source.is_none()) && self.job.is_none() && !p.get_saved() {
+            let same = self.same_recording();
+            let measured = ui.get_duration().floor() as i32;
+            if ((!self.visible && !same) || (same && (1..=86400).contains(&measured) && measured != p.get_seconds()))
+                && self.job.is_none() && !p.get_saved() {
                 self.current(&p);
             } else {
                 p.set_source_changed(!same);
-                if same && p.get_available() && p.get_wave().row_count() == 0 {
-                    p.set_wave(ui.get_wave());
-                    p.set_wave_note(ui.get_wave_message());
+                p.set_seekable(same && ui.get_seek_enabled());
+                if same && p.get_available() {
+                    let wave = ui.global::<SignalWave>();
+                    p.set_marks(wave.get_marks());
+                    if p.get_wave().row_count() == 0 {
+                        p.set_wave_note(ui.get_wave_message());
+                        if ui.get_wave().row_count() != 0 {
+                            p.set_wave(ui.get_wave());
+                            if (35..=1200).contains(&p.get_seconds()) { p.set_parts(wave.get_parts()); }
+                            self.describe(&p);
+                        }
+                    }
+                } else if self.private() {
+                    p.set_marks(ModelRc::default());
                 }
             }
-            p.set_private_mode(self.ctx.hub.private_mode.get());
+            p.set_private_mode(self.private());
         }
         self.visible = visible;
         let Some(radio) = &mut self.radio else { return };
@@ -381,6 +507,18 @@ impl State {
         let instance = radio.instance;
         self.spawn(&p, Action::Extend(instance), Some(body));
     }
+}
+
+fn update_loop(ui: &crate::AppWindow, p: &Moments<'_>, segment: Option<(f64, f64)>) {
+    let wave = ui.global::<SignalWave>();
+    let (a, b) = segment.unwrap_or_default();
+    if wave.get_loop_start() == a as f32 && wave.get_loop_end() == b as f32 && p.get_looping() == segment.is_some() {
+        return;
+    }
+    wave.set_loop_start(a as f32);
+    wave.set_loop_end(b as f32);
+    p.set_looping(segment.is_some());
+    p.set_loop_range(if segment.is_some() { stamp(a as i32, b as i32).into() } else { Default::default() });
 }
 
 fn item(row: &MomentRow) -> queue::Item {
@@ -433,12 +571,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reverse_drag_and_click_at_the_end_keep_a_complete_selection() {
-        assert_eq!(bounds(180, 120, 10), (90, 120));
+    fn local_loop_keeps_both_edges_but_only_valid_library_windows_can_leave_the_player() {
+        assert_eq!(bounds(180, 120, 10), (10, 120));
         assert_eq!(bounds(180, 20, 32), (20, 32));
         assert_eq!(bounds(180, 180, 180), (165, 180));
-        assert_eq!(bounds(6, 1, 0), (0, 4));
+        assert_eq!(bounds(6, 1, 0), (0, 1));
         assert_eq!(bounds(6, 5, 5), (0, 6));
+        assert!(!searchable(10, 120, 180));
+        assert!(!searchable(0, 1, 6));
+        assert!(!searchable(0, 10, 0));
+        assert!(!searchable(157, 180, 179));
+        assert!(searchable(150, 180, 180));
     }
 
     #[test]

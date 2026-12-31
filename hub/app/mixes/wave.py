@@ -44,10 +44,10 @@ from app.api.schemas import WavePreferences, WavePreviewIn, WaveSteerIn
 from app.catalog.models import CatalogTrack, split_ref
 from app.config import get_settings
 from app.db import session_scope
-from app.jobs.queue import enqueue, notify
+from app.jobs.queue import PRIORITY_IMPORT, enqueue, notify
 from app.library.owned import ACTIVE_STATUSES
 from app.matching.normalize import artist_credits, fingerprint
-from app.mixes import affinity, build, embedder, recent_offers, sources
+from app.mixes import affinity, atmosphere, build, embedder, recent_offers, sources
 from app.mixes.genre_wave import GENRE_TITLES, genre_tracks
 from app.mixes.resolve import catalog_track, library_track
 from app.mixes.taste import Profile, TasteTrack, artist_key, build_profile, skip_weight
@@ -790,7 +790,8 @@ def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: i
          queued: set[str] = frozenset(), first: build.Cand | None = None,
          values: dict[str, float] | None = None, eligible: set[str] | None = None,
          known_artist_share: float | None = None, genre_slots: tuple[str, ...] = (),
-         curves: dict[str, list[float]] | None = None) -> list[build.Cand]:
+         curves: dict[str, list[float]] | None = None,
+         context: atmosphere.Adjustment | None = None) -> list[build.Cand]:
     """The next `n`: the best by `value` keeping the mode's familiar share, an artist at most once in `ARTIST_GAP`
     tracks (counting the played ones; the artist of a wave by an artist — once in `SEED_ARTIST_GAP`); with nothing else left, the gap gives way (never the same artist twice in a
     row). «Не нравится» set since the candidate came in drops it. `queued` — refs the client has ahead already.
@@ -801,6 +802,9 @@ def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: i
             and (mode != "exact" or (not c.familiar and c.likeness is not None))
             and (eligible is None or c.track.ref in eligible)]
     vals = {id(c): value(c, st, vectors, pos, neg, c.track.ref in queued) for c in pool}
+    if context:
+        for c in pool:
+            vals[id(c)] += context.bonus.get(c.track.ref, 0.) * (c.parts or {}).get("pause_multiplier", 1.)
     if values is not None:
         values.update((c.track.ref, vals[id(c)]) for c in pool)
     base = vals
@@ -1159,7 +1163,7 @@ async def _download(sid: str, rt: Runtime, x: Played) -> None:
             "wave": {"session": sid}})
         s.add(item)
         await s.flush()
-        await enqueue(s, "download_item", {"item_id": item.id})
+        await enqueue(s, "download_item", {"item_id": item.id}, priority=PRIORITY_IMPORT)
     notify()
     log.info("wave %s: played to the end, downloading %s — %s", sid, t.artist, t.title)
 
@@ -1459,7 +1463,7 @@ async def _recent_snoozes(s: AsyncSession, user_id: int) -> dict[str, str]:
 async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, origin: str | None = None,
                 client: str | None = None, restart_of: str | None = None,
                 request: dict[str, Any] | None = None, preferences: dict[str, str] | None = None,
-                preview: WavePreviewIn | None = None) -> Batch:
+                preview: WavePreviewIn | None = None, device: str | None = None) -> Batch:
     """Use the same generators and full-recording checks for play and preview, but only play creates a session."""
     from app.mixes.core import settings_of
 
@@ -1559,7 +1563,7 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
                     known.add(fp)
                     if len(rt.state.pool) >= PREPARE_POOL:
                         break
-        tracks = await _hand_out(sid, rt, set(), first, preview=preview is not None)
+        tracks, status = await _hand_out(sid, rt, set(), first, preview=preview is not None, device=device)
         if preview is not None:
             if len(_previews) >= PREVIEW_LIMIT:
                 _discard(next(iter(_previews)))
@@ -1570,7 +1574,7 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
             return draft.batch(sid)
         pending = bool(rt.tasks) or rt.state.preparation["pending"] > 0 or rt.state.more_to_prepare
     return Batch(sid, title_of(seed_json), mode, seed_json, tracks, pending,
-                 preferences=rt.state.preferences, preferences_status=rt.state.preferences_status,
+                 preferences=rt.state.preferences, preferences_status=status,
                  preparation=rt.state.preparation)
 
 
@@ -1693,7 +1697,8 @@ async def _steer(rt: Runtime, command: WaveSteerIn, target: Played | None) -> No
 
 
 async def next_batch(user: User, sid: str, played: list[Any], queued: list[str],
-                     preferences: dict[str, str] | None = None, *, steer: WaveSteerIn | None = None) -> Batch:
+                     preferences: dict[str, str] | None = None, *, steer: WaveSteerIn | None = None,
+                     device: str | None = None) -> Batch:
     rt = await _runtime(sid, user)
     if not rt.state.pool and rt.tasks:  # nothing to pick from yet: the sources still answer (outside the lock)
         await asyncio.wait(set(rt.tasks), timeout=get_settings().wave_wait_s)
@@ -1723,10 +1728,10 @@ async def next_batch(user: User, sid: str, played: list[Any], queued: list[str],
         # Repeated empty/all-unavailable results must not keep clients polling forever.
         if rt.genre_seed is None and len(st.pool) < POOL_LOW:
             _refill(sid, rt)
-        tracks = await _hand_out(sid, rt, {q for q in queued if q in st.out})
+        tracks, status = await _hand_out(sid, rt, {q for q in queued if q in st.out}, device=device)
         pending = bool(rt.tasks) or st.preparation["pending"] > 0 or st.more_to_prepare
     return Batch(sid, title_of(seed_json), rt.mode, seed_json, tracks, pending, recorded,
-                 st.preferences, st.preferences_status, st.preparation, st.steering.only_new)
+                 st.preferences, status, st.preparation, st.steering.only_new)
 
 
 async def audio_contrasts(keys: list[str], axes: list[str]) -> tuple[str, dict[str, dict[str, float]]]:
@@ -1810,7 +1815,7 @@ async def _preferences(rt: Runtime, candidates: list[build.Cand]) -> None:
 
 
 async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand | None = None, *,
-                    preview: bool = False) -> list[build.Cand]:
+                    preview: bool = False, device: str | None = None) -> tuple[list[build.Cand], str | None]:
     """Rank once, check a bounded full-file reserve, then hand out only verified ready recordings."""
     from app import listen, recommendations
     from app.recommendation_policy import load_policy
@@ -1879,6 +1884,15 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
     if likes is not None and not eligible:
         st.preferences_status = "Пока нет новых песен с подтверждённым сходством звучания"
     curves = _transition(st, selectable, vectors, queued)
+    # Context is request-local. Never compete with an explicit sound, direction or
+    # exact-match request. Discovery quotas, the seed and all exclusions still apply.
+    context = None
+    status = st.preferences_status
+    if device and not preview and rt.mode != "exact" and not controls.focus and not controls.energy_key and \
+            st.preferences["diversity"] == "balanced" and all(st.preferences[k] == "any" for k in PREFERENCE_PROMPTS):
+        context = await atmosphere.adjust(rt.user_id, device, selectable)
+        if context:
+            status = " ".join(filter(None, (status, context.summary)))
     values: dict[str, float] = {}
     share = (await recommendations.discovery_share(rt.user_id)
              if _familiar_share(st, rt.mode) == build.MODES["discover"] else None)
@@ -1888,7 +1902,7 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
     # recordings from the other genre to fill a batch if the preferred audio fails.
     reserve_slots = slots + tuple(SECOND_GENRE if slot == GENRE else GENRE for slot in slots)
     reserve = pick(st, rt.profile, rt.mode, vectors, n=PREPARE_POOL, queued=queued, first=first,
-                   values=values, eligible=eligible, genre_slots=reserve_slots, curves=curves)
+                   values=values, eligible=eligible, genre_slots=reserve_slots, curves=curves, context=context)
     st.more_to_prepare = len(reserve) == PREPARE_POOL and len(eligible) > len(reserve)
     refs = {c.track.ref: f"nd:{c.nd_song_id}" if c.nd_song_id else c.track.ref for c in reserve}
     expected = {refs[c.track.ref]: c.track.duration_s for c in reserve}
@@ -1911,7 +1925,7 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
         raise WaveError(409, "Полная запись начального трека недоступна; другой трек не подставлен")
     tracks = ([] if first is not None and first.track.ref not in ready else
               pick(st, rt.profile, rt.mode, vectors, queued=queued, first=first, values=values, eligible=ready,
-                   known_artist_share=share, genre_slots=slots, curves=curves))
+                   known_artist_share=share, genre_slots=slots, curves=curves, context=context))
     if tracks and first is not None:
         st.awaiting_seed = None
     for ref in list(st.out):
@@ -1924,6 +1938,8 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
         c.explanation = recommendations.explain_candidate(c)
         if c.gens.get("seed") == 0:
             c.explanation.insert(0, "Выбран начальным треком волны")
+        elif context and c.track.ref in context.reasons:
+            c.explanation.append(context.reasons[c.track.ref])
         evidence = c.parts.get("session_preferences", {})
         for axis, names in (("energy", {"calm": "спокойному", "energetic": "энергичному"}),
                             ("vocals", {"instrumental": "инструментальному", "vocal": "вокальному"})):
@@ -1951,7 +1967,7 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
     pool = [c for c in reserve if c.track.ref in ready and c.track.ref not in queued]
     if preview:
         rt.preview_reserve = pool
-        return tracks
+        return tracks, status
     await _save(sid, rt)
     try:
         # Reordering/confirming an upcoming track the client still holds is not a new exposure.
@@ -1964,7 +1980,7 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
     except Exception:
         log.exception("wave %s: handed out tracks not recorded", sid)
     listen.warm_light([f"nd:{c.nd_song_id}" if c.nd_song_id else c.track.ref for c in tracks])
-    return tracks
+    return tracks, status
 
 
 async def save_items(s: AsyncSession, sid: str, user_id: int, tracks: list[build.Cand],

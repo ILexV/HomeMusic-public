@@ -46,6 +46,16 @@ mod connection_settings;
 mod recommendations;
 mod recordings;
 mod listening_events;
+mod atmosphere;
+mod blend;
+mod compare;
+mod editor;
+mod fidelity_check;
+mod galaxy;
+mod outputs;
+mod queues;
+mod upkeep;
+mod worlds;
 mod discover;
 mod dna;
 mod hifi;
@@ -158,6 +168,7 @@ struct HubState {
     modes: RefCell<std::rc::Weak<queue_modes::State>>,
     marks: RefCell<hub::Marks>,
     private_mode: Cell<bool>,
+    atmosphere_enabled: Cell<bool>,
     pending_dislikes: RefCell<Vec<(hub::DislikedTrack, bool)>>,
     hits: RefCell<Vec<hub::CatalogHit>>,
     album_id: RefCell<String>,
@@ -236,6 +247,7 @@ impl HubState {
             modes: RefCell::new(std::rc::Weak::new()),
             marks: RefCell::new(hub::Marks::default()),
             private_mode: Cell::new(privacy::load(config)),
+            atmosphere_enabled: Cell::new(false),
             pending_dislikes: RefCell::new(Vec::new()),
             hits: RefCell::new(Vec::new()),
             album_id: RefCell::new(String::new()),
@@ -350,6 +362,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let player = Rc::new(RefCell::new(Player::open(PlayerOptions {
         null_audio: false,
     })));
+    player.borrow_mut().begin_output_probe();
     let session = window_place::load();
     if let Some(place) = session.as_ref() {
         if let Some(volume) = place.volume {
@@ -466,8 +479,18 @@ fn main() -> Result<(), slint::PlatformError> {
     let _memories = memories::bind(&feature_context, &studio_window);
     let _reco_lab = reco_lab::bind(&feature_context, &studio_window);
     let _resources = resources::bind(&feature_context, &studio_window);
-    let _studio = studio::bind(&feature_context, &browser, &tools, studio_window);
     let _sound = sound::bind(&feature_context, &tools, remote_playback.clone());
+    let _outputs = outputs::bind(&feature_context, &studio_window, &tools, _sound.clone(), remote_playback.clone());
+    let _atmosphere = atmosphere::bind(&feature_context, &studio_window);
+    let _blend = blend::bind(&feature_context, &studio_window, remote_playback.clone());
+    let _compare = compare::bind(&feature_context, &studio_window, &explore, remote_playback.clone());
+    let _editor = editor::bind(&feature_context, &studio_window);
+    let _audit = fidelity_check::bind(&feature_context, &studio_window);
+    let _galaxy = galaxy::bind(&feature_context, &studio_window);
+    let _queues = queues::bind(&feature_context, &studio_window, remote_playback.clone());
+    let _upkeep = upkeep::bind(&feature_context, &studio_window);
+    let _worlds = worlds::bind(&feature_context, &studio_window);
+    let _studio = studio::bind(&feature_context, &browser, &tools, studio_window);
     let _history = history::bind(&feature_context, &tools, remote_playback.clone());
     let _personal_home = home::bind(&feature_context, &browser);
     let _recordings = recordings::bind(&feature_context, &tools, remote_playback, startup);
@@ -1817,6 +1840,7 @@ impl slint::Model for WaveModel {
 }
 
 fn show_wave(ui: &AppWindow, update: wave::Update) {
+    wave::show_parts(ui, &update);
     let (model, color, message) = match update {
         wave::Update::Loading => (Default::default(), Default::default(), "Загрузка волны…"),
         wave::Update::Cleared => (Default::default(), Default::default(), ""),
@@ -2530,7 +2554,8 @@ fn maybe_extend_wave(hub: &HubState, queue: &queue::Queue) {
         .collect();
     let client = Arc::clone(&hub.hub);
     let events = Arc::clone(&hub.events);
-    std::thread::spawn(move || match client.wave_next(&id, &played, &queued, None) {
+    let atmosphere = atmosphere::device(hub);
+    std::thread::spawn(move || match client.wave_next(&id, &played, &queued, None, atmosphere.as_deref()) {
         Ok(batch) => push_event(&events, HubEvent::WaveMore(batch)),
         Err(message) => push_event(
             &events,
@@ -2866,13 +2891,14 @@ fn begin_wave(ui: &AppWindow, hub: &HubState, seed: Option<hub::WaveSeed>, origi
     let events = Arc::clone(&hub.events);
     let personal = seed.is_none();
     let preferences = hub.wave_start_preferences.replace(hub::neutral_preferences());
+    let atmosphere = atmosphere::device(hub);
     std::thread::spawn(move || {
-        let mut result = client.wave_start(seed.as_ref(), origin, &preferences);
+        let mut result = client.wave_start(seed.as_ref(), origin, &preferences, atmosphere.as_deref());
         for _ in 0..2 {
             let Ok(batch) = &result else { break };
             if !batch.tracks.is_empty() || !batch.pending || batch.session_id.is_empty() { break; }
             std::thread::sleep(Duration::from_secs(2));
-            result = client.wave_next(&batch.session_id, &[], &[], None);
+            result = client.wave_next(&batch.session_id, &[], &[], None, atmosphere.as_deref());
         }
         match result {
             Ok(batch) => push_event(&events, HubEvent::WaveStarted {
@@ -2989,7 +3015,7 @@ fn append_playables(queue: &RefCell<queue::Queue>, songs: &[hub::Playable]) {
         };
         !have.contains(key)
     });
-    queue.extend(items.map(playable_item));
+    queue.extend_wave(items.map(playable_item));
 }
 
 fn album_detail(album: &navidrome::Album) -> String {
@@ -3318,7 +3344,7 @@ fn fill_artwork<T: 'static>(
 fn show_queue(ui: &AppWindow, queue: &queue::Queue, hub: &HubState) {
     stage::show_queue(ui, queue);
     ui.set_has_track(queue.current().is_some());
-    ui.set_queue_undo_available(queue.has_undo());
+    ui.set_queue_undo_available(queue.show_undo());
     if !queue.is_empty() {
         hub.playback_ready.set(true);
     }

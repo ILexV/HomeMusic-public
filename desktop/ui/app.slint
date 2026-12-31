@@ -9,7 +9,17 @@ import { WaveSteering, WaveSteeringPanel } from "wave-steering.slint";
 export { WaveSteering }
 export { HomeActions, HomeChoice } from "types.slint";
 export { VolumeWheel } from "theme.slint";
-export { SignalWave } from "theme.slint";
+export { SignalWave, WavePart, WaveMark } from "theme.slint";
+export { AudioOutputs, OutputRow } from "outputs.slint";
+export { MusicBlend, BlendSeed, BlendHit } from "blend.slint";
+export { WaveAtmosphere } from "atmosphere.slint";
+export { MusicWorlds, WorldRow, WorldSong, WorldAxis } from "worlds.slint";
+export { MusicGalaxy, GalaxyCard, GalaxyDot, GalaxyLine, GalaxyAction } from "galaxy.slint";
+export { Compare, CompareLine } from "compare.slint";
+export { QueueDesk, DeskRow, SavedLine } from "queues.slint";
+export { FidelityCheck, AuditRow } from "fidelity_check.slint";
+export { MusicEditor, EditorRow, EditorCover } from "editor.slint";
+export { ServerUpkeep, UpkeepRow } from "upkeep.slint";
 export { Moments, MomentRow } from "moments.slint";
 export { ListeningPrivacy } from "privacy.slint";
 export { OfflineAuto, OfflinePlaylist } from "offline.slint";
@@ -283,6 +293,15 @@ export component AppWindow inherits Window {
                 }
                 return accept;
             }
+        }
+        if event.modifiers.control && !event.modifiers.alt && !event.modifiers.shift && !event.modifiers.meta
+            && (event.text == "z" || event.text == "Z" || event.text == "я" || event.text == "Я") {
+            if !event.repeat { root.undo-queue-removal(); }
+            return accept;
+        }
+        if event.text == Key.F8 {
+            if !event.repeat { root.open-studio(22); }
+            return accept;
         }
         if !root.music-mode && event.modifiers.control && (event.text == "u" || event.text == "U") {
             if !event.repeat { root.set-mode(root.mode == Mode.ultra ? 0 : 3); }
@@ -805,7 +824,7 @@ export component AppWindow inherits Window {
                         background: Theme.raised;
                         undo-keys := FocusScope {
                             accessible-role: button;
-                            accessible-label: "Трек убран · Вернуть";
+                            accessible-label: "Очередь · Отменить";
                             accessible-action-default => { root.undo-queue-removal(); }
                             key-pressed(event) => {
                                 if event.text == Key.Return || event.text == " " {
@@ -817,8 +836,8 @@ export component AppWindow inherits Window {
                                 alignment: center;
                                 cross-axis-alignment: center;
                                 spacing: 4px;
-                                Text { text: "Трек убран ·"; color: Theme.text; font-size: 12px; }
-                                Text { text: "Вернуть"; color: Theme.orange; font-size: 12px; }
+                                Text { text: "Очередь ·"; color: Theme.text; font-size: 12px; }
+                                Text { text: "Отменить"; color: Theme.orange; font-size: 12px; }
                             }
                             undo-touch := TouchArea {
                                 mouse-cursor: pointer;
