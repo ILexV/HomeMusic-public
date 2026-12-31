@@ -26,7 +26,7 @@ struct Album {
 
 enum Page {
     Credits(Vec<Artist>, String),
-    Releases(Vec<Album>),
+    Releases(Vec<Album>, String),
 }
 
 pub(crate) struct State {
@@ -117,12 +117,13 @@ fn load_releases(hub: &Hub, mut id: String, name: &str, catalog: bool) -> Result
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("scope", if catalog { "catalog" } else { "library" }).append_pair("name", name).finish();
         let found = hub.send("GET", &format!("/api/discography/artist?{query}"), None)?;
-        if found.is_null() { return Ok(Page::Releases(Vec::new())); }
+        if found.is_null() { return Ok(Page::Releases(Vec::new(), String::new())); }
         id = field(&found, if catalog { "ref" } else { "nd_artist_id" }).into();
         if id.is_empty() { return Err("Хаб: не указан идентификатор исполнителя".into()); }
     }
     let body = hub.send("GET", &artist_path(&id, catalog), None)?;
-    parse_releases(&body, catalog).map(Page::Releases)
+    let photo = if catalog { crate::home::artist_art(&body["artist"]) } else { crate::hub::home_cover_id(&body["artist"]) };
+    Ok(Page::Releases(parse_releases(&body, catalog)?, photo))
 }
 
 impl State {
@@ -157,6 +158,7 @@ impl State {
 
     fn clear_releases(&self, window: &ExploreWindow) {
         self.albums.borrow_mut().clear();
+        crate::artwork::select_portrait(window.global::<crate::Theme>(), &self.ctx.hub, "");
         let ui = window.global::<Discography>();
         ui.set_releases(ModelRc::default());
         ui.set_failed(false);
@@ -210,7 +212,8 @@ impl State {
                 ui.set_artists(ModelRc::new(VecModel::from(names)));
                 self.browse(0, ui.get_catalog());
             }
-            Ok(Page::Releases(albums)) => {
+            Ok(Page::Releases(albums, photo)) => {
+                crate::artwork::select_portrait(window.global::<crate::Theme>(), &self.ctx.hub, &photo);
                 let labels: Vec<SharedString> = albums.iter().map(|a| a.label.clone()).collect();
                 ui.set_status(if albums.is_empty() {
                     if ui.get_catalog() { "В каталоге не найдены релизы этого исполнителя" } else { "В библиотеке нет альбомов этого исполнителя" }
@@ -223,6 +226,7 @@ impl State {
 }
 
 pub(crate) fn bind(ctx: &Context, window: &ExploreWindow) -> Rc<State> {
+    ctx.hub.covers.borrow_mut().explore = Some(window.as_weak());
     let state = Rc::new(State { ctx: ctx.clone(), window: window.as_weak(), seed: RefCell::default(), artists: RefCell::default(),
                                 albums: RefCell::default(), pending: RefCell::default() });
     let ui = window.global::<Discography>();

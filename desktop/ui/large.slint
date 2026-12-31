@@ -3,9 +3,9 @@ import { GenreWavePicker } from "genre-wave.slint";
 import { AlbumMenu, ItemActions, TrackList } from "item-menus.slint";
 import { DiscoveryLinks } from "similar.slint";
 import { CatalogRow, CoverArt, NowPlayingArt, StereoLevels, VisualizationMode, EmptyNote, EqButton, Glyph, PlaybackActions, PlaybackStatus, ScrollPort, SearchField, SeekBar, Theme, TrackActions, TransportButton, VolumeBar } from "theme.slint";
-import { NowPlayingAudio, QualityBadge, TrackTitle } from "theme.slint";
+import { ArtistHero, LiveMark, NowPlayingAudio, PlaybackSignal, QualityBadge, TrackTitle } from "theme.slint";
 import { AlbumDetail } from "album.slint";
-import { QueueView } from "queue.slint";
+import { CollectionArtwork, QueueArtwork, QueueView } from "queue.slint";
 import { CollectionView } from "collection.slint";
 import { AlbumItem, AlbumSections, ArtistItem, CatalogHit, HomeActions, HomeRow, HomeSection, QueueItem } from "types.slint";
 
@@ -201,6 +201,8 @@ component PinEditor inherits VerticalLayout {
 
 component HomeCard inherits Rectangle {
     in property <HomeRow> item;
+    in property <PlaybackSignal> signal;
+    private property <bool> current: root.item.song-id != "" && root.item.song-id == Theme.song-id;
     callback clicked();
     callback reveal();
     private property <bool> pin: root.item.kind == "artist" || root.item.kind == "playlist";
@@ -228,7 +230,7 @@ component HomeCard inherits Rectangle {
         padding: 8px; padding-right: root.pin ? 40px : 8px;
         spacing: 9px; cross-axis-alignment: center;
         Rectangle {
-            width: root.item.kind == "radio" ? 40px : 52px; height: self.width;
+            width: (root.item.kind == "radio" ? 40px : 52px) + Theme.space; height: self.width;
             border-radius: root.item.kind == "artist" || root.item.kind == "radio" ? self.width / 2 : 7px;
             background: Theme.orange.with-alpha(12%); clip: true;
             if root.item.has-cover : Image { source: root.item.cover; width: 100%; height: 100%; image-fit: cover; }
@@ -256,10 +258,15 @@ component HomeCard inherits Rectangle {
         padding: 5px; spacing: 4px;
         CoverArt {
             height: self.width; cover: root.item.cover; has-cover: root.item.has-cover; mark: 42px;
-            if root.active : Rectangle {
+            if root.active || (root.current && root.signal.active) : Rectangle {
                 x: parent.width - 42px; y: parent.height - 42px;
                 width: 34px; height: 34px; border-radius: 17px; background: Theme.orange;
-                Glyph { kind: root.opens ? "chevron" : "play"; x: 9px; y: 9px; tint: Theme.on-accent; }
+                if root.current && root.signal.active : LiveMark {
+                    signal: root.signal; x: 8px; y: 9px; tint: Theme.on-accent;
+                }
+                if !root.current || !root.signal.active : Glyph {
+                    kind: root.opens ? "chevron" : "play"; x: 9px; y: 9px; tint: Theme.on-accent;
+                }
             }
         }
         Text { text: root.item.title; color: root.item.accent ? Theme.orange : Theme.text; font-size: 13px; font-weight: 600; overflow: elide; }
@@ -269,7 +276,7 @@ component HomeCard inherits Rectangle {
     touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
     if root.item.kind == "album" : AlbumMenu { album-id: root.item.album-id; }
     if root.pin : Button {
-        width: 28px; height: 28px; x: parent.width - self.width - 6px; y: 20px;
+        width: 28px; height: 28px; x: parent.width - self.width - 6px; y: (parent.height - self.height) / 2;
         text: "×"; accessible-label: "Открепить · " + root.item.title;
         enabled: !HomeActions.saving;
         clicked => { HomeActions.unpin(root.item.source); }
@@ -280,15 +287,39 @@ component HomeCard inherits Rectangle {
 
 component HomeRail inherits VerticalLayout {
     in property <HomeSection> section;
+    in property <PlaybackSignal> signal;
     callback pick(int);
     callback reveal();
     private property <string> kind: root.section.items[0].kind;
     private property <bool> pin: root.kind == "artist" || root.kind == "playlist";
     private property <bool> featured: root.kind == "recommend" || root.kind == "discovery";
-    private property <length> card-width: root.kind == "radio" ? 160px : root.kind == "resume" ? 280px :
-        root.pin ? 220px : root.featured ? clamp((rail.width - 8px) / 2, 154px, 198px) : 144px;
+    private property <length> card-width: (root.kind == "radio" ? 160px : root.kind == "resume" ? 280px :
+        root.pin ? 220px : root.featured ? clamp((rail.width - 8px) / 2, 154px, 198px) : 144px) + Theme.space * 3;
     private property <length> step: root.card-width + 8px;
     private property <length> left-limit: min(0px, rail.width - rail.content-width);
+    changed left-limit => { rail.content-x = clamp(rail.content-x, root.left-limit, 0px); }
+    // Pins share one section of the flat action model. A compact player or a
+    // shelf scrolled past a playlist must not fetch that playlist's contents.
+    private property <int> first: clamp(floor(-rail.content-x / root.step), 0, root.section.items.length);
+    private property <int> end: clamp(ceil((rail.width - rail.content-x) / root.step), root.first, root.section.items.length);
+    function defer-pins() {
+        if root.pin {
+            if pins.running { pins.restart(); } else { pins.start(); }
+        }
+    }
+    init => { root.defer-pins(); }
+    changed section => { root.defer-pins(); }
+    changed first => { root.defer-pins(); }
+    changed end => { root.defer-pins(); }
+    pins := Timer {
+        interval: 120ms; running: false;
+        triggered => {
+            self.stop();
+            if root.pin && root.end > root.first {
+                CollectionArtwork.request-pins(root.section.items[root.first].source, root.section.items[root.end - 1].source + 1);
+            }
+        }
+    }
     spacing: 6px;
     HorizontalLayout {
         spacing: 5px; cross-axis-alignment: center;
@@ -308,11 +339,12 @@ component HomeRail inherits VerticalLayout {
         }
     }
     rail := Flickable {
-        height: root.kind == "radio" ? 58px : root.pin || root.kind == "resume" ? 68px : root.card-width + 48px;
+        height: root.kind == "radio" ? 58px + Theme.space : root.pin || root.kind == "resume" ? 68px + Theme.space : root.card-width + 48px;
         content-height: self.height;
         content-width: root.section.items.length * root.step - 8px;
         for item[i] in root.section.items : HomeCard {
             item: item;
+            signal: root.signal;
             width: root.card-width; height: rail.height;
             x: i * root.step;
             clicked => { root.pick(item.source); }
@@ -341,17 +373,18 @@ component NewArrivals inherits VerticalLayout {
         EqButton { label: "Все альбомы"; icon: "vinyl"; border-width: 0px; clicked => { root.all-albums(); } }
     }
     grid := Rectangle {
-        property <int> columns: max(1, floor((self.width + 8px) / 248px));
+        property <int> columns: max(1, floor((self.width + 8px) / (248px + Theme.space * 3)));
+        property <length> stride: 58px + Theme.space * 2;
         property <int> preview-count: self.columns * 3;
         property <int> count: root.expanded ? root.section.items.length : min(self.preview-count, root.section.items.length);
         property <length> cell-width: (self.width - (self.columns - 1) * 8px) / self.columns;
-        height: ceil(self.count / self.columns) * 58px - 4px;
+        height: ceil(self.count / self.columns) * self.stride - 4px;
         for index in grid.count : card := Rectangle {
             property <HomeRow> item: root.section.items[index];
             x: mod(index, grid.columns) * (grid.cell-width + 8px);
-            y: floor(index / grid.columns) * 58px;
+            y: floor(index / grid.columns) * grid.stride;
             width: grid.cell-width;
-            height: 54px;
+            height: grid.stride - 4px;
             border-radius: 5px;
             background: touch.has-hover || keys.has-focus ? Theme.raised : Theme.panel;
             border-color: Theme.orange;
@@ -363,7 +396,7 @@ component NewArrivals inherits VerticalLayout {
                 padding: 6px;
                 spacing: 9px;
                 cross-axis-alignment: center;
-                CoverArt { width: 42px; height: 42px; cover: card.item.cover; has-cover: card.item.has-cover; mark: 22px; }
+                CoverArt { width: grid.stride - 16px; height: self.width; cover: card.item.cover; has-cover: card.item.has-cover; mark: 22px; }
                 VerticalLayout {
                     horizontal-stretch: 1; alignment: center; spacing: 3px;
                     Text { text: card.item.title; color: Theme.text; font-size: 13px; font-weight: 600; overflow: elide; }
@@ -394,7 +427,7 @@ component NewArrivals inherits VerticalLayout {
 component ArtistRow inherits Rectangle {
     in property <ArtistItem> artist;
     callback clicked();
-    height: 38px;
+    height: 38px + Theme.space;
     border-radius: 7px;
     background: root.artist.current ? Theme.orange.with-alpha(13%) : touch.has-hover || keys.has-focus ? Theme.raised : transparent;
     border-width: keys.has-focus ? 1px : 0px;
@@ -431,6 +464,12 @@ component ArtistRow inherits Rectangle {
 }
 
 export component Large inherits Rectangle {
+    private property <PlaybackSignal> signal: {
+        active: root.playing && root.playback-message == "",
+        queue-spectrum: QueueArtwork.enabled && root.current-queue-row >= 0,
+        mode: root.visualizer-mode, bands: root.spectrum-levels, levels: root.levels,
+        wave: root.wave, position: root.position, duration: root.duration,
+    };
     in property <string> track-title;
     in property <string> track-artist;
     in property <string> track-album;
@@ -543,6 +582,18 @@ export component Large inherits Rectangle {
     // Album detail overlays its source pane; mix and taste belong to Home.
     private property <string> active-section: root.catalog-open ? "network" :
         !root.home-open ? "library" : root.home-page == "liked" || root.home-page == "playlists" ? root.home-page : "home";
+    // One short animation per navigation, not per card, hover or image load.
+    private property <string> page-key: root.album-open ? "album" : root.catalog-open ? (root.hits.length == 0 ? "search" : "network")
+        : root.home-open ? root.home-page + (root.home-rows.length == 0 ? ":empty" : "") : "artist:" + root.artist-name;
+    private property <float> entrance: Theme.motion == 0 || !arrive.running ? 1 : 0;
+    animate entrance { duration: arrive.running ? 0ms : 190ms * Theme.motion; easing: ease-out; }
+    changed page-key => {
+        if Theme.motion > 0 {
+            if arrive.running { arrive.restart(); } else { arrive.start(); }
+        }
+    }
+    arrive := Timer { interval: 16ms; running: false; triggered => { self.stop(); } }
+
     function clear-query() {
         root.search = "";
         root.library-artists-y = 0px;
@@ -663,6 +714,7 @@ export component Large inherits Rectangle {
                     select(exact) => { ItemActions.liked-tracks(exact); }
                 }
                 if root.album-open : AlbumDetail {
+                    opacity: 0.4 + 0.6 * root.entrance;
                     album-title: root.album-title;
                     album-artist: root.album-artist;
                     album-cover: root.album-cover;
@@ -686,6 +738,7 @@ export component Large inherits Rectangle {
                 if !root.album-open && root.catalog-open : VerticalLayout {
                     vertical-stretch: 1;
                     spacing: 8px;
+                    opacity: 0.4 + 0.6 * root.entrance;
                     if root.hits.length > 0 : Text { text: root.catalog-note; color: Theme.muted; font-size: 12px; overflow: elide; }
                     Rectangle {
                         vertical-stretch: 1;
@@ -713,9 +766,10 @@ export component Large inherits Rectangle {
                     home-port := ScrollPort {
                         scroll-y <=> root.home-scroll-y;
                         VerticalLayout {
-                            spacing: 16px;
+                            spacing: 16px + Theme.space;
                             if root.home-notice != "" : Text { text: root.home-notice; color: Theme.orange; font-size: 12px; wrap: word-wrap; }
                             features := HorizontalLayout {
+                                opacity: 0.4 + 0.6 * root.entrance;
                                 spacing: 12px;
                                 for item in root.home-features : FeatureCard {
                                     width: (features.width - 12px) / 2;
@@ -746,7 +800,8 @@ export component Large inherits Rectangle {
                                 library-error: root.library-error;
                             }
                             if HomeActions.status != "" : Text { text: HomeActions.status; color: Theme.orange; font-size: 12px; wrap: word-wrap; }
-                            for section in root.home-sections : shelf := VerticalLayout {
+                            for section[i] in root.home-sections : shelf := VerticalLayout {
+                                opacity: 0.4 + 0.6 * max(0, root.entrance - min(i, 3) * 0.08 * (1 - root.entrance));
                                 if section.newest : NewArrivals {
                                     section: section;
                                     expanded <=> root.newest-expanded;
@@ -755,6 +810,7 @@ export component Large inherits Rectangle {
                                 }
                                 if !section.newest : HomeRail {
                                     section: section;
+                                    signal: root.signal;
                                     pick(index) => { root.pick-home(index); }
                                     reveal => {
                                         if shelf.y + home-port.scroll-y < 0px { home-port.scroll-y = -shelf.y; }
@@ -783,13 +839,15 @@ export component Large inherits Rectangle {
                         if root.home-notice != "" : Text { text: root.home-notice; color: Theme.orange; font-size: 12px; wrap: word-wrap; }
                         CollectionView {
                             rows: root.home-rows; playlists: root.home-page == "playlists";
+                            entrance: root.entrance;
                             pick(index) => { root.pick-home(index); }
                         }
                     }
                     if root.home-rows.length > 0 && !page.collection : home-list := ScrollPort {
+                        opacity: 0.4 + 0.6 * root.entrance;
                         if root.home-notice != "" : Text { text: root.home-notice; color: Theme.orange; font-size: 12px; wrap: word-wrap; }
                         for row in root.home-rows : entry := Rectangle {
-                            height: row.kind == "section" ? 36px : (row.kind == "note" ? max(32px, detail-text.preferred-height + 16px) : (row.kind == "mode" || row.kind == "taste" || row.detail != "" ? 48px : 36px));
+                            height: (row.kind == "section" ? 36px : (row.kind == "note" ? max(32px, detail-text.preferred-height + 16px) : (row.kind == "mode" || row.kind == "taste" || row.detail != "" ? 48px : 36px))) + Theme.space;
                             background: row.accent ? Theme.orange.with-alpha(9%) : (home-touch.has-hover && home-touch.enabled ? Theme.raised : transparent);
                             border-radius: 4px;
                             border-width: row-keys.has-focus ? 1px : 0px;
@@ -814,11 +872,16 @@ export component Large inherits Rectangle {
                                 }
                             }
                             HorizontalLayout {
-                                padding: 10px;
-                                padding-right: row.kind == "track" ? 34px : 10px;
+                                padding: 6px + Theme.space / 2;
+                                padding-left: 10px; padding-right: row.kind == "track" ? 34px : 10px;
                                 spacing: 10px;
                                 cross-axis-alignment: center;
-                                if row.kind == "track" : Glyph { kind: "play"; tint: Theme.orange; }
+                                if row.kind == "track" : track-state := Rectangle {
+                                    width: 18px; height: 16px;
+                                    property <bool> current: row.song-id != "" && row.song-id == Theme.song-id && root.signal.active;
+                                    if track-state.current : LiveMark { signal: root.signal; }
+                                    if !track-state.current : Glyph { x: 1px; kind: "play"; tint: Theme.orange; }
+                                }
                                 if row.kind == "taste" || row.kind == "mode" : Text { width: 18px; horizontal-stretch: 0; text: row.accent ? "✓" : "○"; color: row.accent ? Theme.orange : Theme.dim; font-size: 16px; }
                                 VerticalLayout {
                                     horizontal-stretch: 1;
@@ -862,13 +925,15 @@ export component Large inherits Rectangle {
                     }
                     VerticalLayout {
                         horizontal-stretch: 4; min-width: 240px; spacing: 8px;
-                        HorizontalLayout {
+                        if root.artist-name == "" : HorizontalLayout {
                             height: 26px; spacing: 8px; cross-axis-alignment: center;
-                            Text {
-                                text: root.artist-name == "" ? "Все релизы" : root.artist-name;
-                                font-size: 15px; font-weight: 600; color: Theme.text; horizontal-stretch: 1; overflow: elide;
-                            }
+                            Text { text: "Все релизы"; font-size: 15px; font-weight: 600; color: Theme.text; horizontal-stretch: 1; overflow: elide; }
                             if root.albums.length > 0 : Text { text: root.albums.length; color: Theme.muted; font-size: 12px; }
+                        }
+                        if root.artist-name != "" : ArtistHero {
+                            artist: root.artist-name; caption: "ИСПОЛНИТЕЛЬ";
+                            detail: "Релизов в библиотеке: \{root.albums.length}";
+                            opacity: 0.4 + 0.6 * root.entrance;
                         }
                         if root.artist-note != "" : Text { text: root.artist-note; font-size: 12px; color: Theme.muted; wrap: word-wrap; }
                         if root.albums.length == 0 && root.artist-note != "" : Rectangle { vertical-stretch: 1; }
@@ -880,6 +945,7 @@ export component Large inherits Rectangle {
                         }
                         if root.albums.length > 0 : CollectionView {
                             albums: root.albums;
+                            entrance: root.entrance;
                             scroll-y <=> root.library-albums-y;
                             pick(index) => { root.open-album(index); }
                             like(index) => { root.star-album(index); }
@@ -930,12 +996,7 @@ export component Large inherits Rectangle {
                     quiet-actions: true;
                     current-row: root.current-queue-row;
                     playing: root.playing;
-                    position: root.position;
-                    duration: root.duration;
-                    wave: root.wave;
-                    visualizer-mode: root.visualizer-mode;
-                    spectrum-levels: root.spectrum-levels;
-                    levels: root.levels;
+                    signal: root.signal;
                     current-status: root.playback-busy || root.playback-error ? root.playback-message : "";
                     queue: root.queue;
                     busy: root.queue-busy;
@@ -965,7 +1026,7 @@ export component Large inherits Rectangle {
                     spacing: 4px;
                     cross-axis-alignment: center;
                     TransportButton { kind: "prev"; clicked => { root.prev(); } }
-                    TransportButton { kind: root.playing ? "pause" : "play"; primary: true; clicked => { root.play-pause(); } }
+                    TransportButton { kind: root.playing ? "pause" : "play"; primary: true; signal: root.signal; clicked => { root.play-pause(); } }
                     TransportButton { kind: "stop"; clicked => { root.stop(); } }
                     TransportButton { kind: "next"; clicked => { root.next(); } }
                 }

@@ -1,0 +1,177 @@
+import { Button, CheckBox, Slider, SpinBox } from "std-widgets.slint";
+import { Theme, ScrollPort } from "theme.slint";
+
+export struct HifiBand { hz: int, gain: float, q: float }
+
+export global Hifi {
+    in-out property <string> source;
+    in-out property <string> chain;
+    in-out property <string> output;
+    in-out property <string> warning;
+    in-out property <string> save-error;
+    in-out property <bool> pure;
+    in-out property <bool> windows;
+    in-out property <bool> exclusive;
+    in-out property <bool> follow;
+    in-out property <bool> peaks;
+    in-out property <string> reading;
+    in-out property <float> level;
+    in-out property <bool> overload;
+    in-out property <bool> processing;
+    in-out property <bool> matched;
+    in-out property <string> trim;
+    in-out property <int> slot;
+    in-out property <[HifiBand]> bands;
+    in-out property <float> preamp;
+    in-out property <int> balance;
+    in-out property <int> crossfeed;
+    callback route(bool, bool);
+    callback measure(bool);
+    callback reset-peaks();
+    callback process(bool, bool);
+    callback select-slot(int);
+    callback copy-slot();
+    callback reset-slot();
+    callback band(int, int, float, float);
+    callback mix(float, int, int);
+}
+
+component Note inherits Text {
+    color: Theme.muted; font-size: 12px; wrap: word-wrap;
+}
+
+component Stage inherits HorizontalLayout {
+    in property <string> name;
+    in property <string> value;
+    spacing: 10px;
+    Text { width: 78px; text: root.name; color: Theme.orange; font-size: 13px; font-weight: 600; }
+    Text { text: root.value; horizontal-stretch: 1; color: Theme.text; font-size: 13px; wrap: word-wrap; }
+}
+
+export component HifiPanel inherits Rectangle {
+    background: Theme.panel;
+    VerticalLayout {
+        padding: 15px; spacing: 9px;
+        HorizontalLayout {
+            spacing: 12px; cross-axis-alignment: center;
+            Text { text: "Hi-Fi  /  Путь сигнала"; font-weight: 600; font-size: 20px; color: Theme.text; horizontal-stretch: 1; }
+            Text { text: Hifi.pure ? "Чистый звук · фильтры отключены" : "Локальный плеер"; color: Theme.muted; font-size: 13px; }
+            CheckBox {
+                text: "Обработка Hi-Fi"; enabled: !Hifi.pure; checked: Hifi.processing;
+                toggled => { Hifi.process(self.checked, Hifi.matched); }
+            }
+        }
+        Rectangle {
+            background: Theme.bg; border-radius: 10px;
+            VerticalLayout {
+                padding: 12px; spacing: 5px;
+                Stage { name: "Запись"; value: Hifi.source; }
+                Stage { name: "Цепочка"; value: Hifi.chain == "" ? "—" : Hifi.chain; }
+                Stage { name: "Выход"; value: Hifi.output; }
+                HorizontalLayout {
+                    spacing: 9px; cross-axis-alignment: center;
+                    CheckBox { text: "Пики"; enabled: !Hifi.pure; checked: Hifi.peaks; toggled => { Hifi.measure(self.checked); } }
+                    Rectangle {
+                        background: Theme.line; height: 7px; border-radius: 4px; horizontal-stretch: 1;
+                        Rectangle {
+                            x: 0px; height: 100%; width: parent.width * Hifi.level; border-radius: 4px;
+                            background: Hifi.overload ? #d75344 : Theme.orange;
+                        }
+                    }
+                    Text {
+                        text: Hifi.reading; color: Hifi.overload ? #d75344 : Theme.text; font-size: 13px; font-weight: 600;
+                    }
+                    Button { text: "Сброс пика"; enabled: Hifi.peaks && !Hifi.pure; clicked => { Hifi.reset-peaks(); } }
+                }
+            }
+        }
+        if Hifi.warning != "" : Note { text: Hifi.warning; color: Theme.orange; }
+        if Hifi.save-error != "" : Note { text: Hifi.save-error; color: Theme.orange; }
+        Rectangle {
+            vertical-stretch: 1; min-height: 92px;
+            ScrollPort {
+                VerticalLayout {
+                    padding: 3px; spacing: 8px; alignment: start;
+                    HorizontalLayout {
+                        spacing: 20px;
+                        CheckBox {
+                            text: "WASAPI Exclusive"; enabled: Hifi.windows; checked: Hifi.exclusive;
+                            toggled => { Hifi.route(self.checked, Hifi.follow); }
+                        }
+                        CheckBox {
+                            text: "Следовать частоте записи"; checked: Hifi.follow;
+                            toggled => { Hifi.route(Hifi.exclusive, self.checked); }
+                        }
+                    }
+                    Note {
+                        text: (Hifi.windows ? "Exclusive занимает устройство, обходит микшер Windows и может звучать громче. Сначала убавьте громкость. Переходы без перекрытия, пробы в общем режиме. " : "Exclusive доступен только в Windows. ")
+                            + "Указан формат вывода mpv. Драйвер может менять частоту; совпадение не гарантирует побитовую точность.";
+                    }
+                    Rectangle { height: 1px; background: Theme.line; }
+                    HorizontalLayout {
+                        spacing: 7px; cross-axis-alignment: center;
+                        Text { text: "Параметрический EQ"; color: Theme.text; font-size: 16px; font-weight: 600; horizontal-stretch: 1; }
+                        Button { text: "A"; enabled: Hifi.slot != 0; accessible-label: "Вариант A"; clicked => { Hifi.select-slot(0); } }
+                        Button { text: "B"; enabled: Hifi.slot != 1; accessible-label: "Вариант B"; clicked => { Hifi.select-slot(1); } }
+                        Button { text: Hifi.slot == 0 ? "Копия A → B" : "Копия B → A"; clicked => { Hifi.copy-slot(); } }
+                        Button { text: Hifi.slot == 0 ? "Сброс A" : "Сброс B"; clicked => { Hifi.reset-slot(); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px; cross-axis-alignment: center;
+                        CheckBox { text: "Выровнять громкость A/B"; checked: Hifi.matched; toggled => { Hifi.process(Hifi.processing, self.checked); } }
+                        Text { text: Hifi.trim; color: Theme.orange; font-size: 13px; }
+                        Text { text: Hifi.processing && !Hifi.pure ? "Поверх основного EQ" : "Редактирование без обработки"; horizontal-stretch: 1; color: Theme.muted; horizontal-alignment: right; font-size: 13px; }
+                    }
+                    for band[i] in Hifi.bands : HorizontalLayout {
+                        spacing: 9px; cross-axis-alignment: center;
+                        Text { text: "\{i + 1}"; width: 14px; color: Theme.orange; font-weight: 600; }
+                        SpinBox {
+                            width: 135px; minimum: 20; maximum: 20000; value: band.hz;
+                            accessible-label: "Частота полосы \{i + 1}, Гц";
+                            edited(hz) => { Hifi.band(i, hz, band.gain, band.q); }
+                        }
+                        Text { text: "Гц"; color: Theme.muted; font-size: 12px; }
+                        Slider {
+                            minimum: -12; maximum: 12; step: 0.1; value: band.gain; horizontal-stretch: 1;
+                            accessible-label: "Усиление полосы \{i + 1}, дБ";
+                            changed(db) => { Hifi.band(i, band.hz, db, band.q); }
+                        }
+                        Text { text: "\{round(band.gain * 10) / 10} дБ"; width: 66px; color: Theme.text; font-size: 13px; }
+                        Slider {
+                            minimum: 0.1; maximum: 12; step: 0.1; value: band.q; horizontal-stretch: 1;
+                            accessible-label: "Добротность полосы \{i + 1}";
+                            changed(q) => { Hifi.band(i, band.hz, band.gain, q); }
+                        }
+                        Text { text: "Q  \{round(band.q * 10) / 10}"; width: 55px; color: Theme.text; font-size: 13px; }
+                    }
+                    Note { text: "Чем выше Q, тем уже полоса. При усилении работает лимитер. Для A/B выравнивается расчётная мощность розового шума 20 Гц – 20 кГц при 48 кГц, без подъёма уровня. Громкость конкретной песни может отличаться."; }
+                    Rectangle { height: 1px; background: Theme.line; }
+                    HorizontalLayout {
+                        spacing: 10px; cross-axis-alignment: center;
+                        Text { text: "Предусиление"; width: 122px; color: Theme.text; }
+                        Slider { accessible-label: "Предусиление, дБ"; minimum: -24; maximum: 0; step: 0.5; value: Hifi.preamp; changed(v) => { Hifi.mix(v, Hifi.balance, Hifi.crossfeed); } }
+                        Text { text: "\{Hifi.preamp} дБ"; width: 73px; color: Theme.text; }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px; cross-axis-alignment: center;
+                        Text { text: "Баланс Л / П"; width: 122px; color: Theme.text; }
+                        Slider { accessible-label: "Баланс каналов"; minimum: -100; maximum: 100; step: 1; value: Hifi.balance; changed(v) => { Hifi.mix(Hifi.preamp, round(v), Hifi.crossfeed); } }
+                        Text { text: Hifi.balance == 0 ? "Центр" : Hifi.balance < 0 ? "Л \{-Hifi.balance}%" : "П \{Hifi.balance}%"; width: 73px; color: Theme.text; }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px; cross-axis-alignment: center;
+                        Text { text: "Crossfeed"; width: 122px; color: Theme.text; }
+                        Slider { accessible-label: "Смешивание каналов в наушниках"; minimum: 0; maximum: 100; step: 1; value: Hifi.crossfeed; changed(v) => { Hifi.mix(Hifi.preamp, Hifi.balance, round(v)); } }
+                        Text { text: "\{Hifi.crossfeed}%"; width: 73px; color: Theme.text; }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px; cross-axis-alignment: center;
+                        Note { horizontal-stretch: 1; text: "Crossfeed подмешивает звук противоположного канала в наушниках. Баланс ослабляет один из каналов. Обе настройки включают стереовыход."; }
+                        Button { text: "Сброс микса"; clicked => { Hifi.mix(0, 0, 0); } }
+                    }
+                    Note { text: "Пик — максимум отсчётов после фильтров, до громкости, с последнего сброса или перестройки цепочки. Запас — оценка при текущем усилении, при перекрытии берётся сумма пиков. Не измеряет межсэмпловые пики или аналоговый выход."; }
+                }
+            }
+        }
+    }
+}

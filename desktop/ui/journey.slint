@@ -1,0 +1,206 @@
+import { Button, LineEdit, Slider, SpinBox } from "std-widgets.slint";
+import { Theme, ScrollPort } from "theme.slint";
+
+export struct JourneySong {
+    song-id: string, title: string, artist: string, album: string, seconds: int, duration: string,
+}
+
+export struct JourneyStep { song: JourneySong, evidence: string, familiar: bool }
+
+export global MusicJourney {
+    in property <JourneySong> first;
+    in property <JourneySong> last;
+    in property <[JourneySong]> matches;
+    in property <[JourneyStep]> rows;
+    in property <bool> busy;
+    in property <string> summary;
+    in property <string> notes;
+    in property <int> built-minutes;
+    in property <int> built-smoothness;
+    in property <int> built-unfamiliar;
+    in-out property <string> query;
+    in-out property <string> status;
+    in-out property <bool> searching;
+    in-out property <int> minutes: 30;
+    in-out property <int> smoothness: 70;
+    in-out property <int> unfamiliar: 50;
+    out property <bool> stale: rows.length > 0 && (minutes != built-minutes || smoothness != built-smoothness || unfamiliar != built-unfamiliar);
+    callback search();
+    callback pick(bool, int); // first or last; -1 selects the current queue item
+    callback swap();
+    callback build();
+    callback place(bool);
+}
+
+component RoutePoint inherits Rectangle {
+    in property <bool> beginning;
+    in property <JourneySong> song;
+    horizontal-stretch: 1; min-width: 0px;
+    background: @linear-gradient(112deg, Theme.orange.mix(Theme.panel, 10%), Theme.bg 85%);
+    border-radius: 9px;
+    HorizontalLayout {
+        padding: 10px; spacing: 7px; cross-axis-alignment: center;
+        VerticalLayout {
+            alignment: center; spacing: 4px; horizontal-stretch: 1;
+            Text {
+                text: (root.beginning ? "НАЧАЛО" : "КОНЕЦ") + (root.song.duration != "" ? "   ·   " + root.song.duration : "");
+                color: Theme.orange; font-size: 11px; font-weight: 700;
+            }
+            label := Text {
+                text: root.song.song-id == "" ? "Выберите песню ниже" : root.song.artist == "" ? root.song.title : root.song.artist + " — " + root.song.title;
+                color: root.song.song-id == "" ? Theme.muted : Theme.text; font-size: 14px; font-weight: 600; overflow: elide;
+            }
+        }
+        Button {
+            text: "Текущий"; enabled: !MusicJourney.busy;
+            accessible-label: root.beginning ? "Начать с текущего трека" : "Закончить текущим треком";
+            clicked => { MusicJourney.pick(root.beginning, -1); }
+        }
+    }
+    Tooltip { text: @markdown("\{label.text}"); }
+}
+
+component Adjustment inherits VerticalLayout {
+    in property <string> caption;
+    in property <int> amount;
+    callback adjust(int);
+    spacing: 2px; horizontal-stretch: 1;
+    Text { text: root.caption + " · " + root.amount + "%"; color: Theme.text; font-size: 13px; }
+    Slider {
+        accessible-label: root.caption; enabled: !MusicJourney.busy;
+        minimum: 0; maximum: 100; step: 5; value: root.amount;
+        changed(value) => { root.adjust(round(value)); }
+    }
+}
+
+component SongLabel inherits VerticalLayout {
+    in property <JourneySong> song;
+    in property <string> detail;
+    alignment: center; spacing: 3px; horizontal-stretch: 1;
+    Text {
+        text: root.song.artist == "" ? root.song.title : root.song.artist + " — " + root.song.title;
+        font-size: 14px; color: Theme.text; font-weight: 600; overflow: elide;
+    }
+    Text { text: root.detail; color: Theme.muted; font-size: 12px; overflow: elide; }
+}
+
+export component JourneyPanel inherits Rectangle {
+    background: Theme.panel;
+    private property <bool> ready: !MusicJourney.busy && !MusicJourney.searching && !MusicJourney.stale && MusicJourney.rows.length > 0;
+    function search() {
+        if !MusicJourney.busy && MusicJourney.query != "" { list.scroll-y = 0px; MusicJourney.search(); }
+    }
+    VerticalLayout {
+        padding: 14px; spacing: 9px;
+        HorizontalLayout {
+            spacing: 10px; cross-axis-alignment: center;
+            Text { text: "Музыкальный маршрут"; color: Theme.text; font-size: 20px; font-weight: 600; }
+            Text {
+                text: "Переход по звучанию · Только песни из библиотеки"; horizontal-stretch: 1;
+                color: Theme.muted; font-size: 13px; horizontal-alignment: right; overflow: elide;
+            }
+        }
+        HorizontalLayout {
+            height: 64px; spacing: 8px; cross-axis-alignment: center;
+            RoutePoint { height: 64px; beginning: true; song: MusicJourney.first; }
+            Button {
+                text: "⇄"; accessible-label: "Поменять начало и конец местами";
+                enabled: !MusicJourney.busy && (MusicJourney.first.song-id != "" || MusicJourney.last.song-id != "");
+                clicked => { MusicJourney.swap(); }
+            }
+            RoutePoint { height: 64px; song: MusicJourney.last; }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            LineEdit {
+                accessible-label: "Найти песню в библиотеке"; placeholder-text: "Название, исполнитель или альбом";
+                text <=> MusicJourney.query; enabled: !MusicJourney.busy;
+                accepted(text) => { root.search(); }
+            }
+            Button { text: "Найти в библиотеке"; enabled: !MusicJourney.busy && MusicJourney.query != ""; clicked => { root.search(); } }
+            if MusicJourney.searching : Button {
+                text: MusicJourney.rows.length > 0 ? "К маршруту" : "Закрыть поиск"; enabled: !MusicJourney.busy;
+                clicked => { MusicJourney.searching = false; MusicJourney.status = ""; list.scroll-y = 0px; }
+            }
+        }
+        HorizontalLayout {
+            spacing: 22px; cross-axis-alignment: center;
+            VerticalLayout {
+                spacing: 2px;
+                Text { text: "Минут всего"; font-size: 13px; color: Theme.text; }
+                SpinBox { accessible-label: "Минут с учётом начала и конца"; enabled: !MusicJourney.busy; minimum: 5; maximum: 120; value <=> MusicJourney.minutes; }
+            }
+            Adjustment { caption: "Плавность"; amount: MusicJourney.smoothness; adjust(v) => { MusicJourney.smoothness = v; } }
+            Adjustment { caption: "Незнакомых между точками"; amount: MusicJourney.unfamiliar; adjust(v) => { MusicJourney.unfamiliar = v; } }
+        }
+        HorizontalLayout {
+            spacing: 8px; cross-axis-alignment: center;
+            Button {
+                text: "Построить";
+                enabled: !MusicJourney.busy && MusicJourney.first.song-id != "" && MusicJourney.last.song-id != "";
+                clicked => { list.scroll-y = 0px; MusicJourney.build(); }
+            }
+            Text {
+                text: MusicJourney.busy ? (MusicJourney.searching ? "Ищем песни…" : "Сравниваем переходы…")
+                    : MusicJourney.searching ? "Выберите начало и конец среди результатов"
+                    : MusicJourney.stale ? "Параметры изменены. Постройте заново." : MusicJourney.summary;
+                color: MusicJourney.stale ? Theme.orange : Theme.text; horizontal-stretch: 1; font-size: 13px; overflow: elide;
+            }
+            Button { text: "Играть по порядку"; enabled: root.ready; clicked => { MusicJourney.place(true); } }
+            Button { text: "В конец очереди"; enabled: root.ready; clicked => { MusicJourney.place(false); } }
+        }
+        if MusicJourney.status != "" : Text { text: MusicJourney.status; wrap: word-wrap; color: Theme.orange; font-size: 13px; }
+        Rectangle {
+            vertical-stretch: 1; min-height: 90px; background: Theme.bg; border-radius: 10px;
+            if !MusicJourney.searching && !MusicJourney.busy && MusicJourney.rows.length == 0 : Text {
+                text: "Начните с текущего трека или найдите обе песни в библиотеке.\nПлавность смягчает резкие смены звучания. Время включает обе точки.\nСначала вы увидите маршрут — музыка сама не включится.";
+                horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; color: Theme.muted; font-size: 14px;
+            }
+            list := ScrollPort {
+                if MusicJourney.searching : VerticalLayout {
+                    for row[i] in MusicJourney.matches : Rectangle {
+                        height: 54px; background: mod(i, 2) == 1 ? Theme.panel : transparent;
+                        HorizontalLayout {
+                            padding-left: 12px; padding-right: 10px; spacing: 10px; cross-axis-alignment: center;
+                            SongLabel { song: row; detail: row.album; }
+                            Text { text: row.duration; font-size: 13px; color: Theme.muted; }
+                            Button {
+                                text: "В начало"; accessible-label: "Начать с «" + row.title + "», " + row.artist;
+                                enabled: row.song-id != MusicJourney.last.song-id;
+                                clicked => { MusicJourney.pick(true, i); }
+                            }
+                            Button {
+                                text: "В конец"; accessible-label: "Завершить песней «" + row.title + "», " + row.artist;
+                                enabled: row.song-id != MusicJourney.first.song-id;
+                                clicked => { MusicJourney.pick(false, i); }
+                            }
+                        }
+                    }
+                }
+                if !MusicJourney.searching && MusicJourney.rows.length > 0 : VerticalLayout {
+                    padding: 10px; spacing: 4px;
+                    if MusicJourney.notes != "" : Text { text: MusicJourney.notes; color: Theme.orange; font-size: 13px; wrap: word-wrap; }
+                    Text {
+                        text: "Сходство с предыдущей песней: косинус от −1 до 1, выше — ближе. Незнакомые — без признаков знакомства в профиле Хаба (история за три года, лайки и личные загрузки).";
+                        color: Theme.muted; font-size: 12px; wrap: word-wrap;
+                    }
+                }
+                if !MusicJourney.searching : VerticalLayout {
+                    for step[i] in MusicJourney.rows : Rectangle {
+                        height: 54px; background: mod(i, 2) == 1 ? Theme.panel : transparent;
+                        HorizontalLayout {
+                            padding-left: 12px; padding-right: 12px; spacing: 10px; cross-axis-alignment: center;
+                            Text { text: "\{i + 1}"; width: 27px; font-size: 13px; color: Theme.dim; }
+                            SongLabel { song: step.song; detail: step.evidence; }
+                            Text {
+                                text: i == 0 ? "Начало" : i == MusicJourney.rows.length - 1 ? "Конец" : step.familiar ? "Знакомая" : "Нет признаков знакомства";
+                                font-size: 12px; color: step.familiar && i > 0 && i < MusicJourney.rows.length - 1 ? Theme.muted : Theme.orange;
+                            }
+                            Text { text: step.song.duration; font-size: 13px; color: Theme.text; width: 60px; horizontal-alignment: right; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

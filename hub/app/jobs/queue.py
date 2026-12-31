@@ -100,8 +100,13 @@ async def recover_stale() -> int:
 
 
 def background_slots() -> int:
-    """Workers background jobs may hold at once: all but one."""
-    return max(1, get_settings().cfg.jobs.workers - 1)
+    """Reserve playback capacity while allowing one background job to make progress."""
+    from app import resources
+
+    workers = get_settings().cfg.jobs.workers
+    if resources.active():
+        return int(workers > 1)
+    return max(1, workers - 1)
 
 
 # a queued job a worker may take now: urgent, or background while a background slot is free

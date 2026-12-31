@@ -1,0 +1,68 @@
+import { CheckBox } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+export struct ResourceSeries { title: string, latest: string, peak: string, values: [float] }
+export global ResourceMonitor {
+    in property <[ResourceSeries]> local;
+    in property <[ResourceSeries]> hub;
+    in property <string> status: "Получаем данные Хаба…";
+    in property <bool> colored;
+    callback color(bool);
+}
+
+component Metric inherits Rectangle {
+    in property <ResourceSeries> series;
+    in property <color> ink;
+    border-radius: 12px; background: Theme.panel;
+    border-width: 1px; border-color: Theme.line;
+    accessible-role: text; accessible-label: root.series.title + ": " + root.series.latest;
+    VerticalLayout {
+        padding: 12px; spacing: 4px;
+        Text { text: root.series.title; color: Theme.muted; font-size: 13px; overflow: elide; }
+        HorizontalLayout {
+            spacing: 4px; height: 25px; cross-axis-alignment: center;
+            Text { text: root.series.latest; color: Theme.text; font-size: 19px; font-weight: 700; }
+            Text { text: "пик " + root.series.peak; color: Theme.muted; horizontal-alignment: right; font-size: 11px; overflow: elide; }
+        }
+        Rectangle {
+            vertical-stretch: 1; clip: true;
+            property <length> pitch: self.width / max(60, root.series.values.length);
+            Rectangle { height: 1px; y: parent.height - 1px; background: Theme.line; }
+            for val[i] in root.series.values : Rectangle {
+                visible: val >= 0;
+                x: parent.width - (root.series.values.length - i) * parent.pitch;
+                y: parent.height - self.height;
+                width: max(1px, parent.pitch - 0.5px);
+                height: max(2px, val * parent.height);
+                background: @linear-gradient(180deg, root.ink, root.ink.with-alpha(24%));
+            }
+        }
+    }
+}
+
+export component ResourcesPanel inherits Rectangle {
+    VerticalLayout {
+        spacing: 9px;
+        HorizontalLayout {
+            height: 41px; cross-axis-alignment: center;
+            Text { text: "Монитор ресурсов"; color: Theme.text; font-size: 21px; font-weight: 700; }
+            CheckBox { text: "Частотные акценты на волне"; checked: ResourceMonitor.colored; toggled => { ResourceMonitor.color(self.checked); } }
+        }
+        Text { text: "За последний час · шаг 15 с · 100% процессора — одно ядро · свободное место на диске"; color: Theme.muted; overflow: elide; }
+        HorizontalLayout {
+            spacing: 9px; vertical-stretch: 1;
+            for row in ResourceMonitor.local : Metric { series: row; ink: Theme.orange; horizontal-stretch: 1; }
+        }
+        Text { text: ResourceMonitor.status; color: Theme.muted; overflow: elide; }
+        if ResourceMonitor.hub.length == 6 : VerticalLayout {
+            spacing: 9px; vertical-stretch: 2;
+            for part in 2 : HorizontalLayout {
+                spacing: 9px; vertical-stretch: 1;
+                for i in 3 : Metric {
+                    series: ResourceMonitor.hub[part * 3 + i]; ink: part == 0 ? #53bba6 : #a78ae6; horizontal-stretch: 1;
+                }
+            }
+        }
+        if ResourceMonitor.hub.length == 0 : Rectangle { vertical-stretch: 1; }
+    }
+}

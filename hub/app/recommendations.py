@@ -89,6 +89,12 @@ def explain_candidate(c) -> list[str]:
     }
     reasons = [source_reasons.get(g, f"{source_title(g)}: вклад в оценку {value:.2f}") for g, value in
                sorted(contributions.items(), key=lambda x: (-x[1], x[0])) if value > 0]
+    if parts.get("moment_fit", 0) > 0:
+        reasons.append("Есть участки, похожие на ваши любимые фрагменты")
+    if parts.get("dna_fit", 0) > 0:
+        reasons.append("Соответствует вашим настройкам музыкальной ДНК")
+    elif parts.get("dna_fit", 0) < 0:
+        reasons.append("Приоритет снижен с учётом настроек музыкальной ДНК")
     inspiration = parts.get("inspiration")
     if isinstance(inspiration, str) and inspiration.strip():
         reasons.append(f"В основе подбора — «{inspiration}»")

@@ -261,6 +261,7 @@ class Runtime:
     blocked: Callable[[build.Cand], bool] | None = None  # candidates the session never takes (its own songs...)
     genre_seed: dict[str, Any] | None = None  # immutable, restored from WaveSession.seed_json
     genre_pending: set[str] = field(default_factory=set)  # pages still being fetched, independently per genre
+    preview_reserve: list[build.Cand] = field(default_factory=list)
 
 
 _rt: dict[str, Runtime] = {}
@@ -1629,6 +1630,9 @@ async def accept_preview(user: User, sid: str) -> Batch:
                              {c.track.ref: c.parts["selection_value"] for c in batch.tracks if c.parts})
         _previews.pop(sid, None)
         draft.expiry.cancel()
+        from app.mixes import reco_lab
+        reco_lab.observe(user.id, rt.preview_reserve, batch.tracks, f"wave:{sid}")
+        rt.preview_reserve = []
         rt.blocked = None
         _rt[sid] = rt
         listen.warm_light(list(expected))
@@ -1835,6 +1839,7 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
     source_weights = await recommendations.adapted_weights(rt.user_id, weights())
     candidates = [*st.out.values(), *st.pool.values()]
     offered = await recent_offers.load(rt.user_id, now=utcnow(), exclude_wave=sid)
+    notice = await build.personalize(rt.user_id, sorted(candidates, key=lambda c: -c.score))
     for c in candidates:
         c.parts = build.score_parts(c, source_weights, rt.profile)
         c.recent_offer_penalty = (0.0 if "seed" in c.gens or c.track.ref in queued else
@@ -1869,6 +1874,8 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
                 del st.pool[ref]
     selectable = candidates if len(eligible) == len(candidates) else [c for c in candidates if c.track.ref in eligible]
     await _preferences(rt, selectable)
+    if notice:
+        st.preferences_status = " ".join(filter(None, (st.preferences_status, notice)))
     if likes is not None and not eligible:
         st.preferences_status = "Пока нет новых песен с подтверждённым сходством звучания"
     curves = _transition(st, selectable, vectors, queued)
@@ -1941,13 +1948,19 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
     # Use the result of the eligibility and full-recording checks: even a large page may have no playable tracks.
     if rt.genre_seed:
         _refill_genres(sid, rt, eligible - pending, bool(tracks))
+    pool = [c for c in reserve if c.track.ref in ready and c.track.ref not in queued]
     if preview:
+        rt.preview_reserve = pool
         return tracks
     await _save(sid, rt)
     try:
+        # Reordering/confirming an upcoming track the client still holds is not a new exposure.
+        new = [c for c in tracks if c.track.ref not in queued]
         async with session_scope() as s:
-            # Reordering/confirming an upcoming track the client still holds is not a new exposure.
-            await save_items(s, sid, rt.user_id, [c for c in tracks if c.track.ref not in queued], values)
+            await save_items(s, sid, rt.user_id, new, values)
+        if new and rt.save is None:
+            from app.mixes import reco_lab
+            reco_lab.observe(rt.user_id, pool, new, f"wave:{sid}")
     except Exception:
         log.exception("wave %s: handed out tracks not recorded", sid)
     listen.warm_light([f"nd:{c.nd_song_id}" if c.nd_song_id else c.track.ref for c in tracks])

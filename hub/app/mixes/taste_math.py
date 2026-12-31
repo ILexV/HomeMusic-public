@@ -13,6 +13,7 @@ from app.favorites import AliasIndex, State, fold
 from app.mixes.embedder import GeometryProfile
 from app.mixes.taste import W_LIKE, Profile, TasteTrack, artist_key, skip_weight
 from app.mixes.taste_snapshot import (
+    PlaybackAttempt,
     Subject,
     TasteEvent,
     TasteSnapshot,
@@ -66,6 +67,10 @@ def visible_events(snapshot: TasteSnapshot, now: datetime, mode: str) -> tuple[T
         # Explicit provenance only: never guess test traffic from an app version/date.
         if (e.target_data or {}).get("provenance") == "import" or e.client in ("import", "qa"):
             continue
+        if not snapshot.behavior:
+            if e.kind == "playlist_add":
+                continue
+            e = e.without_cues()
         result.setdefault(e.event_id, e)
     return tuple(sorted(result.values(), key=lambda e: (e.ts, e.received_at, e.id, e.event_id)))
 
@@ -183,6 +188,89 @@ def _heard(e: TasteEvent, duration: float | None) -> bool:
     if e.kind == "finish":
         return seconds is None or seconds >= 30 or bool(duration and seconds >= duration)
     return e.kind == "skip" and seconds is not None and seconds >= 30
+
+
+def _part(hour: int) -> str:
+    if 5 <= hour < 11:
+        return "утро"
+    if 11 <= hour < 17:
+        return "день"
+    return "вечер" if 17 <= hour < 23 else "ночь"
+
+
+def behavior_weights(p: Profile, attempts: list[PlaybackAttempt], events, zone: ZoneInfo,
+                     trace: Trace | None = None):
+    """Shared v1/v2 cues. Keep just the newest proof per track and type, at most +0.44 in total.
+
+    These are not plays: no active days, fatigue, familiarity, session radio, or artificial new seed dates.
+    The daypart is the listener's configured time zone, never the worker's wall clock.
+    """
+    cues = {}
+    recent = p.now - timedelta(days=90)
+    part = _part(p.now.replace(tzinfo=UTC).astimezone(zone).hour)
+    days = defaultdict(set)
+    matching = defaultdict(set)
+    prior, recommended_at = {}, {}
+
+    def remember(t, e, kind, amount, note):
+        previous = cues.get((t.key, kind))
+        if previous is None or e.ts > previous[0].ts:
+            cues[t.key, kind] = (e, amount, note)
+
+    for e in events:
+        if e.kind == "playlist_add" and e.ts >= p.now - timedelta(days=365):
+            if t := p.find(ref=e.ref, nd_song_id=e.nd_song_id):
+                remember(t, e, "playlist_add", .10, "добавление в свой плейлист")
+
+    for a in attempts:  # ordered by first observation, not by when a retry reached the Hub
+        e = a.outcome
+        device = a.first.device_id
+        previous = prior.pop(device, None) if device else None
+        if not e or e.ts < recent or (e.target_data or {}).get("no_behavior"):
+            continue
+        t = p.find(ref=e.ref, nd_song_id=e.nd_song_id)
+        if not t or not e.playback_id or not e.listened_ms or not _heard(e, e.duration_s or t.duration_s):
+            continue
+        if any(p.find(ref=x.ref, nd_song_id=x.nd_song_id) is not t for x in a.events):
+            continue
+        rewind = e.cues.get("rewind_s")
+        if type(rewind) is int and 0 <= rewind < (e.duration_s or t.duration_s or 0):
+            remember(t, e, "rewind", .06, f"возврат к {rewind // 60}:{rewind % 60:02}")
+        if e.cues.get("volume_up") is True:
+            remember(t, e, "volume_up", .02, "повышение громкости")
+
+        if e.play_trigger == "manual":
+            if (a.start and previous and previous[0] == t.key and
+                    timedelta() <= a.start.ts - previous[1] <= timedelta(seconds=90)):
+                remember(t, e, "replay", .12, "сразу включена снова вручную")
+            discovery = recommended_at.get(t.key)
+            if discovery and not recommended(a.context) and a.first.ts - discovery >= timedelta(days=2):
+                remember(t, e, "rediscovery", .09, "возврат к рекомендации спустя несколько дней")
+        if device:
+            prior[device] = (t.key, e.ts)
+        if recommended(a.context):
+            recommended_at.setdefault(t.key, e.ts)
+        if e.play_trigger != "repeat":
+            local = a.first.ts.replace(tzinfo=UTC).astimezone(zone)
+            days[t.key].add(local.date())
+            if _part(local.hour) == part:
+                matching[t.key].add(local.date())
+                if len(matching[t.key]) >= 3:
+                    remember(t, e, "daypart", .05, f"обычное время прослушивания: {part}")
+
+    for (key, kind), (e, amount, note) in cues.items():
+        t = p.tracks[key]
+        if kind == "daypart" and len(matching[key]) * 3 < len(days[key]) * 2:
+            continue
+        if p.disliked(ref=t.ref, nd_song_id=t.nd_song_id, artist=t.artist,
+                      artist_ref=t.track.artist_ref if t.track else None):
+            continue
+        half_life = 90 if kind == "playlist_add" else 30
+        w = .5 ** ((p.now - e.ts).total_seconds() / 86400 / half_life)
+        if trace is not None:
+            trace.add(key, Contribution(kind, e.ts, e.event_id, "P", amount, None, w, amount * w,
+                                        e.context, e.client, note=note))
+        yield t, amount * w
 
 
 def _fatigue_skip(at: datetime, last: datetime | None, previous: datetime | None,
@@ -417,7 +505,9 @@ def _calculate(snapshot, *, now, timezone, mode, experiment, version="v2", trace
         elif base < 0:
             t.negative += -base * w
         if trace is not None:
-            if fatigue:
+            if e.kind == "skip" and e.intro_heard and not base:
+                note = "после вступления продолжили слушать — без штрафа"
+            elif fatigue:
                 note = "недавно звучала — временная пауза без штрафа"
             elif not base:
                 note = "start — вес 0" if e.kind == "start" else \
@@ -532,6 +622,13 @@ def _calculate(snapshot, *, now, timezone, mode, experiment, version="v2", trace
                 w = weight(at)
                 trace.add(t.key, Contribution("dislike_legacy", at, None, "N", -5.0, clock.age(at), w, 5 * w,
                                               note=None if w else "старше 3 лет" if at < cutoff else "w < 0.01"))
+
+    if snapshot.behavior:
+        for e in events:
+            if e.kind == "playlist_add" and e.ts >= now - timedelta(days=365):
+                get_track(e.ref, e.nd_song_id)
+        for t, amount in behavior_weights(p, attempts, events, zone, trace):
+            t.positive_raw += amount
 
     artist_pos, artist_neg = defaultdict(float), defaultdict(float)
     for t in p.tracks.values():

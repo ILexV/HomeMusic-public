@@ -3,6 +3,15 @@ import { Theme, Glyph, ScrollPort } from "theme.slint";
 import { StatisticsPanel } from "statistics.slint";
 import { LibraryCarePanel } from "library-care.slint";
 import { DirectorPanel } from "director.slint";
+import { MomentsPanel } from "moments.slint";
+import { DnaPanel } from "dna.slint";
+import { PrivacyPanel } from "privacy.slint";
+import { JourneyPanel } from "journey.slint";
+import { DiscoverPanel } from "discover.slint";
+import { HifiPanel } from "hifi.slint";
+import { MemoriesPanel } from "memories.slint";
+import { RecoLabPanel } from "reco-lab.slint";
+import { ResourcesPanel } from "resources.slint";
 
 export struct QuickRow { title: string, detail: string, icon: string, action: string, bookmark: bool }
 
@@ -10,7 +19,7 @@ component TabButton inherits Rectangle {
     in property <string> caption;
     in property <bool> selected;
     callback clicked();
-    horizontal-stretch: 1; height: 36px; border-radius: 8px;
+    horizontal-stretch: 1; height: 32px; border-radius: 8px;
     background: selected ? Theme.orange.with-alpha(14%) : touch.has-hover ? Theme.raised : transparent;
     border-width: key.has-focus ? 1px : 0; border-color: Theme.orange;
     accessible-role: button; accessible-label: root.caption;
@@ -34,6 +43,14 @@ export component StudioWindow inherits Window {
     preferred-width: 1040px; preferred-height: 738px; min-width: 840px; min-height: 640px;
     background: Theme.bg; default-font-size: 14px;
     in-out property <int> page;
+    private property <[string]> sections: ["Поиск и закладки", "По описанию", "Статистика", "Библиотека и диск",
+        "Фрагменты", "Музыкальная ДНК", "Приватность", "Маршруты", "Быстрые открытия", "Hi-Fi", "Воспоминания", "Качество", "Ресурсы"];
+    private property <[int]> discovery: [8, 4, 7, 1];
+    private property <[int]> personal: [5, 2, 10, 11, 6];
+    private property <[int]> system: [9, 3, 12];
+    private property <int> group: page == 0 ? 0 : page == 8 || page == 4 || page == 7 || page == 1 ? 1
+        : page == 9 || page == 3 || page == 12 ? 3 : 2;
+    private property <[int]> subpages: group == 2 ? personal : group == 3 ? system : discovery;
     in-out property <string> query;
     in property <[QuickRow]> matches;
     in property <string> message;
@@ -62,13 +79,23 @@ export component StudioWindow inherits Window {
             return reject;
         }
         VerticalLayout {
-            padding: 16px; spacing: 14px;
+            padding: 14px; padding-top: 10px; spacing: 7px;
             HorizontalLayout {
-                height: 42px; spacing: 6px; cross-axis-alignment: center;
+                height: 32px; spacing: 6px; cross-axis-alignment: center;
                 Text { text: "СТУДИЯ"; color: Theme.muted; font-size: 11px; font-weight: 700; width: 72px; }
-                for name[i] in ["Поиск и закладки", "По описанию", "Статистика", "Библиотека и диск"] : TabButton {
-                    caption: name; selected: root.page == i;
-                    clicked => { root.page = i; if i == 0 { field.focus(); } }
+                for name[i] in ["Поиск и закладки", "Открытия", "Вкус и история", "Звук и система"] : TabButton {
+                    caption: name; selected: root.group == i;
+                    clicked => {
+                        if i == 0 { root.focus-query(); }
+                        else if i != root.group { root.page = i == 1 ? root.discovery[0] : i == 2 ? root.personal[0] : root.system[0]; }
+                    }
+                }
+            }
+            if root.page != 0 : HorizontalLayout {
+                height: 32px; spacing: 4px;
+                for id in root.subpages : TabButton {
+                    caption: root.sections[id]; selected: root.page == id;
+                    clicked => { root.page = id; }
                 }
             }
             Rectangle { height: 1px; background: Theme.line; }
@@ -77,6 +104,15 @@ export component StudioWindow inherits Window {
                 if root.page == 1 : DirectorPanel { width: 100%; height: 100%; }
                 if root.page == 2 : StatisticsPanel { width: 100%; height: 100%; }
                 if root.page == 3 : LibraryCarePanel { width: 100%; height: 100%; }
+                if root.page == 4 : MomentsPanel { width: 100%; height: 100%; }
+                if root.page == 5 : DnaPanel { width: 100%; height: 100%; }
+                if root.page == 6 : PrivacyPanel { width: 100%; height: 100%; }
+                if root.page == 7 : JourneyPanel { width: 100%; height: 100%; }
+                if root.page == 8 : DiscoverPanel { width: 100%; height: 100%; }
+                if root.page == 9 : HifiPanel { width: 100%; height: 100%; }
+                if root.page == 10 : MemoriesPanel { width: 100%; height: 100%; }
+                if root.page == 11 : RecoLabPanel { width: 100%; height: 100%; }
+                if root.page == 12 : ResourcesPanel { width: 100%; height: 100%; }
                 Rectangle {
                     visible: root.page == 0; width: 100%; height: 100%;
                     VerticalLayout {

@@ -92,6 +92,27 @@ async def post(c: httpx.AsyncClient, *events: dict) -> dict:
     return r.json()
 
 
+async def test_fresh_progress_restores_priority_but_offline_replays_do_not(env):
+    from app import resources
+
+    c = env["client"]
+    attempt = dict(ref="dz:100", playback_id="attempt-1", device_id="device-1", play_trigger="manual")
+    earlier = datetime.now(UTC) - timedelta(hours=3)
+    checkpoint = ev("progress", listened_ms=65000, **attempt)
+    resources.reset()
+    try:
+        assert (await post(c, ev("start", at=earlier, **attempt),
+                           ev("progress", at=earlier, listened_ms=15000, **attempt)))["accepted"] == 2
+        assert not resources.active()
+        assert (await post(c, checkpoint))["accepted"] == 1
+        assert resources.active()
+        resources.reset()
+        assert (await post(c, checkpoint, ev("finish", ref="dz:100")))["accepted"] == 1
+        assert not resources.active()
+    finally:
+        resources.reset()
+
+
 async def test_checkpoints_are_cumulative_and_retries_are_idempotent(env):
     c = env["client"]
     attempt = dict(ref="dz:100", playback_id="attempt-1", device_id="device-1", play_trigger="manual")
@@ -112,6 +133,65 @@ async def test_checkpoints_are_cumulative_and_retries_are_idempotent(env):
     response = await post(c, ev("finish", ref="dz:100", play_trigger="repeat"),
                           ev("finish", ref="dz:100", play_trigger="search"), ev("like", ref="dz:100", play_trigger="manual"))
     assert response["accepted"] == 1 and [r["index"] for r in response["rejected"]] == [1, 2]
+
+
+async def test_behavior_cues_are_typed_optional_and_scoped_to_authenticated_listener(env):
+    from app.db import session_scope
+    from app.models import User
+    from app.plays import behavior_enabled
+
+    c = env["client"]
+    prefs = "/api/plays/behavior"
+    owner = (await c.get("/api/auth/me")).json()["id"]
+    assert (await c.put(prefs, json={"enabled": False, "expected_user_id": owner + 1})).status_code == 409
+    assert (await c.get(prefs)).json() == {"enabled": True, "user_id": owner}
+    identity = dict(device_id="deck", playback_id="first", nd_song_id="ndK", duration_s=245)
+    cues = {"rewind_s": 40, "intro_to_s": 12, "volume_up": True}
+    heard = ev("finish", **identity, listened_ms=190000, behavior=cues)
+    invalid = [ev("progress", **identity, listened_ms=190000, behavior=cues),
+               ev("skip", **identity, listened_ms=14000, behavior=cues),
+               ev("finish", **identity, listened_ms=60000, behavior={"rewind_s": 245}),
+               ev("finish", **identity, listened_ms=90000, behavior={"volume_up": "yes"}),
+               ev("finish", **identity, listened_ms=90000, target_data={"behavior": cues})]
+    response = await post(c, heard, *invalid, heard)
+    assert (response["accepted"], response["duplicates"]) == (1, 1)
+    assert [e["index"] for e in response["rejected"]] == [1, 2, 3, 4, 5]
+    assert (await stored())[0].target_data == {"behavior": cues}
+    assert (await c.put(prefs, json={"enabled": False, "expected_user_id": owner})).status_code == 200
+    assert not (await c.get(prefs)).json()["enabled"]
+    await post(c, ev("finish", **{**identity, "playback_id": "second"}, listened_ms=190000, behavior=cues),
+               ev("like", nd_song_id="ndK"))
+    assert (await c.post("/api/playlists/pl/add", json={"song_ids": ["ndK"]})).is_success
+    rows = await stored()
+    assert next(e for e in rows if e.playback_id == "second").target_data == {"no_behavior": True}
+    assert any(e.kind == "like" for e in rows)
+    assert not any(e.kind == "playlist_add" for e in rows)
+    async with session_scope() as session:
+        other = User(nd_username="other-cues", nd_password_enc="unused")
+        session.add(other)
+        await session.flush()
+        assert await behavior_enabled(session, other.id)
+
+
+@pytest.mark.parametrize("model", ["v1", "v2"])
+async def test_successful_personal_playlist_edit_adds_weak_interest_not_a_play(env, model, monkeypatch):
+    from app.db import session_scope
+    from app.mixes.taste import build_profile
+    from app.models import User
+
+    monkeypatch.setattr("app.plays.utcnow", lambda: NOW.replace(tzinfo=None))
+    c = env["client"]
+    uid = (await c.get("/api/auth/me")).json()["id"]
+    for playlist in ["first", "second"]:
+        assert (await c.post(f"/api/playlists/{playlist}/add", json={"song_ids": ["ndX"]})).is_success
+    assert (await c.post("/api/playlists/private/add", json={"song_ids": ["ndK"], "private": True})).is_success
+    events = [e for e in await stored() if e.kind == "playlist_add"]
+    assert [e.nd_song_id for e in events] == ["ndX"]
+    async with session_scope() as s:
+        profile = await build_profile(s, await s.get(User, uid), now=events[0].ts, model=model, timezone="UTC")
+    t = profile.find(nd_song_id="ndX")
+    assert 0 < t.score < 1
+    assert not t.liked and not t.familiar and not t.last_played and not profile.artist_listens
 
 
 async def test_listening_metadata_survives_library_deletion(env):

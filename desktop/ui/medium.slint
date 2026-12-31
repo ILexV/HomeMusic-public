@@ -1,10 +1,16 @@
 import { CatalogRow, NowPlayingArt, StereoLevels, VisualizationMode, EmptyNote, EqButton, Glyph, Heading, PlaybackActions, PlaybackStatus, ScrollPort, SearchField, SeekBar, Theme, TransportButton, VolumeBar } from "theme.slint";
-import { NowPlayingAudio, QualityBadge, TrackTitle } from "theme.slint";
+import { NowPlayingAudio, PlaybackSignal, QualityBadge, TrackTitle } from "theme.slint";
 import { AlbumDetail } from "album.slint";
-import { QueueView } from "queue.slint";
+import { QueueArtwork, QueueView } from "queue.slint";
 import { AlbumSections, CatalogHit, QueueItem } from "types.slint";
 
 export component Medium inherits Rectangle {
+    private property <PlaybackSignal> signal: {
+        active: root.playing && root.playback-message == "",
+        queue-spectrum: QueueArtwork.enabled && root.current-queue-row >= 0,
+        mode: root.visualizer-mode, bands: root.spectrum-levels, levels: root.levels,
+        wave: root.wave, position: root.position, duration: root.duration,
+    };
     in property <string> track-title;
     in property <string> track-artist;
     in property <string> track-album;
@@ -152,6 +158,7 @@ export component Medium inherits Rectangle {
                         TransportButton {
                             kind: root.playing ? "pause" : "play";
                             primary: true;
+                            signal: root.signal;
                             clicked => { root.play-pause(); }
                         }
                         TransportButton { kind: "stop"; clicked => { root.stop(); } }
@@ -231,12 +238,7 @@ export component Medium inherits Rectangle {
                     queue: root.queue;
                     current-row: root.current-queue-row;
                     playing: root.playing;
-                    position: root.position;
-                    duration: root.duration;
-                    wave: root.wave;
-                    visualizer-mode: root.visualizer-mode;
-                    spectrum-levels: root.spectrum-levels;
-                    levels: root.levels;
+                    signal: root.signal;
                     current-status: root.playback-busy || root.playback-error ? root.playback-message : "";
                     busy: root.queue-busy;
                     error: root.queue-error;

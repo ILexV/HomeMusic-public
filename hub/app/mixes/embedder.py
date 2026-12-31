@@ -150,6 +150,9 @@ class EmbedderClient:
         except (httpx.HTTPError, ValueError) as e:
             raise EmbedderDown(f"{path}: {e!r}") from e
 
+    async def playback(self, ttl_s: int) -> None:
+        await self._post("/activity", {"ttl_s": ttl_s})
+
     async def health(self) -> dict[str, Any]:
         try:
             r = await self._client.get(f"{self.base_url}/healthz")

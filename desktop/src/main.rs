@@ -46,6 +46,15 @@ mod connection_settings;
 mod recommendations;
 mod recordings;
 mod listening_events;
+mod discover;
+mod dna;
+mod hifi;
+mod journey;
+mod memories;
+mod moments;
+mod privacy;
+mod reco_lab;
+mod resources;
 mod studio;
 mod statistics;
 mod library_care;
@@ -102,19 +111,6 @@ enum HubEvent {
         ticket: u64,
         message: String,
     },
-    SongStar {
-        id: String,
-        starred: bool,
-    },
-    ReferenceStar {
-        reference: String,
-        starred: bool,
-        result: Result<String, String>,
-    },
-    AlbumStar {
-        id: String,
-        starred: bool,
-    },
     SongDislike {
         track: hub::DislikedTrack,
         result: Result<Option<hub::DislikedTrack>, String>,
@@ -161,7 +157,7 @@ struct HubState {
     recording_revision: Cell<u64>,
     modes: RefCell<std::rc::Weak<queue_modes::State>>,
     marks: RefCell<hub::Marks>,
-    pending_reference_stars: RefCell<HashSet<String>>,
+    private_mode: Cell<bool>,
     pending_dislikes: RefCell<Vec<(hub::DislikedTrack, bool)>>,
     hits: RefCell<Vec<hub::CatalogHit>>,
     album_id: RefCell<String>,
@@ -188,7 +184,8 @@ struct HubState {
     mix: RefCell<hub::MixSnapshot>,
     rows: RefCell<Vec<home::Row>>,
     covers: RefCell<CoverCache>,
-    cover_requests: mpsc::Sender<String>,
+    cover_requests: mpsc::Sender<artwork::CoverJob>,
+    collages: artwork::collage::Worker,
     home_error: RefCell<String>,
     wave: RefCell<hub::WaveLive>,
     wave_busy: Cell<bool>,
@@ -208,12 +205,14 @@ impl HubState {
     fn start(config: &navidrome::ServerConfig) -> Self {
         let hub = Arc::new(hub::Hub::from_config(config));
         let events = Arc::new(Mutex::new(Vec::new()));
-        let (cover_requests, cover_jobs) = mpsc::channel::<String>();
+        let (cover_requests, cover_jobs) = mpsc::channel();
+        let collages = artwork::collage::Worker::new(config, Arc::clone(&events));
         let cover_config = config.clone();
         let cover_events = Arc::clone(&events);
         std::thread::spawn(move || {
             let cache = media_cache::Cache::new(&cover_config);
-            while let Ok(id) = cover_jobs.recv() {
+            let mut backlog = VecDeque::new();
+            while let Some(id) = artwork::next_cover(&cover_jobs, &mut backlog) {
                 let pixels = cache.cover(&id, || navidrome::cover_art(&cover_config, &id));
                 push_event(&cover_events, HubEvent::Cover { id, pixels });
             }
@@ -221,9 +220,6 @@ impl HubState {
         let client = Arc::clone(&hub);
         let pending = Arc::clone(&events);
         std::thread::spawn(move || {
-            if let Ok(marks) = client.load_marks() {
-                push_event(&pending, HubEvent::Marks(marks));
-            }
             match client.home() {
                 Ok(feed) => push_event(&pending, HubEvent::Home(feed)),
                 Err(message) => push_event(&pending, HubEvent::HomeError(message)),
@@ -239,7 +235,7 @@ impl HubState {
             recording_revision: Cell::new(0),
             modes: RefCell::new(std::rc::Weak::new()),
             marks: RefCell::new(hub::Marks::default()),
-            pending_reference_stars: RefCell::new(HashSet::new()),
+            private_mode: Cell::new(privacy::load(config)),
             pending_dislikes: RefCell::new(Vec::new()),
             hits: RefCell::new(Vec::new()),
             album_id: RefCell::new(String::new()),
@@ -267,11 +263,12 @@ impl HubState {
             rows: RefCell::new(Vec::new()),
             covers: RefCell::new(CoverCache::default()),
             cover_requests,
+            collages,
             home_error: RefCell::new(String::new()),
             wave: RefCell::new(hub::WaveLive::default()),
             wave_busy: Cell::new(false),
             wave_start_preferences: RefCell::new(hub::neutral_preferences()),
-            listening: RefCell::new(listening_events::State::default()),
+            listening: RefCell::new(listening_events::State::new(config)),
             was_playing: Cell::new(false),
             playlists: RefCell::new(Vec::new()),
             liked_songs: RefCell::new(Vec::new()),
@@ -294,6 +291,7 @@ struct CoverPixels {
 
 #[derive(Default)]
 struct CoverCache {
+    explore: Option<slint::Weak<ExploreWindow>>,
     images: HashMap<String, Option<slint::Image>>,
     pending: HashSet<String>,
     order: VecDeque<String>,
@@ -326,7 +324,7 @@ fn request_cover(hub: &HubState, id: &str) -> Option<slint::Image> {
         return image.clone();
     }
     if cache.reserve(id) {
-        if hub.cover_requests.send(id.to_string()).is_err() {
+        if hub.cover_requests.send(artwork::CoverJob::Fetch(id.to_string())).is_err() {
             cache.pending.remove(id);
         }
     }
@@ -367,7 +365,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_preamp(player.borrow().eq().preamp);
     ui.set_eq_on(player.borrow().eq().enabled);
     let config = Rc::new(navidrome::ServerConfig::load());
-    let waves = wave::WaveHub::with_cache(media_cache::Cache::new(&config));
+    let waves = wave::WaveHub::new(media_cache::Cache::new(&config), player.borrow().decoder.clone());
     ui.set_home_title(home::greeting(home::local_hour(), &config.user).into());
     let hub_state = Rc::new(HubState::start(&config));
     hub_state.mini_position.set(session.and_then(|place| {
@@ -459,6 +457,15 @@ fn main() -> Result<(), slint::PlatformError> {
     let _statistics = statistics::bind(&feature_context, &studio_window);
     let _library_care = library_care::bind(&feature_context, &studio_window);
     let _director = director::bind(&feature_context, &studio_window);
+    let _moments = moments::bind(&feature_context, &studio_window);
+    let _dna = dna::bind(&feature_context, &studio_window);
+    let _privacy = privacy::bind(&feature_context, &studio_window);
+    let _journey = journey::bind(&feature_context, &studio_window);
+    let _discover = discover::bind(&feature_context, &studio_window, &tools, &explore, remote_playback.clone());
+    let _hifi = hifi::bind(&feature_context, &studio_window);
+    let _memories = memories::bind(&feature_context, &studio_window);
+    let _reco_lab = reco_lab::bind(&feature_context, &studio_window);
+    let _resources = resources::bind(&feature_context, &studio_window);
     let _studio = studio::bind(&feature_context, &browser, &tools, studio_window);
     let _sound = sound::bind(&feature_context, &tools, remote_playback.clone());
     let _history = history::bind(&feature_context, &tools, remote_playback.clone());
@@ -530,7 +537,10 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui_seek = ui.as_weak();
     let player_seek = player.clone();
     let status_seek = config_status.clone();
+    let hub_seek = hub_state.clone();
     ui.on_seek(move |ratio| {
+        let before = player_seek.borrow().snapshot();
+        hub_seek.listening.borrow_mut().seek(&before, ratio * before.duration_s);
         player_seek.borrow_mut().seek_ratio(ratio);
         if let Some(ui) = ui_seek.upgrade() {
             let player = player_seek.borrow();
@@ -542,7 +552,9 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui_volume = ui.as_weak();
     let player_volume = player.clone();
     let status_volume = config_status.clone();
+    let hub_volume = hub_state.clone();
     ui.on_set_volume(move |volume| {
+        hub_volume.listening.borrow_mut().volume(&player_volume.borrow().snapshot(), volume);
         player_volume.borrow_mut().set_volume(volume);
         if let Some(ui) = ui_volume.upgrade() {
             let player = player_volume.borrow();
@@ -951,60 +963,9 @@ fn main() -> Result<(), slint::PlatformError> {
             );
             return;
         };
-        if item.id.is_empty() {
-            if item.listen_ref.is_empty() {
-                remember_note(&ui, &player_like.borrow(), &hub_like, &status_like, "У трека нет ссылки на каталог");
-                return;
-            }
-            if !hub_like.pending_reference_stars.borrow_mut().insert(item.listen_ref.clone()) {
-                return;
-            }
-            let was = hub_like.marks.borrow().refs.contains(&item.listen_ref);
-            {
-                let mut marks = hub_like.marks.borrow_mut();
-                if was {
-                    marks.refs.remove(&item.listen_ref);
-                } else {
-                    marks.refs.insert(item.listen_ref.clone());
-                }
-            }
-            refresh_track_likes(&ui, &queue_like.borrow(), &hub_like);
-            remember_note(
-                &ui, &player_like.borrow(), &hub_like, &status_like,
-                if was { "Убираем лайк…" } else { "Лайк: добавляем трек в загрузки…" },
-            );
-            note_wave_mark(&item, &hub_like, if was { "unlike" } else { "like" });
-            let reference = item.listen_ref;
-            let client = Arc::clone(&hub_like.hub);
-            let events = Arc::clone(&hub_like.events);
-            std::thread::spawn(move || {
-                let result = client.star_reference(&reference, was);
-                push_event(&events, HubEvent::ReferenceStar { reference, starred: !was, result });
-            });
-            return;
-        }
-        let was = hub_like.marks.borrow().songs.contains(&item.id);
-        {
-            let mut marks = hub_like.marks.borrow_mut();
-            if was {
-                marks.songs.remove(&item.id);
-            } else {
-                marks.songs.insert(item.id.clone());
-            }
-        }
+        let note = offline::toggle_track(&hub_like, &item);
         refresh_track_likes(&ui, &queue_like.borrow(), &hub_like);
-        note_wave_mark(&item, &hub_like, if was { "unlike" } else { "like" });
-        let id = item.id;
-        let client = Arc::clone(&hub_like.hub);
-        let events = Arc::clone(&hub_like.events);
-        std::thread::spawn(move || {
-            if let Err(message) = client.star_song(&id, was) {
-                push_event(&events, HubEvent::SongStar { id, starred: was });
-                push_event(&events, HubEvent::Note(message));
-            } else {
-                push_event(&events, HubEvent::LikesChanged);
-            }
-        });
+        remember_note(&ui, &player_like.borrow(), &hub_like, &status_like, &note);
     });
 
     let ui_dislike = ui.as_weak();
@@ -1101,25 +1062,9 @@ fn main() -> Result<(), slint::PlatformError> {
         if id.is_empty() {
             return;
         }
-        let was = hub_album_like.marks.borrow().albums.contains(&id);
-        {
-            let mut marks = hub_album_like.marks.borrow_mut();
-            if was {
-                marks.albums.remove(&id);
-            } else {
-                marks.albums.insert(id.clone());
-            }
-        }
+        offline::toggle_album(&hub_album_like, &id);
         show_browser(&ui, &mut browser_album_like.borrow_mut(), &hub_album_like);
         paint_track_marks(&ui, &queue_album_like.borrow(), &hub_album_like);
-        let client = Arc::clone(&hub_album_like.hub);
-        let events = Arc::clone(&hub_album_like.events);
-        std::thread::spawn(move || {
-            if let Err(message) = client.star_album(&id, was) {
-                push_event(&events, HubEvent::AlbumStar { id, starred: was });
-                push_event(&events, HubEvent::Note(message));
-            }
-        });
     });
 
     let ui_star_row = ui.as_weak();
@@ -1141,26 +1086,9 @@ fn main() -> Result<(), slint::PlatformError> {
         let Some(album) = album else {
             return;
         };
-        let was = hub_star_row.marks.borrow().albums.contains(&album.id);
-        {
-            let mut marks = hub_star_row.marks.borrow_mut();
-            if was {
-                marks.albums.remove(&album.id);
-            } else {
-                marks.albums.insert(album.id.clone());
-            }
-        }
+        offline::toggle_album(&hub_star_row, &album.id);
         show_browser(&ui, &mut browser_star_row.borrow_mut(), &hub_star_row);
         paint_track_marks(&ui, &queue_star_row.borrow(), &hub_star_row);
-        let id = album.id;
-        let client = Arc::clone(&hub_star_row.hub);
-        let events = Arc::clone(&hub_star_row.events);
-        std::thread::spawn(move || {
-            if let Err(message) = client.star_album(&id, was) {
-                push_event(&events, HubEvent::AlbumStar { id, starred: was });
-                push_event(&events, HubEvent::Note(message));
-            }
-        });
     });
 
     let ui_catalog = ui.as_weak();
@@ -1428,6 +1356,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 let player = player_tick.borrow();
                 let snapshot = player.snapshot();
                 hub_tick.listening.borrow_mut().tick(&snapshot, &queue_tick.borrow(), &hub_tick);
+                ui.set_private_listening(hub_tick.private_mode.get() || hub_tick.listening.borrow().private_attempt());
                 maybe_extend_wave(&hub_tick, &queue_tick.borrow());
                 push_playback(&ui, &snapshot);
                 shell.sync(&ui);
@@ -1836,8 +1765,9 @@ fn dispatch(
             return;
         }
         Command::VolumeUp | Command::VolumeDown | Command::SetVolume(_) => {
-            let current = player.borrow().snapshot().volume;
-            if let Some(volume) = commands::volume_after(current, command) {
+            let before = player.borrow().snapshot();
+            if let Some(volume) = commands::volume_after(before.volume, command) {
+                hub.listening.borrow_mut().volume(&before, volume);
                 player.borrow_mut().set_volume(volume);
             }
         }
@@ -1874,22 +1804,28 @@ fn load_wave(
     show_wave(ui, waves.load(source));
 }
 
-struct WaveModel(std::sync::Arc<Vec<f32>>);
+struct WaveModel { data: Arc<wave::Envelope>, spectral: bool }
 
 impl slint::Model for WaveModel {
     type Data = f32;
-    fn row_count(&self) -> usize { self.0.len() }
-    fn row_data(&self, row: usize) -> Option<f32> { self.0.get(row).copied() }
+    fn row_count(&self) -> usize { self.data.levels.len() }
+    fn row_data(&self, row: usize) -> Option<f32> {
+        if self.spectral { self.data.color.get(row).map(|&v| (f32::from(v) - 128.) / 127.) }
+        else { self.data.levels.get(row).copied() }
+    }
     fn model_tracker(&self) -> &dyn slint::ModelTracker { &() }
 }
 
 fn show_wave(ui: &AppWindow, update: wave::Update) {
-    let (model, message) = match update {
-        wave::Update::Loading => (Default::default(), "Загрузка волны…"),
-        wave::Update::Cleared => (Default::default(), ""),
-        wave::Update::Unavailable => (Default::default(), "Нет данных волны"),
-        wave::Update::Ready(peaks) => (slint::ModelRc::new(WaveModel(peaks)), ""),
+    let (model, color, message) = match update {
+        wave::Update::Loading => (Default::default(), Default::default(), "Загрузка волны…"),
+        wave::Update::Cleared => (Default::default(), Default::default(), ""),
+        wave::Update::Unavailable => (Default::default(), Default::default(), "Нет данных волны"),
+        wave::Update::Ready(data) => (
+            slint::ModelRc::new(WaveModel { data: data.clone(), spectral: false }),
+            slint::ModelRc::new(WaveModel { data, spectral: true }), ""),
     };
+    ui.global::<SignalWave>().set_balance(color);
     ui.set_wave(model);
     ui.set_wave_message(message.into());
 }
@@ -2382,6 +2318,7 @@ fn apply_hub_events(
                 }
             }
             HubEvent::Cover { id, pixels } => {
+                hub.collages.finish(&id);
                 let image = pixels.map(image_from_pixels);
                 hub.covers.borrow_mut().finish(id.clone(), image.clone());
                 if let Some(image) = image {
@@ -2389,7 +2326,8 @@ fn apply_hub_events(
                 }
                 continue;
             }
-            HubEvent::Marks(marks) => {
+            HubEvent::Marks(mut marks) => {
+                offline::overlay(hub, &mut marks);
                 *hub.marks.borrow_mut() = marks;
                 refresh_marks = true;
             }
@@ -2417,40 +2355,7 @@ fn apply_hub_events(
                     ui.set_catalog_note(message.into());
                 }
             }
-            HubEvent::SongStar { id, starred } => {
-                let mut marks = hub.marks.borrow_mut();
-                if starred {
-                    marks.songs.insert(id);
-                } else {
-                    marks.songs.remove(&id);
-                }
-                refresh_marks = true;
-            }
             HubEvent::LikesChanged => ui.global::<ItemActions>().invoke_likes_changed(),
-            HubEvent::ReferenceStar { reference, starred, result } => {
-                hub.pending_reference_stars.borrow_mut().remove(&reference);
-                let effective = if result.is_ok() {
-                    ui.global::<ItemActions>().invoke_likes_changed();
-                    starred
-                } else { !starred };
-                let mut marks = hub.marks.borrow_mut();
-                if effective {
-                    marks.refs.insert(reference);
-                } else {
-                    marks.refs.remove(&reference);
-                }
-                *hub.hub_note.borrow_mut() = result.unwrap_or_else(|message| message);
-                refresh_marks = true;
-            }
-            HubEvent::AlbumStar { id, starred } => {
-                let mut marks = hub.marks.borrow_mut();
-                if starred {
-                    marks.albums.insert(id);
-                } else {
-                    marks.albums.remove(&id);
-                }
-                refresh_marks = true;
-            }
             HubEvent::SongDislike { track, result } => {
                 hub.pending_dislikes.borrow_mut().retain(|(t, _)| t != &track);
                 match result {
@@ -2521,11 +2426,14 @@ fn apply_hub_events(
                     show_queue(ui, &queue.borrow(), hub);
                 }
             }
-            HubEvent::WaveFailed { message, played, session } => {
-                if hub.wave.borrow().id != session { continue; }
-                hub.wave.borrow_mut().asking = false;
-                hub.wave.borrow_mut().retry_at = Some(Instant::now() + Duration::from_secs(15));
-                hub.wave.borrow_mut().pending.extend(played);
+            HubEvent::WaveFailed { message, mut played, session } => {
+                let mut wave = hub.wave.borrow_mut();
+                if wave.id != session { continue; }
+                wave.asking = false;
+                wave.retry_at = Some(Instant::now() + Duration::from_secs(15));
+                played.append(&mut wave.pending);
+                listening_events::trim_feedback(&mut played);
+                wave.pending = played;
                 *hub.hub_note.borrow_mut() = message;
             }
             HubEvent::Lists(lists) => {
@@ -2584,6 +2492,7 @@ fn note_departure(snap: &player::PlaybackState, item: &queue::Item, hub: &HubSta
 }
 
 fn note_wave_mark(item: &queue::Item, hub: &HubState, kind: &str) {
+    if hub.private_mode.get() || hub.listening.borrow().private_attempt() { return; }
     let (session, origin) = {
         let wave = hub.wave.borrow();
         if !wave.on() {
@@ -2593,7 +2502,9 @@ fn note_wave_mark(item: &queue::Item, hub: &HubState, kind: &str) {
     };
     if let Some(event) = hub::wave_event(kind, &item.id, &item.listen_ref, 0.0, 0.0, &session, &origin)
     {
-        hub.wave.borrow_mut().pending.push(event);
+        let mut wave = hub.wave.borrow_mut();
+        wave.pending.push(event);
+        listening_events::trim_feedback(&mut wave.pending);
     }
 }
 
@@ -2713,6 +2624,7 @@ fn refresh_home(ui: &AppWindow, hub: &HubState, playing: bool) {
     ui.set_wave_start_busy(hub.wave_busy.get());
     let pane = hub.pane.get();
     if pane == home::Pane::Library {
+        hub.collages.request(&hub.covers.borrow(), &[]);
         ui.set_home_open(false);
         ui.set_home_page("library".into());
         ui.set_home_title("Исполнители и альбомы".into());
@@ -2760,14 +2672,15 @@ fn refresh_home(ui: &AppWindow, hub: &HubState, playing: bool) {
     if *hub.rows.borrow() == rows {
         return;
     }
+    hub.collages.request(&hub.covers.borrow(), &[]);
     let previous = ui.get_home_rows();
     let previous_rows = hub.rows.borrow();
     // Collections use virtual artwork slots, so only the home page can provide
     // reusable covers. A matching playlist ID in a collection has no image here.
     let mut prior_art = HashMap::new();
     if pane == home::Pane::Home && previous_rows.first().is_some_and(|row| row.kind == "wave") {
-        for (i, row) in previous_rows.iter().enumerate() {
-            if !row.cover_id.is_empty() { prior_art.insert(row.cover_id.as_str(), i); }
+        for (i, row) in previous.iter().enumerate() {
+            if !row.cover_id.is_empty() { prior_art.insert(row.cover_id, i); }
         }
     }
     let model: Vec<HomeRow> = rows.iter().enumerate().map(|(source, row)| {
@@ -2781,8 +2694,10 @@ fn refresh_home(ui: &AppWindow, hub: &HubState, playing: bool) {
             accent: row.accent,
             ..HomeRow::default()
         };
+        displayed.cover_id = if row.kind == "playlist" { artwork::collage::key(row).into() }
+            else if pane == home::Pane::Liked && row.kind == "track" { displayed.song_id.clone() }
+            else { row.cover_id.as_str().into() };
         if matches!(pane, home::Pane::Liked | home::Pane::Playlists) {
-            displayed.cover_id = if row.kind == "track" { displayed.song_id.clone() } else { row.cover_id.as_str().into() };
             displayed.duration = if row.duration_s > 0 {
                 queue::total_clock(row.duration_s).into()
             } else if matches!(row.kind, "track" | "album" | "playlist") {
@@ -2794,11 +2709,13 @@ fn refresh_home(ui: &AppWindow, hub: &HubState, playing: bool) {
         }
         // Polling the mix may change captions, not artwork. Keep live images even
         // after the bounded cache evicts them; missing art is not retried per poll.
-        let prior = prior_art.get(row.cover_id.as_str()).and_then(|index| previous.row_data(*index));
+        let prior = prior_art.get(&displayed.cover_id).and_then(|index| previous.row_data(*index));
         let (cover, has_cover) = if let Some(prior) = prior {
             (prior.cover, prior.has_cover)
         } else {
-            let cover = home::request_art(hub, &row.cover_id);
+            let cover = if row.kind == "playlist" {
+                hub.covers.borrow().images.get(displayed.cover_id.as_str()).cloned().flatten()
+            } else { home::request_art(hub, &row.cover_id) };
             let has_cover = cover.is_some();
             (cover.unwrap_or_default(), has_cover)
         };
@@ -3119,6 +3036,10 @@ fn show_browser(ui: &AppWindow, browser: &mut Browser, hub: &HubState) {
         starred: marks.albums.contains(&album.id),
         cover_id: album.cover_id.as_str().into(),
     }).collect::<Vec<_>>();
+    let portrait = browser.catalog.artists.iter().chain(&browser.shown.artists)
+        .find(|artist| artist.id == browser.artist_id && !artist.cover_id.is_empty())
+        .map_or("", |artist| artist.cover_id.as_str());
+    artwork::select_portrait(ui.global::<Theme>(), hub, portrait);
     ui.set_artist_name(name.into());
     ui.set_artists(slint::ModelRc::new(slint::VecModel::from(artists)));
     ui.set_albums(slint::ModelRc::new(slint::VecModel::from(albums)));
@@ -3232,7 +3153,7 @@ fn current_target(
     config: &navidrome::ServerConfig,
     hub: &HubState,
 ) -> Option<(String, String)> {
-    let full_only = hub.wave.borrow().on() || queue.context().starts_with("mix:") || queue.index().and_then(|index| queue.recommendation(index)).is_some();
+    let full_only = hub.wave.borrow().on() || queue.requires_full(queue.index()?);
     item_target(queue.current()?, config, hub, full_only)
 }
 
@@ -3246,7 +3167,9 @@ fn item_target(
     if let Some(path) = hub.offline.local_path(item, Some(&prefs)) {
         return Some((path, String::new()));
     }
-    stream_target(item, config, &hub.hub, full_only, prefs.selected(item).is_some())
+    let (mut url, cookie) = stream_target(item, config, &hub.hub, full_only, prefs.selected(item).is_some())?;
+    if hub.private_mode.get() && !cookie.is_empty() { url.push_str("&private=1"); }
+    Some((url, cookie))
 }
 
 fn stream_target(
@@ -3313,28 +3236,42 @@ fn bind_artwork(ui: &AppWindow, hub: &Rc<HubState>) {
     artwork.on_request(move |first, end| {
         let Some(ui) = window.upgrade() else { return false };
         ui.global::<QueueArtwork>().set_first(first);
-        fill_artwork(&tiles, &state, first, end, ui.get_queue(), |row| row.song_id)
+        fill_artwork(&tiles, &state, first, end, ui.get_queue(), |row| row.song_id, false)
     });
 
     let tiles = Rc::new(slint::VecModel::default());
     let artwork = ui.global::<CollectionArtwork>();
     artwork.set_tiles(tiles.clone().into());
+    let state = hub.clone();
+    artwork.on_request_pins(move |first, end| {
+        if state.pane.get() == home::Pane::Home {
+            request_collages(&state, first, end);
+        }
+    });
     let window = ui.as_weak();
     let state = hub.clone();
     artwork.on_request(move |first, end, albums| {
         let Some(ui) = window.upgrade() else { return false };
         ui.global::<CollectionArtwork>().set_first(first);
         if albums {
-            fill_artwork(&tiles, &state, first, end, ui.get_albums(), |row| row.cover_id)
+            fill_artwork(&tiles, &state, first, end, ui.get_albums(), |row| row.cover_id, false)
         } else {
-            fill_artwork(&tiles, &state, first, end, ui.get_home_rows(), |row| row.cover_id)
+            let lists = state.pane.get() == home::Pane::Playlists;
+            if lists { request_collages(&state, first, end); }
+            fill_artwork(&tiles, &state, first, end, ui.get_home_rows(), |row| row.cover_id, lists)
         }
     });
 }
 
+fn request_collages(hub: &HubState, first: i32, end: i32) {
+    let rows = hub.rows.borrow();
+    let visible = rows.get(first as usize..(end as usize).min(rows.len())).unwrap_or_default();
+    hub.collages.request(&hub.covers.borrow(), visible);
+}
+
 fn fill_artwork<T: 'static>(
     tiles: &slint::VecModel<ArtworkTile>, hub: &HubState, first: i32, end: i32,
-    rows: slint::ModelRc<T>, cover_of: impl Fn(T) -> slint::SharedString,
+    rows: slint::ModelRc<T>, cover_of: impl Fn(T) -> slint::SharedString, collages: bool,
 ) -> bool {
     let range = first as usize..(end as usize).min(rows.row_count());
     while tiles.row_count() > range.len() {
@@ -3356,6 +3293,8 @@ fn fill_artwork<T: 'static>(
             None
         } else if let Some(image) = cache.images.get(id) {
             image.clone()
+        } else if collages {
+            None
         } else if cache.pending.len() >= 8 {
             deferred = true;
             None
@@ -3435,7 +3374,11 @@ fn show_queue(ui: &AppWindow, queue: &queue::Queue, hub: &HubState) {
 }
 
 fn show_cover(ui: &AppWindow, hub: &HubState, song_id: &str) {
+    ui.global::<Theme>().set_song_id(song_id.into());
     let cover = request_cover(hub, song_id);
+    if cover.is_none() && hub.covers.borrow().pending.contains(song_id) {
+        let _ = hub.cover_requests.send(artwork::CoverJob::Promote(song_id.to_owned()));
+    }
     ui.set_cover(cover.unwrap_or_default());
 }
 
@@ -3450,7 +3393,8 @@ fn apply_home_cover(
         let Some(row) = usize::try_from(displayed.source).ok().and_then(|source| rows.get(source)) else {
             continue;
         };
-        if row.cover_id == id && displayed.kind == row.kind && displayed.title == row.title.as_str() {
+        let matches = if row.kind == "playlist" { displayed.cover_id == id } else { row.cover_id == id };
+        if matches && displayed.kind == row.kind && displayed.title == row.title.as_str() {
             displayed.cover = image.clone();
             displayed.has_cover = true;
             model.set_row_data(index, displayed);
@@ -3465,6 +3409,10 @@ fn apply_cover(
     id: &str,
     image: &slint::Image,
 ) {
+    artwork::received_portrait(ui.global::<Theme>(), id, image);
+    if let Some(window) = hub.covers.borrow().explore.as_ref().and_then(slint::Weak::upgrade) {
+        artwork::received_portrait(window.global::<Theme>(), id, image);
+    }
     for tiles in [ui.global::<QueueArtwork>().get_tiles(), ui.global::<CollectionArtwork>().get_tiles()] {
         for (slot, mut tile) in tiles.iter().enumerate() {
             if tile.cover_id == id {
@@ -3490,6 +3438,8 @@ fn apply_cover(
 }
 
 fn clear_track(ui: &AppWindow) {
+    ui.global::<Theme>().set_song_id(Default::default());
+    ui.global::<Theme>().set_held_cover(Default::default());
     ui.set_has_track(false);
     ui.set_queue_undo_available(false);
     ui.set_track_title("Нет трека".into());
@@ -3530,7 +3480,7 @@ fn record_playback(
     state: &player::PlaybackState,
     force: bool,
 ) {
-    if !hub.playback_ready.get() {
+    if !hub.playback_ready.get() || hub.private_mode.get() || hub.listening.borrow().private_attempt() {
         return;
     }
     let wave = hub.wave.borrow();
@@ -3545,7 +3495,13 @@ fn record_playback(
 
 fn decode_cover(bytes: &[u8]) -> Option<CoverPixels> {
     use media_cache::COVER_SIDE;
-    let image = image::load_from_memory(bytes).ok()?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().ok()?;
     let image = if image.width() > COVER_SIDE || image.height() > COVER_SIDE {
         image.thumbnail(COVER_SIDE, COVER_SIDE)
     } else {

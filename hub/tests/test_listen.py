@@ -218,6 +218,26 @@ async def wave_copy(env, monkeypatch):
     return client, user, ref, resolved
 
 
+async def test_private_full_stream_is_not_an_import_or_an_observed_wave_recording(wave_copy, monkeypatch):
+    from app import listen
+    from app.imports import core
+
+    client, user, ref, resolved = wave_copy
+    imported = []
+
+    async def observe(uid, track):
+        imported.append((uid, track))
+
+    monkeypatch.setattr(core, "listened", observe)
+    url = resolved["stream_url"]
+    assert (await client.get(url + "&private=1")).content == AUDIO
+    assert not imported
+    assert listen.open_heard_wave_recording(user, ref) is None
+    assert (await client.get("/api/recording-feedback/current", params={"ref": ref})).status_code == 404
+    assert (await client.get(url)).content == AUDIO
+    assert imported == [(user, ref)]
+
+
 async def test_only_opened_verified_wave_file_is_pinned(wave_copy):
     import os
     from app import listen

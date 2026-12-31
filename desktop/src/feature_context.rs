@@ -80,6 +80,11 @@ impl Context {
         }
     }
 
+    pub fn user_seek(&self, seconds: f64) {
+        self.hub.listening.borrow_mut().seek(&self.player.borrow().snapshot(), seconds as f32);
+        self.seek(seconds);
+    }
+
     pub fn seek(&self, seconds: f64) {
         self.player.borrow_mut().seek_seconds(seconds);
         if let Some(ui) = self.ui.upgrade() {

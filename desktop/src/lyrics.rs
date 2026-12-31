@@ -81,7 +81,7 @@ pub(crate) fn bind(ctx: &Context, tools: &ToolsWindow) -> Rc<State> {
         }
         let position = state.lines.borrow().get(index as usize).and_then(|line| line.time_s);
         if let Some(seconds) = position {
-            state.ctx.seek(seconds);
+            state.ctx.user_seek(seconds);
             state.tick();
         }
     };

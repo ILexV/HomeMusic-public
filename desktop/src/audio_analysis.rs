@@ -1,9 +1,7 @@
 //! Bounded, cancellable full-stream EBU R128 analysis, separate from audible playback.
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
+use std::io::BufRead;
 use std::sync::{atomic::{AtomicU64, Ordering}, mpsc, Arc};
-use std::time::{Duration, Instant};
-use libmpv2::{events::Event, mpv_end_file_reason, Mpv};
 
 #[derive(Clone, Debug)]
 pub struct AudioTrack {
@@ -22,7 +20,7 @@ impl AudioTrack {
     // A Hub preview and the full recording may have the same catalog ref.
     // Never admit the former to a full-album gain or transition calculation.
     fn preview_allowed(&self) -> bool {
-        !self.cookie.is_empty() && !self.target.ends_with("&full=1")
+        !self.cookie.is_empty() && !self.target.split('&').any(|param| param == "full=1")
     }
 }
 
@@ -64,7 +62,7 @@ pub(super) struct Analyzer {
 }
 
 impl Analyzer {
-    pub fn new() -> Self {
+    pub fn new(decoder: Arc<crate::wave::Decoder>) -> Self {
         // Current and preloaded track, and (at most) their two albums. Only one
         // silent decoder at a time; reuse its measurements across these jobs.
         let (jobs, input) = mpsc::sync_channel::<Job>(4);
@@ -75,7 +73,7 @@ impl Analyzer {
             let mut cache = VecDeque::new();
             while let Ok(job) = input.recv() {
                 if cancel.load(Ordering::Relaxed) != job.id { continue; }
-                let report = analyze(&job, &cancel, &mut cache);
+                let report = analyze(&job, &cancel, &mut cache, &decoder);
                 if cancel.load(Ordering::Relaxed) != job.id { continue; }
                 let result = ResultEntry { id: job.id, kind: job.kind, key: job.key, report };
                 if output.send(result).is_err() { break; }
@@ -163,13 +161,14 @@ impl Programme {
     }
 }
 
-struct Measurement {
+pub(crate) struct Measurement {
     programme: Programme,
     duration: f64,
     edges: Option<Edges>,
 }
 
-fn analyze(job: &Job, cancel: &AtomicU64, cache: &mut VecDeque<(String, bool, Measurement)>) -> Option<Report> {
+fn analyze(job: &Job, cancel: &AtomicU64, cache: &mut VecDeque<(String, bool, Arc<Measurement>)>,
+           decoder: &crate::wave::Decoder) -> Option<Report> {
     let mut album = (job.kind == Kind::Album).then(Programme::new);
     for track in &job.tracks {
         if cancel.load(Ordering::Relaxed) != job.id { return None; }
@@ -177,7 +176,9 @@ fn analyze(job: &Job, cancel: &AtomicU64, cache: &mut VecDeque<(String, bool, Me
         let measurement = if let Some((_, _, value)) = cache.iter().find(|(key, p, _)| key == &track.key && *p == preview) {
             value
         } else {
-            let value = measure(track, cancel, job.id)?;
+            let selected = track.key.starts_with("file:").then_some(track.key.as_str());
+            let value = decoder.get(&track.target, &track.cookie, selected,
+                || cancel.load(Ordering::Relaxed) == job.id)?.measurement.clone()?;
             if cache.len() == 64 { cache.pop_front(); }
             cache.push_back((track.key.clone(), preview, value));
             &cache.back()?.2
@@ -254,56 +255,7 @@ impl Drop for Metadata {
     }
 }
 
-fn measure(track: &AudioTrack, cancel: &AtomicU64, id: u64) -> Option<Measurement> {
-    if cancel.load(Ordering::Relaxed) != id { return None; }
-    // The fast null output runs far ahead of property polling. Capture every
-    // block at the filter, including the final partial frame's sample peak.
-    let levels = tempfile::NamedTempFile::new().ok()?.into_temp_path();
-    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
-    let file = quote(&quote(levels.to_str()?));
-    let graph = format!("ametadata=mode=delete,ebur128=metadata=1:peak=true,astats=length=0:metadata=1:reset=1:measure_overall=Peak_level:measure_perchannel=none,ametadata=mode=print:file={file}");
-    let filter = format!("lavfi=graph=%{}%{graph}:o=[threads=1]", graph.len());
-    let mpv = Mpv::with_initializer(|init| {
-        init.set_option("config", "no")?;
-        init.set_option("load-scripts", "no")?;
-        init.set_option("access-references", "no")?;
-        init.set_option("vid", "no")?;
-        init.set_option("audio-display", "no")?;
-        init.set_option("ytdl", "no")?;
-        init.set_option("msg-level", "all=no")?;
-        init.set_option("ao", "null")?;
-        init.set_option("ao-null-untimed", "yes")?;
-        init.set_option("keep-open", "always")?;
-        init.set_option("network-timeout", "15")?;
-        init.set_option("af", filter.as_str())?;
-        Ok(())
-    }).ok()?;
-    super::apply_cookie(&mpv, &track.cookie);
-    if !track.cookie.is_empty() {
-        mpv.command("change-list", &["http-header-fields", "append", "X-HomeMusic-Prefetch: 1"]).ok()?;
-    }
-    mpv.command("loadfile", &[&track.target, "replace"]).ok()?;
-    let deadline = Instant::now() + Duration::from_secs(180);
-    let mut duration = None;
-    loop {
-        if Instant::now() >= deadline || cancel.load(Ordering::Relaxed) != id { return None; }
-        match mpv.wait_event(0.025) {
-            Some(Ok(Event::FileLoaded)) => {
-                duration = super::prop_f64(&mpv, "duration").filter(|v| (0.4..=7200.0).contains(v));
-                duration?;
-            }
-            Some(Ok(Event::EndFile(mpv_end_file_reason::Eof))) => break,
-            Some(Ok(Event::EndFile(_) | Event::Shutdown | Event::QueueOverflow)) | Some(Err(_)) => return None,
-            _ => {}
-        }
-        if duration.is_some() && super::flag(&mpv, "eof-reached") == Some(true) { break; }
-    }
-    drop(mpv); // Flush ametadata before reading; the private file is deleted on every exit.
-    let reader = BufReader::new(std::fs::File::open(&levels).ok()?);
-    parse_blocks(reader, duration?)
-}
-
-fn parse_blocks(mut input: impl BufRead, duration: f64) -> Option<Measurement> {
+pub(crate) fn parse_blocks(mut input: impl BufRead, duration: f64) -> Option<Measurement> {
     let mut line = String::new();
     let mut programme = Programme::new();
     let mut peaks = Vec::new();

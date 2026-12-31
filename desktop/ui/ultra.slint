@@ -1,4 +1,4 @@
-import { ActionButton, ArtFade, NowPlayingAudio, SeekBar, Theme, TitleButton, TrackTitle, TransportButton } from "theme.slint";
+import { ActionButton, ArtFade, NowPlayingAudio, SeekBar, Theme, TitleButton, TrackTitle, TransportButton, VisualizationMode } from "theme.slint";
 
 export component Ultra inherits Rectangle {
     in property <image> cover;
@@ -14,6 +14,7 @@ export component Ultra inherits Rectangle {
     in property <float> volume;
     in property <float> position;
     in property <float> duration;
+    in property <[float]> wave;
     callback seek(float);
     callback prev();
     callback play-pause();
@@ -52,7 +53,13 @@ export component Ultra inherits Rectangle {
         x: parent.width - self.width - 6px; width: 170px; y: 3px; height: 44px;
         spacing: 2px; alignment: start; cross-axis-alignment: center;
         TransportButton { kind: "prev"; clicked => { root.prev(); } }
-        TransportButton { kind: root.playing ? "pause" : "play"; primary: true; clicked => { root.play-pause(); } }
+        TransportButton {
+            kind: root.playing ? "pause" : "play"; primary: true;
+            signal: { active: root.playing && root.message == "", queue-spectrum: false,
+                mode: VisualizationMode.cover, bands: [], levels: {},
+                wave: root.wave, position: root.position, duration: root.duration };
+            clicked => { root.play-pause(); }
+        }
         TransportButton { kind: "next"; clicked => { root.next(); } }
         ActionButton {
             icon: "heart"; active: root.liked; surface: transparent;

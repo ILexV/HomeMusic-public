@@ -238,6 +238,17 @@ stays that file).
 
 ## Desktop Studio
 
+All routes below require a Hub session and scope saved data to that listener. Song IDs are Navidrome IDs unless a field is named `ref`.
+
+- `GET /api/moments` → `{items}`. `POST /api/moments` with `{nd_song_id,start_s,end_s,remember?,exclude?,before_id?}` compares a 4–30 s section with parts of library recordings. Save up to 32 preferences with `remember:true`; `DELETE /api/moments` takes the three selection fields. Matches are audio evidence, not exact recording identity.
+- `POST /api/dna/profile` measures an on-demand listening profile. `GET`, `PUT`, `DELETE /api/dna` read, replace or reset `{axes:{bass:{high:true,strength:60}}}`. Optional axes: `bass`, `vocals`, `melody`, `rhythm`, `timbre`, `mood`, `tempo`, `density`; strength 0–100. `dna_fit` and `moment_fit` are soft ranking terms, not admission criteria.
+- `GET /api/plays/behavior` → `{user_id,enabled}`; `PUT` accepts `{expected_user_id,enabled}`. Optional `behavior` on terminal play events contains `rewind_s`, `intro_to_s`, `volume_up`; `no_behavior:true` suppresses additional cues. For private listening do not send play events; use `private=1` on `/api/listen/stream`. Explicit library changes are not anonymous.
+- `POST /api/journey` with `{start,end,minutes,smoothness,unfamiliar}` → `{target_s,duration_s,unfamiliar_count,tracks,notes}`. Duration 5–120 minutes; controls 0–100. Requires measured endpoints. Starting a queue is a separate client action.
+- `POST /api/discover` accepts `{avoid?,private_mode?,turn?}`. `POST /api/discover/excerpt` accepts `{ref,seconds}` (15–30). `GET /api/discover/later` lists saved cards, `PUT` with `{ref,saved}` updates them (up to 100). `GET /api/discover/cover/{track_id}` serves catalog artwork.
+- `GET /api/memories` returns highlights, monthly history and saved periods. `POST /api/memories/range` accepts inclusive ISO dates `{start,end}` in Hub time. `POST /api/memories/periods` adds a `name` to this selection, `DELETE /api/memories/periods/{period_id}` forgets it. `POST /api/memories/playlist` takes `{name,song_ids}`.
+- `GET /api/recommendations/lab` compares two 28-day windows and reports later listening, source diversity and shadow results. `PUT` with `{enabled:true}` opts in to comparing frozen scores on committed offers, with a 14-day follow-up. Setting `false` removes the comparison data. No live policy changes.
+- `POST /api/resources/activity` takes no song data and renews a 45 s playback priority lease. `GET /api/resources` (administrator) returns `{interval_s,history}` with up to 240 process and disk samples, no identities or paths. The internal embedder accepts `POST /activity` with `{ttl_s}` (1–120) using its existing service authorization.
+
 `GET /api/personal-home` returns `repeat` and `forgotten` based on the signed-in listener's history and favorites. `GET /api/personal-home/discoveries` returns `SimilarTrackOut[]` for weekly discoveries. Releases use `/api/releases?period=month`. Pins, bookmarks and position snapshots stay on the client.
 
 

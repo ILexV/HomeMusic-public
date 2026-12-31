@@ -353,7 +353,14 @@ export component MusicView inherits Rectangle {
             x: (root.width - self.width) / 2; y: 100px;
             width: 156px; height: 40px; cross-axis-alignment: center; spacing: 26px;
             TransportButton { kind: "prev"; clicked => { root.prev(); } }
-            TransportButton { kind: root.playing ? "pause" : "play"; primary: true; clicked => { root.play-pause(); } }
+            TransportButton {
+                kind: root.playing ? "pause" : "play"; primary: true;
+                signal: { active: root.running, queue-spectrum: false,
+                    mode: root.visualizer-mode == VisualizationMode.cover || root.visualizer-mode == VisualizationMode.vinyl
+                        ? VisualizationMode.stereo : root.visualizer-mode,
+                    bands: root.spectrum-levels, levels: root.levels, wave: [], position: root.position, duration: root.duration };
+                clicked => { root.play-pause(); }
+            }
             TransportButton { kind: "next"; clicked => { root.next(); } }
         }
         if !root.narrow : HorizontalLayout {

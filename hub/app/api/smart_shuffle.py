@@ -26,7 +26,7 @@ from app.auth import current_user, user_navidrome
 from app.db import get_session
 from app.mixes import smart
 from app.models import PlayEvent, User, utcnow
-from app.plays import Ids
+from app.plays import Ids, playlist_additions
 
 router = APIRouter(prefix="/api/smart-shuffle", tags=["smart-shuffle"])
 
@@ -194,8 +194,11 @@ async def add(session_id: str, body: SmartTrackIn, user: User = Depends(current_
             await nd.update_playlist(playlist_id, add=[nd_id])
         finally:
             await nd.aclose()
+        if not body.private:
+            await playlist_additions(s, user.id, [nd_id])
         return SmartAddOut(status="added", playlist_id=playlist_id)
-    await create_batch(s, user, DownloadIn(track_refs=[item.ref], playlist_id=playlist_id), origin="smart-shuffle")
+    await create_batch(s, user, DownloadIn(track_refs=[item.ref], playlist_id=playlist_id),
+                       origin="smart-private" if body.private else "smart-shuffle")
     await s.commit()
     notify()
     return SmartAddOut(status="downloading", playlist_id=playlist_id)

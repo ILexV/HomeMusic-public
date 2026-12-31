@@ -1,0 +1,184 @@
+import { Button } from "std-widgets.slint";
+import { Theme, ScrollPort } from "theme.slint";
+
+export struct MomentRow {
+    song-id: string, title: string, artist: string, album: string, label: string,
+    seconds: int, start: int, end: int,
+}
+
+export global Moments {
+    in property <string> title;
+    in property <string> range-label;
+    in property <string> status;
+    in property <string> radio-note;
+    in property <string> wave-note;
+    in property <[float]> wave;
+    in property <[MomentRow]> rows;
+    in property <int> seconds;
+    in property <int> start;
+    in property <int> end;
+    in property <bool> available;
+    in property <bool> source-changed;
+    in property <bool> private-mode;
+    in property <bool> busy;
+    in property <bool> saved;
+    in property <bool> more;
+    in property <bool> active;
+    callback current();
+    callback pick(int, int);
+    callback request(string);
+    callback choose(int, string);
+}
+
+component SelectionWave inherits Rectangle {
+    background: Theme.bg;
+    border-radius: 9px;
+    clip: true;
+    private property <length> unit: root.width / max(1, Moments.seconds);
+    private property <int> columns: min(Moments.wave.length, max(1, floor(root.width / 4px)));
+    private property <int> anchor: -1;
+    accessible-role: text;
+    accessible-label: "Выбран фрагмент " + Moments.range-label;
+
+    if Moments.available : Rectangle {
+        x: root.unit * Moments.start;
+        width: max(2px, root.unit * (Moments.end - Moments.start));
+        background: Theme.orange.with-alpha(18%);
+    }
+    for column in root.columns : Rectangle {
+        property <float> t: (column + 0.5) / max(1, root.columns);
+        property <int> sample: floor(t * Moments.wave.length);
+        property <float> level: sample < Moments.wave.length ? Moments.wave[sample] : 0;
+        x: root.width * t - self.width / 2;
+        width: 3px;
+        height: 2px + level * (root.height - 14px);
+        y: (root.height - self.height) / 2;
+        border-radius: 1.5px;
+        background: t * Moments.seconds >= Moments.start && t * Moments.seconds <= Moments.end ? Theme.orange : Theme.dim;
+    }
+    if Moments.wave.length == 0 : Text {
+        color: Theme.muted; font-size: 13px; horizontal-alignment: center; vertical-alignment: center;
+        text: !Moments.available ? "Нужен трек из библиотеки" : Moments.wave-note != "" ? Moments.wave-note : "Выберите время на шкале";
+    }
+    for edge in [Moments.start, Moments.end] : Rectangle {
+        visible: Moments.available;
+        x: clamp(root.unit * edge - 1px, 0px, root.width - 2px);
+        width: 2px; height: 100%; background: Theme.orange;
+        Rectangle { width: 8px; x: -3px; height: 7px; border-radius: 2px; background: Theme.orange; }
+    }
+    area := TouchArea {
+        enabled: Moments.available && !Moments.busy;
+        mouse-cursor: pointer;
+        property <int> at: round(Moments.seconds * clamp(self.mouse-x / max(1px, self.width), 0, 1));
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                root.anchor = self.at;
+                Moments.pick(root.anchor, self.at);
+            } else if e.kind == PointerEventKind.move && root.anchor >= 0 {
+                Moments.pick(root.anchor, self.at);
+            } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                root.anchor = -1;
+            }
+        }
+    }
+}
+
+export component MomentsPanel inherits Rectangle {
+    background: Theme.panel;
+    private property <bool> ready: Moments.available && !Moments.busy;
+    private property <int> length-s: Moments.end - Moments.start;
+    VerticalLayout {
+        padding: 14px; spacing: 8px;
+        HorizontalLayout {
+            spacing: 8px; cross-axis-alignment: center;
+            Text { text: "По фрагменту"; font-size: 20px; font-weight: 600; color: Theme.text; horizontal-stretch: 1; }
+            Button {
+                text: Moments.source-changed ? "Взять новый трек" : "От позиции плеера"; enabled: !Moments.busy;
+                clicked => { list.scroll-y = 0px; Moments.current(); }
+            }
+            Button { text: "Запомненные"; enabled: !Moments.busy; clicked => { list.scroll-y = 0px; Moments.request("saved"); } }
+        }
+        HorizontalLayout {
+            spacing: 8px; cross-axis-alignment: center;
+            Text { text: Moments.title; color: Theme.text; font-size: 15px; horizontal-stretch: 1; overflow: elide; }
+            Text { text: Moments.range-label; color: Theme.orange; font-weight: 600; font-size: 15px; }
+        }
+        SelectionWave { height: 78px; }
+        HorizontalLayout {
+            spacing: 6px; cross-axis-alignment: center;
+            Text {
+                text: "Выделите 4–30 с мышью или кнопками";
+                color: Theme.muted; font-size: 12px; horizontal-stretch: 1; overflow: elide;
+            }
+            Text { text: "Начало"; font-size: 13px; color: Theme.text; }
+            Button {
+                text: "−1 с"; accessible-label: "Начало на секунду раньше";
+                enabled: root.ready && Moments.start > 0 && root.length-s < 30;
+                clicked => { Moments.pick(Moments.start - 1, Moments.end); }
+            }
+            Button {
+                text: "+1 с"; accessible-label: "Начало на секунду позже";
+                enabled: root.ready && root.length-s > 4;
+                clicked => { Moments.pick(Moments.start + 1, Moments.end); }
+            }
+            Text { text: "Конец"; font-size: 13px; color: Theme.text; }
+            Button {
+                text: "−1 с"; accessible-label: "Конец на секунду раньше";
+                enabled: root.ready && root.length-s > 4;
+                clicked => { Moments.pick(Moments.start, Moments.end - 1); }
+            }
+            Button {
+                text: "+1 с"; accessible-label: "Конец на секунду позже";
+                enabled: root.ready && Moments.end < Moments.seconds && root.length-s < 30;
+                clicked => { Moments.pick(Moments.start, Moments.end + 1); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Button { text: "Найти похожее"; enabled: root.ready; clicked => { list.scroll-y = 0px; Moments.request("find"); } }
+            Button { text: "Искать дальше"; enabled: root.ready && Moments.more; clicked => { list.scroll-y = 0px; Moments.request("more"); } }
+            Button { text: "Запустить волну"; enabled: root.ready; clicked => { list.scroll-y = 0px; Moments.request("wave"); } }
+            Button {
+                text: Moments.private-mode ? "Приватный режим" : "Запомнить для меня";
+                enabled: root.ready && !Moments.private-mode;
+                clicked => { list.scroll-y = 0px; Moments.request("save"); }
+            }
+        }
+        if Moments.radio-note != "" : HorizontalLayout {
+            spacing: 8px; cross-axis-alignment: center;
+            Text { text: Moments.radio-note; color: Theme.orange; font-size: 13px; horizontal-stretch: 1; wrap: word-wrap; }
+            if Moments.active : Button { text: "Не продлевать"; clicked => { Moments.request("stop"); } }
+        }
+        Rectangle {
+            vertical-stretch: 1; min-height: 98px; background: Theme.bg; border-radius: 9px;
+            list := ScrollPort {
+                VerticalLayout {
+                    padding: 10px;
+                    Text {
+                        text: Moments.busy ? "Запрос к Хабу…" : Moments.status != "" ? Moments.status
+                            : "Поиск сравнит звучание с фрагментами других записей. Очередь изменится только при запуске воспроизведения.";
+                        wrap: word-wrap; color: Moments.status == "" || Moments.rows.length > 0 ? Theme.muted : Theme.orange;
+                        font-size: 13px;
+                    }
+                }
+                for row[i] in Moments.rows : Rectangle {
+                    height: 56px; background: mod(i, 2) == 0 ? Theme.panel : transparent;
+                    HorizontalLayout {
+                        padding-left: 10px; padding-right: 10px; spacing: 8px; cross-axis-alignment: center;
+                        VerticalLayout {
+                            horizontal-stretch: 1; alignment: center; spacing: 3px;
+                            Text {
+                                text: row.artist == "" ? row.title : row.artist + " — " + row.title;
+                                overflow: elide; color: Theme.text; font-size: 14px; font-weight: 600;
+                            }
+                            Text { text: row.label; color: Theme.orange; font-size: 12px; overflow: elide; }
+                        }
+                        Button { text: "С фрагмента"; enabled: !Moments.busy; clicked => { Moments.choose(i, "match"); } }
+                        Button { text: "С начала"; enabled: !Moments.busy; clicked => { Moments.choose(i, "whole"); } }
+                        if Moments.saved : Button { text: "Забыть"; enabled: !Moments.busy; clicked => { Moments.choose(i, "remove"); } }
+                    }
+                }
+            }
+        }
+    }
+}

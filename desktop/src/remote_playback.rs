@@ -16,6 +16,25 @@ struct Request {
     path: &'static str,
     body: Value,
 }
+
+const PRIVATE: &str = "Приватный режим: удалённое управление и передача очереди недоступны";
+
+impl Request {
+    // Check at dispatch, not just while building a request: the switch can change
+    // while a claim, handoff or a cached command acknowledgement waits in line.
+    fn private(mut self) -> Option<Self> {
+        match self.path {
+            "/api/playback/heartbeat" => self.body["state"] = Value::Null,
+            "/api/playback/ack" => {
+                self.body["ok"] = json!(false);
+                self.body["error"] = json!(PRIVATE);
+                self.body["state"] = Value::Null;
+            }
+            _ => return None,
+        }
+        Some(self)
+    }
+}
 struct Pending {
     command: Value,
     token: Option<u64>,
@@ -71,6 +90,7 @@ pub(crate) fn bind(ctx: &Context, tools: &crate::ToolsWindow) -> Rc<State> {
     let weak = Rc::downgrade(&state);
     tools.on_devices_take_here(move || {
         if let Some(state) = weak.upgrade() {
+            if state.private() { state.set_error(PRIVATE); return; }
             if state.detached.replace(false) {
                 state.attach_pending.set(true);
                 state.last_poll.set(Instant::now() - Duration::from_secs(3));
@@ -114,6 +134,10 @@ pub(crate) fn bind(ctx: &Context, tools: &crate::ToolsWindow) -> Rc<State> {
 }
 
 impl State {
+    fn private(&self) -> bool {
+        self.ctx.hub.private_mode.get() || self.ctx.hub.listening.borrow().private_attempt()
+    }
+
     pub(crate) fn can_compare(&self) -> bool {
         if self.detached.get() { return true; }
         let view = self.view.borrow();
@@ -133,6 +157,10 @@ impl State {
     }
 
     fn enqueue(&self, path: &'static str, body: Value) {
+        if self.private() && path != "/api/playback/ack" {
+            self.set_error(PRIVATE);
+            return;
+        }
         if self.detached.get() {
             self.set_error("Сейчас включено отдельное локальное воспроизведение");
             return;
@@ -161,6 +189,7 @@ impl State {
     }
 
     fn snapshot(&self) -> Result<Option<Value>, String> {
+        if self.private() { return Ok(None); }
         let queue = self.ctx.queue.borrow();
         let Some(index) = queue.index() else { return Ok(None) };
         if queue.items().len() > 1000 {
@@ -221,7 +250,11 @@ impl State {
             if let Some(pending) = pending { self.ack(&pending.command, Err("Связь потеряна во время команды".into())); }
             self.commands.borrow_mut().clear();
         }
-        let relinquished = relinquished_session(&self.participating, is_owner, handoff_target);
+        let private = self.private();
+        // Refusing a new prepare before it touched the player doesn't make us a
+        // participant. An existing participant still obeys both loss fences.
+        let target = handoff_target && (!private || self.participating.get());
+        let relinquished = relinquished_session(&self.participating, is_owner, target);
         if recovery_source || relinquished {
             self.ctx.player.borrow_mut().set_paused(true);
             self.prepared.borrow_mut().take();
@@ -236,7 +269,7 @@ impl State {
         if let Some(request) = request { self.send(request); return; }
         if self.last_poll.get().elapsed() < Duration::from_secs(2) { return; }
         self.last_poll.set(Instant::now());
-        if !has_owner && self.last_success.get().is_some() && self.claim_attempt.get() != Some(self.ctx.queue.borrow().revision()) {
+        if !private && !has_owner && self.last_success.get().is_some() && self.claim_attempt.get() != Some(self.ctx.queue.borrow().revision()) {
             self.claim_attempt.set(Some(self.ctx.queue.borrow().revision()));
             if let Ok(Some(_)) = self.snapshot() {
                 self.claim();
@@ -253,6 +286,10 @@ impl State {
     }
 
     fn send(&self, request: Request) {
+        let request = if self.private() {
+            let Some(safe) = request.private() else { self.set_error(PRIVATE); return };
+            safe
+        } else { request };
         let hub = self.ctx.hub.hub.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         *self.response.borrow_mut() = Some(rx);
@@ -277,6 +314,11 @@ impl State {
         }
         *self.view.borrow_mut() = view;
         self.paint();
+        if self.private() {
+            self.attach_pending.set(false);
+            self.claim_attempt.set(None);
+            return;
+        }
         if self.attach_pending.replace(false) {
             if self.owner().is_empty() || self.owner() == self.device { self.claim(); }
             else { self.transfer(&self.device); }
@@ -310,6 +352,13 @@ impl State {
             }
         }
         tools.set_devices_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+        if self.private() {
+            tools.set_devices_busy(true);
+            tools.set_devices_has_session(false);
+            tools.set_devices_status(PRIVATE.into());
+            tools.set_devices_track("Устройство остаётся в сети, но очередь и позиция не публикуются.".into());
+            return;
+        }
         let phase = text(&view["handoff"], "phase");
         let busy = matches!(phase, "preparing" | "stopping" | "starting");
         tools.set_devices_busy(busy);
@@ -335,6 +384,10 @@ impl State {
     }
 
     fn apply_command(&self, command: Value) {
+        if self.private() {
+            self.ack(&command, Err(PRIVATE.into()));
+            return;
+        }
         let id = text(&command, "id").to_owned();
         let cached = self.completed.borrow().iter().find(|(key, _)| *key == id).map(|(_, ack)| ack.clone());
         if let Some(ack) = cached { self.enqueue("/api/playback/ack", ack); return; }
@@ -454,6 +507,11 @@ impl State {
         let Some(pending) = pending else { return };
         let command = &pending.command;
         let kind = text(command, "kind");
+        if self.private() {
+            if matches!(kind, "prepare" | "start") { self.ctx.player.borrow_mut().set_paused(true); }
+            self.ack(command, Err(PRIVATE.into()));
+            return;
+        }
         if !self.command_current(command) {
             self.ctx.player.borrow_mut().set_paused(true);
             self.ack(command, Err("Передача уже отменена".into()));
@@ -514,6 +572,21 @@ fn relinquished_session(participating: &Cell<bool>, owner: bool, target: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_dispatch_retains_lease_but_never_transfers_a_cached_snapshot() {
+        let pending = |path| Request { path, body: json!({"device_id":"pc", "ok":true,
+            "command_id":"stop", "state":{"queue":["private"], "position":7}}) };
+        assert!(pending("/api/playback/claim").private().is_none());
+        assert!(pending("/api/playback/handoff").private().is_none());
+        let heartbeat = pending("/api/playback/heartbeat").private().unwrap().body;
+        assert_eq!(heartbeat["device_id"], "pc");
+        assert!(heartbeat["state"].is_null());
+        let refusal = pending("/api/playback/ack").private().unwrap().body;
+        assert_eq!(refusal["ok"], false);
+        assert!(refusal["state"].is_null());
+        assert_eq!(refusal["command_id"], "stop");
+    }
 
     #[test]
     fn restarted_observer_does_not_pause_local_playback() {

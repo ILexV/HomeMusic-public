@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import hmac
 import logging
+import math
 import os
 from collections.abc import Callable
 from contextlib import asynccontextmanager
@@ -18,6 +19,7 @@ from pydantic import BaseModel, Field, model_validator
 from . import clip
 from .audio import AudioError, library_path
 from .config import Settings
+from .contrasts import router as contrast_router
 from .db import Store
 from .geometry import MAX_DIM, Geometry, facet_cosines, facets, fit_axes, project
 from .geometry import similarity as similarity_v2
@@ -40,6 +42,10 @@ class EmbedItem(BaseModel):
         if bool(self.url) == bool(self.path):
             raise ValueError("give exactly one of url, path")
         return self
+
+
+class ActivityIn(BaseModel, extra="forbid"):
+    ttl_s: int = Field(default=45, strict=True, ge=1, le=120)
 
 
 class EmbedIn(BaseModel):
@@ -269,45 +275,58 @@ def create_app(settings: Settings | None = None, factory: Callable[[Settings], M
         app.state.store, app.state.engine, app.state.worker, app.state.index = store, engine, worker, Index()
         app.state.geometry = Geometry()
         task = None if settings.disable_worker else asyncio.create_task(worker.run())
+        reaper = asyncio.create_task(engine.reap_idle()) if settings.idle_unload_s > 0 else None
         app.state.worker_task = task
         try:
             yield
         finally:
-            if task:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+            for job in (task, reaper):
+                if job:
+                    job.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await job
+            await engine.shutdown()
             await client.aclose()
-            if engine.model:
-                engine.model.close()
             app.state.geometry.clear()
             store.close()
 
     app = FastAPI(title="HomeMusic embedder", lifespan=lifespan)
 
-    def auth(authorization: Annotated[str | None, Header()] = None) -> None:
+    # Keep interactive requests in the event loop through admission to the model
+    # queue. A detour through the thread pool can let the next batch overtake them.
+    async def auth(authorization: Annotated[str | None, Header()] = None) -> None:
         if settings.token and not hmac.compare_digest(authorization or "", f"Bearer {settings.token}"):
             raise HTTPException(401, "bad token")
 
-    def state():
+    async def state():
         return app.state
+
+    app.include_router(contrast_router, dependencies=[Depends(auth)])
+
+    @app.post("/activity", dependencies=[Depends(auth)])
+    async def activity(body: ActivityIn, st=Depends(state)):
+        engine: Engine = st.engine
+        engine.heartbeat(body.ttl_s)
+        return {"playback_active": True, "remaining_s": math.ceil(engine.playback_remaining())}
 
     @app.get("/healthz")
     async def healthz(st=Depends(state)):
         e: Engine = st.engine
         w: Worker = st.worker
-        worker_health = w.health()
+        resources = e.resources()
+        worker_health = w.health(paused=resources["background_paused"])
         task = st.worker_task
         worker_health["status"] = "disabled" if task is None else "stopped" if task.done() else "running"
         return {
             "status": "degraded" if worker_health["stalled"] or worker_health["status"] == "stopped" else "ok",
             "model": e.name,
-            # idle — not in memory (loaded on the next job), loading, ready, error
+            # idle only after the model process has actually exited and been reaped.
             "state": e.state,
             "loaded": e.model is not None,
             "device": e.model.device if e.model else None,
             "dim": e.model.dim if e.model else None,
             "error": e.error,
+            "resources": resources,
             "queue": st.store.counts(),
             "worker": worker_health,
             "songs_per_s": round(w.stats.last_rate, 2) if w.stats.last_rate else None,

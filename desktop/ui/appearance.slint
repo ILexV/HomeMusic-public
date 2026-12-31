@@ -102,6 +102,16 @@ export component AppearancePanel inherits Rectangle {
                     selected(value) => { root.look.preset = self.current-index; }
                 }
             }
+            HorizontalLayout {
+                spacing: 12px;
+                Caption { text: "Плотность интерфейса"; }
+                ComboBox {
+                    accessible-label: "Плотность интерфейса";
+                    model: ["Компактная", "Обычная", "Просторная"];
+                    current-index: root.look.density;
+                    selected(value) => { root.look.density = self.current-index; }
+                }
+            }
             if Theme.glass : Adjustment {
                 label: "Непрозрачность окна"; minimum: 45; amount: root.look.opacity;
                 adjust(value) => { root.look.opacity = value; }

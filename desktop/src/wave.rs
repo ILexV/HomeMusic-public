@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 
 use libmpv2::{events::Event, mpv_end_file_reason, Mpv};
@@ -16,7 +16,7 @@ const BARS: usize = 4096;
 const CHUNK: usize = 1024;
 const CACHE_SIZE: usize = 128;
 const WAVE_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
-const WAVES_PER_BUCKET: usize = 32; // 32 MiB of envelopes at most.
+const WAVES_PER_BUCKET: usize = 25; // 32 MiB including one spectral byte per bar.
 const ANALYSIS_TIMEOUT: Duration = Duration::from_secs(180);
 // Bound scratch disk usage. Never present a prefix as the complete track.
 const MAX_DOWNLOAD: u64 = 1024 * 1024 * 1024;
@@ -24,8 +24,71 @@ const MAX_DOWNLOAD: u64 = 1024 * 1024 * 1024;
 pub enum Update {
     Cleared,
     Loading,
-    Ready(Arc<Vec<f32>>),
+    Ready(Arc<Envelope>),
     Unavailable,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct Envelope {
+    pub levels: Vec<f32>,
+    pub color: Vec<u8>,
+}
+
+pub(crate) struct Decoded {
+    wave: Option<Arc<Envelope>>,
+    pub measurement: Option<Arc<crate::player::analysis::Measurement>>,
+}
+
+// WaveHub and the loudness worker live in the same account and share the decode,
+// not the lifetime of a request. A cancelled producer wakes any still-live waiter.
+#[derive(Default)]
+pub(crate) struct Decoder {
+    state: Mutex<Work>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Work {
+    running: Vec<Arc<Key>>,
+    recent: VecDeque<(Arc<Key>, Arc<Decoded>)>,
+}
+
+impl Decoder {
+    pub(crate) fn get(&self, target: &str, cookie: &str, selected: Option<&str>,
+                      active: impl Fn() -> bool) -> Option<Arc<Decoded>> {
+        let key = if !remote(target) {
+            Key::File(target.into(), file_stamp(target), None)
+        } else if cookie.is_empty() {
+            let url = url::Url::parse(target).ok()?;
+            match url.query_pairs().find(|(k, _)| k == "id") {
+                Some((_, id)) if url.path().ends_with("/rest/stream.view") => Key::Library(id.into_owned()),
+                _ => return analyze(target, cookie, active).map(Arc::new),
+            }
+        } else {
+            Key::Remote(target.into(), selected.map(str::to_owned))
+        };
+        let mut work = self.state.lock().unwrap();
+        loop {
+            if !active() { return None; }
+            if let Some((_, result)) = work.recent.iter().find(|(k, _)| **k == key) {
+                return Some(result.clone());
+            }
+            if !work.running.iter().any(|k| **k == key) { break; }
+            work = self.changed.wait_timeout(work, Duration::from_millis(50)).unwrap().0;
+        }
+        let key = Arc::new(key);
+        work.running.push(key.clone());
+        drop(work);
+        let result = analyze(target, cookie, active).map(Arc::new);
+        let mut work = self.state.lock().unwrap();
+        work.running.retain(|k| !Arc::ptr_eq(k, &key));
+        if let Some(data) = &result {
+            if work.recent.len() == 8 { work.recent.pop_front(); }
+            work.recent.push_back((key, data.clone()));
+        }
+        self.changed.notify_all();
+        result
+    }
 }
 
 // Navidrome signs each new URL; Hub URLs include the full/preview policy but
@@ -99,7 +162,7 @@ struct State {
     current: Option<Job>,
     next: Option<Job>,
     workers: usize,
-    cache: VecDeque<(Key, Arc<Vec<f32>>)>,
+    cache: VecDeque<(Key, Arc<Envelope>)>,
     pending: Option<Update>,
 }
 
@@ -107,11 +170,17 @@ struct State {
 pub struct WaveHub {
     state: Mutex<State>,
     cache: Cache,
+    decoder: Arc<Decoder>,
 }
 
 impl WaveHub {
-    pub fn with_cache(cache: Cache) -> Arc<Self> {
-        Arc::new(Self { state: Mutex::default(), cache })
+    pub fn new(cache: Cache, decoder: Arc<Decoder>) -> Arc<Self> {
+        Arc::new(Self { state: Mutex::default(), cache, decoder })
+    }
+
+    #[cfg(test)]
+    fn with_cache(cache: Cache) -> Arc<Self> {
+        Self::new(cache, Arc::default())
     }
 
     #[cfg(test)]
@@ -161,12 +230,13 @@ impl WaveHub {
         let Some((target, cookie)) = job.input.take() else { return; };
         let entry = job.key.disk_entry(&self.cache, !cookie.is_empty());
         let stamp = match &job.key { Key::File(_, stamp, _) => *stamp, _ => None };
+        let selected = match &job.key { Key::Remote(_, selected) => selected.clone(), _ => None };
         let lifetime = Arc::downgrade(&job.lifetime);
         state.workers += 1;
         let hub = self.clone();
         std::thread::spawn(move || {
             let active = || lifetime.strong_count() != 0;
-            let result = load_or_analyze(entry, stamp, &target, &cookie, active).map(Arc::new);
+            let result = load_or_analyze(&hub.decoder, entry, stamp, &target, &cookie, selected.as_deref(), active);
             let mut state = hub.state.lock().unwrap();
             state.workers -= 1;
             if active() {
@@ -190,35 +260,37 @@ impl WaveHub {
     }
 }
 
-fn read_wave(entry: &Entry) -> Option<Vec<f32>> {
-    let bytes = entry.read(BARS * 4, WAVE_AGE)?;
-    if bytes.len() != BARS * 4 { return None; }
-    let mut peaks = Vec::with_capacity(BARS);
-    for chunk in bytes.chunks_exact(4) {
+fn read_wave(entry: &Entry) -> Option<Envelope> {
+    let bytes = entry.read(BARS * 5, WAVE_AGE)?;
+    if bytes.len() != BARS * 5 { return None; }
+    let (rms, color) = bytes.split_at(BARS * 4);
+    let mut levels = Vec::with_capacity(BARS);
+    for chunk in rms.chunks_exact(4) {
         let peak = f32::from_le_bytes(chunk.try_into().ok()?);
         if !(0.0..=1.0).contains(&peak) { return None; }
-        peaks.push(peak);
+        levels.push(peak);
     }
-    peaks.contains(&1.0).then_some(peaks)
+    levels.contains(&1.0).then(|| Envelope { levels, color: color.into() })
 }
 
 fn load_or_analyze(
-    entry: Option<Entry>, stamp: Option<(u64, SystemTime)>, target: &str, cookie: &str,
-    active: impl Fn() -> bool,
-) -> Option<Vec<f32>> {
-    let Some(entry) = entry else { return analyze(target, cookie, active); };
+    decoder: &Decoder, entry: Option<Entry>, stamp: Option<(u64, SystemTime)>, target: &str, cookie: &str,
+    selected: Option<&str>, active: impl Fn() -> bool,
+) -> Option<Arc<Envelope>> {
     if !active() { return None; }
     let unchanged = || stamp.is_none() || file_stamp(target) == stamp;
-    if let Some(peaks) = read_wave(&entry) {
-        return unchanged().then_some(peaks);
+    if let Some(peaks) = entry.as_ref().and_then(read_wave) {
+        return unchanged().then(|| Arc::new(peaks));
     }
-    let peaks = analyze(target, cookie, &active)?;
+    let peaks = decoder.get(target, cookie, selected, &active)?.wave.clone()?;
     if !active() || !unchanged() { return None; }
-    let mut bytes = [0; BARS * 4];
-    for (out, peak) in bytes.chunks_exact_mut(4).zip(&peaks) {
-        out.copy_from_slice(&peak.to_le_bytes());
+    if let Some(entry) = entry {
+        let mut bytes = [0; BARS * 4];
+        for (out, peak) in bytes.chunks_exact_mut(4).zip(&peaks.levels) {
+            out.copy_from_slice(&peak.to_le_bytes());
+        }
+        let _ = entry.write(&[&bytes, &peaks.color], WAVES_PER_BUCKET);
     }
-    let _ = entry.write(&[&bytes], WAVES_PER_BUCKET);
     Some(peaks)
 }
 
@@ -226,7 +298,7 @@ fn remote(target: &str) -> bool {
     target.starts_with("http://") || target.starts_with("https://")
 }
 
-fn analyze(target: &str, cookie: &str, current: impl Fn() -> bool) -> Option<Vec<f32>> {
+fn analyze(target: &str, cookie: &str, current: impl Fn() -> bool) -> Option<Decoded> {
     let deadline = std::time::Instant::now() + ANALYSIS_TIMEOUT;
     let active = || current() && std::time::Instant::now() < deadline;
     if !active() { return None; }
@@ -284,13 +356,18 @@ fn av_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn analyze_file(path: &Path, active: impl Fn() -> bool) -> Option<Vec<f32>> {
+fn analyze_file(path: &Path, active: impl Fn() -> bool) -> Option<Decoded> {
     if !path.is_file() || !active() { return None; }
-    let levels = NamedTempFile::new().ok()?.into_temp_path();
-    let file = av_quote(&av_quote(levels.to_str()?));
+    let temp = || NamedTempFile::new().ok().map(|f| f.into_temp_path());
+    let (levels, low, high, blocks) = (temp()?, temp()?, temp()?, temp()?);
+    let quoted = |file: &Path| Some(av_quote(&av_quote(file.to_str()?)));
+    let rms = |file: &Path| Some(format!(
+        "astats=length=0:metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level,ametadata=mode=print:key=lavfi.astats.Overall.RMS_level:file={}", quoted(file)?));
+    // The side branches measure actual bass and treble energy, never the height
+    // of the waveform. The original channels continue to the programme meter.
     let graph = format!(
-        "asetnsamples=n={CHUNK}:p=0,astats=length=0:metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level,ametadata=mode=print:key=lavfi.astats.Overall.RMS_level:file={file}"
-    );
+        "asetnsamples=n={CHUNK}:p=0,asplit=3[l][h][main];[l]lowpass=f=220,{},anullsink;[h]highpass=f=3000,{},anullsink;[main]{},ametadata=mode=delete,ebur128=metadata=1:peak=true,astats=length=0:metadata=1:reset=1:measure_overall=Peak_level:measure_perchannel=none,ametadata=mode=print:file={}",
+        rms(&low)?, rms(&high)?, rms(&levels)?, quoted(&blocks)?);
     // Pass the graph verbatim through mpv's filter-option parser.
     let filter = format!("lavfi=graph=%{}%{graph}:o=[threads=1]", graph.len());
     let mpv = Mpv::with_initializer(|init| {
@@ -307,23 +384,54 @@ fn analyze_file(path: &Path, active: impl Fn() -> bool) -> Option<Vec<f32>> {
         Ok(())
     }).ok()?;
     mpv.command("loadfile", &[path.to_str()?, "replace"]).ok()?;
+    let mut duration = None;
     loop {
         if !active() { return None; }
         match mpv.wait_event(0.025) {
+            Some(Ok(Event::FileLoaded)) => {
+                duration = mpv.get_property::<f64>("duration").ok().filter(|v| (0.4..=7200.).contains(v));
+            }
             Some(Ok(Event::EndFile(mpv_end_file_reason::Eof))) => break,
             Some(Ok(Event::EndFile(_) | Event::Shutdown | Event::QueueOverflow)) | Some(Err(_)) => return None,
             _ => {}
         }
     }
     drop(mpv); // Flush the last filter frame and release its output file.
-    let mut reader = BufReader::new(std::fs::File::open(&levels).ok()?);
+    let measurement = duration.and_then(|seconds| {
+        let file = std::fs::File::open(&blocks).ok()?;
+        crate::player::analysis::parse_blocks(BufReader::new(file), seconds).map(Arc::new)
+    });
+    let all = read_levels(&levels, &active)?;
+    let levels = peaks_from_samples(&all, BARS);
+    let wave = if levels.is_empty() { None } else {
+        let bass = read_levels(&low, &active)?;
+        let treble = read_levels(&high, &active)?;
+        let color = spectrum(&all, &bass, &treble, BARS)?;
+        Some(Arc::new(Envelope { levels, color }))
+    };
+    (wave.is_some() || measurement.is_some()).then_some(Decoded { wave, measurement })
+}
+
+fn spectrum(all: &[f32], low: &[f32], high: &[f32], bars: usize) -> Option<Vec<u8>> {
+    let n = all.len();
+    if n == 0 || low.len() != n || high.len() != n { return None; }
+    Some((0..bars).map(|i| {
+        let start = i * n / bars;
+        let end = ((i + 1) * n / bars).max(start + 1);
+        let energy = |slice: &[f32]| slice[start..end].iter().map(|v| v * v).sum::<f32>();
+        let balance = (energy(high) - energy(low)) / energy(all).max(1e-10);
+        (128. + 127. * balance.clamp(-1., 1.)).round() as u8
+    }).collect())
+}
+
+fn read_levels(path: &Path, active: impl Fn() -> bool) -> Option<Vec<f32>> {
+    let mut reader = BufReader::new(std::fs::File::open(path).ok()?);
     let mut line = String::new();
     let mut rms = Vec::new();
     while active() {
         line.clear();
         if reader.read_line(&mut line).ok()? == 0 {
-            let peaks = peaks_from_samples(&rms, BARS);
-            return (!peaks.is_empty()).then_some(peaks);
+            return Some(rms);
         }
         if let Some(db) = line.strip_prefix("lavfi.astats.Overall.RMS_level=") {
             let amplitude = 10f32.powf(db.trim_end().parse::<f32>().ok()? / 20.0);
@@ -365,7 +473,7 @@ mod tests {
     fn peaks_from_bytes(bytes: Vec<u8>) -> Option<Vec<f32>> {
         let mut media = NamedTempFile::new().unwrap();
         media.write_all(&bytes).unwrap();
-        analyze(media.path().to_str().unwrap(), "", || true)
+        Some(Arc::try_unwrap(analyze(media.path().to_str().unwrap(), "", || true)?.wave?).ok()?.levels)
     }
 
     fn local(path: &str) -> Source {
@@ -392,7 +500,7 @@ mod tests {
         wait_for_analysis(&waves);
         assert!(waves.poll().is_none(), "preparation replaced the playing track");
         let Update::Ready(peaks) = waves.load(Some(local(path))) else { panic!("Opus not ready on selection") };
-        assert_eq!(peaks.len(), BARS);
+        assert_eq!(peaks.levels.len(), BARS);
         ui.set_track_title("Проверка шкалы".into());
         ui.set_track_artist("Исполнитель".into());
         let seek = Rc::new(std::cell::Cell::new(0.0));
@@ -544,8 +652,8 @@ mod tests {
         media.write_all(b"free").unwrap();
         media.seek(SeekFrom::Current(i64::from(padding - 8))).unwrap();
         media.write_all(&bytes[table..]).unwrap();
-        let peaks = analyze(media.path().to_str().unwrap(), "", || true).expect("complete M4A");
-        assert_eq!(peaks.len(), BARS);
+        let decoded = analyze(media.path().to_str().unwrap(), "", || true).expect("complete M4A");
+        assert_eq!(decoded.wave.unwrap().levels.len(), BARS);
     }
 
     #[test]
@@ -561,6 +669,24 @@ mod tests {
         let loud: f32 = peaks[..BARS / 2].iter().sum();
         let quiet: f32 = peaks[BARS / 2..].iter().sum();
         assert!(loud > quiet * 2.0, "loud {loud} quiet {quiet}");
+    }
+
+    #[test]
+    fn bass_and_treble_have_distinct_accents_and_share_the_programme_measurement() {
+        let mut media = NamedTempFile::new().unwrap();
+        let samples = (0..96_000).map(|i| {
+            let frequency = if i < 48_000 { 85. } else { 8_000. };
+            (12_000. * (std::f64::consts::TAU * frequency * i as f64 / 48_000.).sin()) as i16
+        }).collect::<Vec<_>>();
+        media.write_all(&wav_pcm16(&samples, 48_000)).unwrap();
+        let path = media.path().to_str().unwrap();
+        let decoder = Decoder::default();
+        let decoded = decoder.get(path, "", None, || true).unwrap();
+        let envelope = decoded.wave.as_ref().unwrap();
+        assert!(envelope.color[BARS / 4] < 60 && envelope.color[3 * BARS / 4] > 200);
+        assert!(decoded.measurement.is_some());
+        let second = decoder.get(path, "", None, || true).unwrap();
+        assert!(Arc::ptr_eq(&decoded, &second));
     }
 
     #[test]
@@ -665,7 +791,7 @@ mod tests {
         resume.send(()).unwrap();
         wait_for_analysis(&waves);
         let Some(Update::Ready(envelope)) = waves.poll() else { panic!("lost prepared download") };
-        assert!(envelope[0] > envelope[envelope.len() - 1] * 2.0);
+        assert!(envelope.levels[0] > envelope.levels[BARS - 1] * 2.0);
         assert_eq!(server.join().unwrap(), 0, "analysis counted as playback");
         assert!(matches!(waves.load(Some(source(None))), Update::Ready(_)));
         drop(waves);
@@ -719,7 +845,7 @@ mod tests {
         let Some(Update::Ready(first)) = waves.poll() else { panic!("lost current wave") };
         let Update::Ready(second) = waves.load(Some(local(next))) else { panic!("not prepared") };
         assert!(first != second, "successor was published as the current track");
-        assert!(second[0] < second[BARS - 1] * 0.1);
+        assert!(second.levels[0] < second.levels[BARS - 1] * 0.1);
         assert!(waves.poll().is_none());
         let Update::Ready(replay) = waves.load(Some(local(path))) else { panic!("replay not cached") };
         assert_eq!(first, replay);
@@ -782,16 +908,17 @@ mod tests {
         std::fs::write(&path, wav_pcm16(&samples, 48_000)).unwrap();
         let entry = local(target).key.disk_entry(&open(), false).unwrap();
         let mut invalid = 1.0f32.to_le_bytes().repeat(BARS);
+        invalid.resize(BARS * 5, 128);
         invalid[..4].copy_from_slice(&f32::NAN.to_le_bytes());
         entry.write(&[&invalid], WAVES_PER_BUCKET).unwrap();
         let first = load();
-        assert!(first[0] > 2.0 * first[BARS - 1]);
+        assert!(first.levels[0] > 2.0 * first.levels[BARS - 1]);
         samples.reverse();
         std::fs::write(&path, wav_pcm16(&samples, 48_000)).unwrap();
         std::fs::File::options().write(true).open(&path).unwrap()
             .set_modified(SystemTime::now() - Duration::from_secs(60)).unwrap();
         let second = load();
-        assert!(second[BARS - 1] > 2.0 * second[0]);
+        assert!(second.levels[BARS - 1] > 2.0 * second.levels[0]);
     }
 
     fn wav_pcm16(samples: &[i16], rate: u32) -> Vec<u8> {

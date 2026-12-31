@@ -6,6 +6,33 @@ mod linux;
 #[cfg(windows)]
 mod wasapi;
 
+// mpv's audio-out-params describes the AO buffer. WASAPI may repack an s32
+// buffer to PCM24, so keep the actual WAVEFORMAT reported by that same client.
+// Never infer the active format from a default device or its shared mix format.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WasapiFormat {
+    pub exclusive: bool,
+    pub rate: u32,
+    pub bits: u8,
+    pub valid: u8,
+}
+
+#[cfg(any(windows, test))]
+impl WasapiFormat {
+    pub fn parse(line: &str) -> Option<Self> {
+        let (_, wave) = line.trim().strip_prefix("Accepted as ")?.split_once(" -> ")?;
+        let (wave, mode) = wave.rsplit_once("hz ")?;
+        let exclusive = match mode { "(exclusive)" => true, "(shared)" => false, _ => return None };
+        let (wave, rate) = wave.rsplit_once(" bits) @ ")?;
+        let (_, depth) = wave.rsplit_once('(')?;
+        let (bits, valid) = depth.split_once('/')?;
+        let (bits, valid, rate) = (bits.parse().ok()?, valid.parse().ok()?, rate.parse().ok()?);
+        if rate == 0 || valid == 0 || valid > bits { return None; }
+        Some(Self { exclusive, rate, bits, valid })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Output {
     pub id: String,
@@ -65,6 +92,17 @@ fn endpoint_kind(name: &str, form: Option<u32>) -> Option<Kind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wasapi_only_reports_accepted_wire_format_not_probes_or_buffer_width() {
+        let accepted = "Accepted as stereo s32 @ 96000hz -> stereo s32 (32/24 bits) @ 96000hz (exclusive)\n";
+        assert_eq!(WasapiFormat::parse(accepted), Some(WasapiFormat {
+            exclusive: true, rate: 96_000, bits: 32, valid: 24,
+        }));
+        assert!(!WasapiFormat::parse(&accepted.replace("exclusive", "shared")).unwrap().exclusive);
+        assert!(WasapiFormat::parse(&accepted.replace("32/24", "24/32")).is_none());
+        assert!(WasapiFormat::parse("Trying stereo s32 (32/24 bits) @ 96000hz (exclusive) -> ok").is_none());
+    }
 
     #[test]
     fn endpoint_form_factor_supplements_localized_and_generic_driver_names() {

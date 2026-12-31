@@ -9,12 +9,23 @@ import { WaveSteering, WaveSteeringPanel } from "wave-steering.slint";
 export { WaveSteering }
 export { HomeActions, HomeChoice } from "types.slint";
 export { VolumeWheel } from "theme.slint";
+export { SignalWave } from "theme.slint";
+export { Moments, MomentRow } from "moments.slint";
+export { ListeningPrivacy } from "privacy.slint";
+export { OfflineAuto, OfflinePlaylist } from "offline.slint";
+export { ResourceMonitor, ResourceSeries } from "resources.slint";
+export { MusicDna, DnaRow } from "dna.slint";
+export { MusicJourney, JourneySong, JourneyStep } from "journey.slint";
+export { QuickDiscover, DiscoverAction, DiscoverRow } from "discover.slint";
+export { MusicMemories, MemoryPeriod, MemoryEntry, MemoryList } from "memories.slint";
+export { RecoLab, RecoLabTrend, RecoLabGroup, RecoLabReturn } from "reco-lab.slint";
+export { Hifi, HifiBand } from "hifi.slint";
 export { StudioWindow, QuickRow } from "studio.slint";
 export { ListeningStats, StatDay, StatPoint, StatRow } from "statistics.slint";
 export { MusicDirector, DirectorRow } from "director.slint";
 export { LibraryCare, CareFinding } from "library-care.slint";
 export { AudioModes } from "audio.slint";
-import { ArtFade, Equalizer, ModeSwitch, NowPlayingArt, StereoLevels, Theme, TitleButton, VisualizationMode } from "theme.slint";
+import { AmbientLight, Equalizer, ModeSwitch, NowPlayingArt, StereoLevels, Theme, TitleButton, VisualizationMode } from "theme.slint";
 export { VisualizationMode, Theme }
 export { NowPlayingAudio } from "theme.slint";
 export { Appearance, VisualStyle } from "theme.slint";
@@ -65,6 +76,7 @@ export component AppWindow inherits Window {
     default-font-size: 14px;
     no-frame: true;
     in property <bool> settings-focused;
+    in property <bool> private-listening;
     out property <bool> compact: root.mode == Mode.mini || root.mode == Mode.ultra;
     in property <bool> tucked;
     in property <bool> ultra-hover;
@@ -421,12 +433,10 @@ export component AppWindow inherits Window {
             border-width: 1px;
             border-color: Theme.orange.with-alpha(62%);
 
-            ArtFade {
+            AmbientLight {
                 x: 1px; y: 1px;
                 width: parent.width - 2px; height: parent.height - 2px;
-                source: Theme.adaptive && Theme.look.preset != 1 && Theme.look.blur > 0 ? root.backdrop : self.blank;
-                private property <image> blank;
-                opacity: Theme.glass ? (root.compact ? 0.20 : 0.13) : 0.07;
+                source: root.backdrop; compact: root.compact;
             }
             Rectangle {
                 x: 1px; y: 1px;
@@ -434,6 +444,7 @@ export component AppWindow inherits Window {
                 background: @linear-gradient(125deg, transparent, Theme.bg.with-alpha(52%));
             }
             if root.mode == Mode.ultra && !root.tucked : Ultra {
+                wave: root.wave;
                 hovered: root.ultra-hover;
                 keyboard-action: root.ultra-action;
                 cover: root.cover; track-title: root.track-title; artist: root.track-artist;
@@ -528,6 +539,12 @@ export component AppWindow inherits Window {
                                     }
                                 }
                                 TitleButton { glyph: "×"; tip: "Скрыть уведомление"; clicked => { root.release-notice-action(false); } }
+                            }
+                            if root.private-listening : TitleButton {
+                                glyph: "P"; tip: "Приватное прослушивание · Настройки приватности";
+                                accessible-role: button; accessible-label: self.tip;
+                                accessible-action-default => { root.open-studio(6); }
+                                clicked => { root.open-studio(6); }
                             }
                             if WaveSteering.active : TitleButton {
                                 glyph: "≈"; tip: "Управление волной (F6)";

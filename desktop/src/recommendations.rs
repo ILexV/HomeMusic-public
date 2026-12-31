@@ -476,6 +476,7 @@ impl State {
                     Err(error) => {
                         let mut wave = self.ctx.hub.wave.borrow_mut();
                         played.append(&mut wave.pending);
+                        crate::listening_events::trim_feedback(&mut played);
                         wave.pending = played;
                         if steering.is_some() { self.steering_error(&error); }
                         if !self.mood.borrow().waiting() { self.status(&error); }

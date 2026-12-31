@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import cached_property
 from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -30,7 +31,7 @@ from app.matching.normalize import fingerprint, normalize_artist
 from app.mixes.embedder import song_key
 from app.mixes.taste_snapshot import PLAYBACK_KINDS, TasteEvent, load_dislikes, playback_attempts
 from app.models import DownloadItem, MixSettings, Track, User, utcnow
-from app.plays import Ids, user_events
+from app.plays import Ids, behavior_enabled, user_events
 
 if TYPE_CHECKING:
     from app.favorites import State
@@ -235,9 +236,10 @@ async def build_profile(s: AsyncSession, user: User, now: datetime | None = None
                         starred: list[dict[str, Any]] | None = None, *, model: str = "v1",
                         timezone: str | None = None) -> Profile:
     """v1 scoring with permanent, deduplicated favorite state. `starred` is an optional successful snapshot."""
+    from app.config import get_settings
+
     now = now or utcnow()
     if model == "v2":
-        from app.config import get_settings
         from app.mixes.taste_math import calculate_profile
         from app.mixes.taste_snapshot import load_snapshot
 
@@ -249,7 +251,7 @@ async def build_profile(s: AsyncSession, user: User, now: datetime | None = None
     b = _Builder(s, p)
     from app.favorites import AliasIndex, reconcile, snapshot
     from app.insights.launches import test_traffic
-    from app.mixes.taste_math import _heard
+    from app.mixes.taste_math import _heard, behavior_weights
 
     # An explicitly supplied successful snapshot is useful for isolated callers/tests.
     # Ordinary profile reads use the local ledger and never reinterpret network errors as unstars.
@@ -258,14 +260,23 @@ async def build_profile(s: AsyncSession, user: User, now: datetime | None = None
     favorites = p.favorite_states = await snapshot(s, user.id, now, available_only=True)
     late_skips: list[tuple[TasteTrack, float, float]] = []  # skips after 30 s without the length in the event
 
-    history = await user_events(s, user.id, HISTORY_DAYS, kinds=(*PLAYBACK_KINDS, "dislike"), now=now)
+    behavior = await behavior_enabled(s, user.id)
+    kinds = (*PLAYBACK_KINDS, "dislike", "playlist_add") if behavior else (*PLAYBACK_KINDS, "dislike")
+    history = await user_events(s, user.id, HISTORY_DAYS, kinds=kinds, now=now)
     dislikes = await load_dislikes(s, user.id, now, history)
     events = [TasteEvent.from_row(e) for e in history if e.kind != "dislike" and e.received_at <= now
               and not test_traffic(e.client) and (e.target_data or {}).get("provenance") != "import"]
     del history
     await b.ids.prime([(e.ref, e.nd_song_id) for e in events] +
                       [(x.ref, x.nd_id) for x in favorites.values() if x.target_type == "track"])
-    for attempt in playback_attempts(events, AliasIndex(events).key):
+    if behavior:
+        for e in events:
+            if e.kind == "playlist_add":
+                await b.track(e.ref, e.nd_song_id)
+    else:
+        events = [e.without_cues() for e in events]
+    attempts = playback_attempts(events, AliasIndex(events).key)
+    for attempt in attempts:
         # A failed/interrupted attempt or bare start is not a v1 outcome.
         if not (e := attempt.outcome):
             continue
@@ -332,6 +343,10 @@ async def build_profile(s: AsyncSession, user: User, now: datetime | None = None
     await _names(s, p, b)
     for t, pos, d in late_skips:  # the length of the library file or the catalog track
         t.score += skip_weight(pos, t.duration_s) * d
+    if behavior:
+        zone = ZoneInfo(timezone or get_settings().timezone)
+        for t, amount in behavior_weights(p, attempts, events, zone):
+            t.score += amount
     for t in p.tracks.values():
         if not t.artist:
             continue

@@ -33,6 +33,17 @@ class User(Base):
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
+class ListenerOption(Base):
+    """One independently replaceable preference or bounded summary per listener and feature."""
+
+    __tablename__ = "listener_options"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    key: Mapped[str] = mapped_column(String(32), primary_key=True)
+    value: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
 class SearchHistory(Base):
     """The account's recent queries, shared by browsers and the embedded app."""
 

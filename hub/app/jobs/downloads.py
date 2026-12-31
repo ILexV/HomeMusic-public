@@ -841,6 +841,7 @@ async def playlist_adds_loop() -> None:
 async def process_playlist_adds(s: AsyncSession) -> None:
     """Wait for active downloads, pass manual review, and insert a reviewed song back into its requested place."""
     from app.auth import user_navidrome
+    from app.plays import playlist_additions
 
     # Serialize readers through the transaction commit, including concurrent scan/download completions.
     # An asyncio lock released here would let the next caller see uncommitted additions and add them twice.
@@ -874,12 +875,16 @@ async def process_playlist_adds(s: AsyncSession) -> None:
             user = await s.get(User, user_id)
             if user is None:
                 continue
+            eligible = {add.id for add, item, _ in entries if item.user_id == user_id and
+                        not (item.query_json or {}).get("no_playlist_cue")}
             nd = user_navidrome(user)
             try:
                 if any(add.applied_song_id for add, _ in ready):
                     current = [e["id"] for e in (await nd.get_playlist(playlist_id)).get("entry", [])]
                     songs = insert_playlist_songs(current, [(a.applied_song_id, song) for a, song in ready])
                     await nd.replace_playlist_songs(playlist_id, songs)
+                    for add, song in new:
+                        add.applied_song_id = song
                 else:
                     for k in range(0, len(new), 300):
                         await nd.update_playlist(playlist_id, add=[song for _, song in new[k:k + 300]])
@@ -889,11 +894,13 @@ async def process_playlist_adds(s: AsyncSession) -> None:
                         await s.flush()
             except Exception as e:
                 log.warning("playlist %s add failed: %r", playlist_id, e)
-                continue
             finally:
                 await nd.aclose()
-            for add, song in new:
-                add.applied_song_id = song
+            # Earlier chunks may already have succeeded when the next one fails.
+            await playlist_additions(s, user_id, (song for add, song in new if add.id in eligible
+                                                  and add.applied_song_id))
+            if any(not add.applied_song_id for add, _ in new):
+                continue
         blocked = False
         for add, item, _ in entries:
             if item.status in ("failed", "cancelled") or (add.applied_song_id and not blocked):
@@ -916,8 +923,14 @@ async def create_items(
     start_position: int = 0,
     favorite_events: dict[str, str] | None = None,
 ) -> int:
+    no_playlist_cue = False
+    if batch.target_playlist_id:
+        from app.plays import behavior_enabled
+        no_playlist_cue = batch.origin == "smart-private" or not await behavior_enabled(s, batch.user_id)
     for i, (q, meta, cand) in enumerate(entries):
         query_json: dict[str, Any] = {"query": q.model_dump(), "meta": meta}
+        if no_playlist_cue:
+            query_json["no_playlist_cue"] = True
         if star:
             query_json["star"] = True  # ♥: star the song once it is in Navidrome (`star_liked`)
             if batch.origin == "assistant":

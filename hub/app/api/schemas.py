@@ -574,6 +574,7 @@ class PlaylistPageOut(PlaylistOut):
 
 
 class PlaylistAddIn(BaseModel):
+    private: bool = False
     song_ids: list[str] = []
     library_track_ids: list[int] = []
 
@@ -793,6 +794,15 @@ class ListeningMetadata(BaseModel):
     genre: str | None = Field(default=None, max_length=128)
 
 
+class ListeningCues(BaseModel):
+    """One confirmed gesture per type, never a raw log of volume levels or movements."""
+    model_config = {"extra": "forbid", "strict": True}
+
+    rewind_s: int | None = Field(default=None, ge=0, le=86399)
+    intro_to_s: int | None = Field(default=None, ge=5, le=60)
+    volume_up: bool = False
+
+
 class PlayEventIn(FavoriteTarget):
     """One event of a player. `finish`: the track played to its end, or the user left it after ≥ 90 % of it; `skip`:
     left earlier (next, another track); pause and seeking are no events. `position_s`/`duration_s`: where the player
@@ -808,6 +818,8 @@ class PlayEventIn(FavoriteTarget):
     device_id: str | None = Field(default=None, min_length=1, max_length=64)
     listened_ms: int | None = Field(default=None, ge=0, le=604800000)
     track_metadata: ListeningMetadata | None = None
+    behavior: ListeningCues | None = None
+    no_behavior: bool = Field(default=False, strict=True)
     position_s: float | None = Field(default=None, ge=0, le=86400)
     duration_s: float | None = Field(default=None, ge=0, le=86400)
     context: str | None = Field(default=None, max_length=128)
@@ -833,6 +845,16 @@ class PlayEventIn(FavoriteTarget):
             raise ValueError("listened_ms requires a playback attempt")
         if self.track_metadata is not None and (self.target_type != "track" or self.kind not in playback_kinds):
             raise ValueError("track_metadata requires a playback event")
+        if self.kind in playback_kinds and {"behavior", "no_behavior"}.intersection(self.target_data or {}):
+            raise ValueError("listening cues must use the typed behavior field")
+        if self.behavior is not None:
+            if self.no_behavior or self.kind not in ("finish", "skip") or (self.listened_ms or 0) < 5000:
+                raise ValueError("listening cues require a measured outcome")
+            intro = self.behavior.intro_to_s
+            if intro is not None and ((self.listened_ms or 0) < 15000 or intro > (self.duration_s or 0) / 3):
+                raise ValueError("intro must be followed by listening")
+            if self.behavior.rewind_s is not None and self.behavior.rewind_s >= (self.duration_s or 0):
+                raise ValueError("rewind must land within the track")
         if self.target_type == "album" and self.kind in ("dislike", "undislike"):
             raise ValueError("dislikes support tracks and artists")
         if self.reverts_event_id and (self.kind not in ("like", "unlike") or self.reverts_event_id == self.event_id):
@@ -1112,6 +1134,7 @@ class SmartNextIn(BaseModel):
 
 
 class SmartTrackIn(BaseModel):
+    private: bool = False
     ref: str | None = Field(default=None, max_length=64)
     nd_song_id: str | None = Field(default=None, max_length=64)
 

@@ -1,0 +1,206 @@
+import { Button, LineEdit } from "std-widgets.slint";
+import { Theme, ScrollPort } from "theme.slint";
+
+export struct MemoryEntry {
+    song-id: string, track-ref: string, artist: string, title: string, album: string,
+    seconds: int, detail: string, unavailable: string,
+}
+export struct MemoryPeriod { token: string, title: string, start: string, end: string, detail: string, intensity: float }
+export struct MemoryList { title: string, hint: string, summary: string, playable: int, rows: [MemoryEntry] }
+
+export global MusicMemories {
+    in property <bool> busy;
+    in property <string> status;
+    in property <string> coverage;
+    in property <string> warning;
+    in property <[MemoryList]> cards;
+    in property <[MemoryPeriod]> periods;
+    in property <[MemoryPeriod]> months;
+    in property <MemoryList> selection;
+    in-out property <int> view;
+    in-out property <string> start;
+    in-out property <string> end;
+    in-out property <string> name;
+    in-out property <string> playlist-name;
+    callback refresh();
+    callback choose(int);
+    callback range(string, string, string);
+    callback save-period();
+    callback forget(string);
+    callback play(int);
+    callback save-playlist();
+}
+
+component ArchiveLine inherits Rectangle {
+    in property <MemoryPeriod> item;
+    callback select();
+    height: 51px; horizontal-stretch: 1; min-width: 0px;
+    accessible-role: button; accessible-label: item.title + " · " + item.detail;
+    accessible-enabled: !MusicMemories.busy;
+    accessible-action-default => { if !MusicMemories.busy { root.select(); } }
+    border-radius: 7px; background: mouse.has-hover || key.has-focus ? Theme.raised : transparent;
+    border-width: key.has-focus ? 1px : 0px; border-color: Theme.orange;
+    VerticalLayout {
+        padding-left: 10px; padding-right: 6px; alignment: center; spacing: 3px;
+        Text { text: root.item.title; color: Theme.text; font-size: 14px; font-weight: 600; overflow: elide; }
+        Text { text: root.item.detail; color: Theme.muted; font-size: 12px; overflow: elide; }
+        Rectangle { height: 2px;
+            Rectangle { width: parent.width * root.item.intensity; background: Theme.orange.with-alpha(65%); }
+        }
+    }
+    key := FocusScope {
+        enabled: !MusicMemories.busy;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " { if !e.repeat { root.select(); } return accept; }
+            return reject;
+        }
+    }
+    mouse := TouchArea { enabled: !MusicMemories.busy; mouse-cursor: pointer; clicked => { root.select(); } }
+}
+
+export component MemoriesPanel inherits Rectangle {
+    background: Theme.panel;
+    private property <bool> ready: !MusicMemories.busy && MusicMemories.selection.playable > 0;
+    private property <string> deleting;
+    private property <MemoryList> current: MusicMemories.selection;
+    changed current => { songs.scroll-y = 0px; }
+    init => { if MusicMemories.cards.length == 0 { MusicMemories.refresh(); } }
+    VerticalLayout {
+        padding: 14px; spacing: 9px;
+        HorizontalLayout {
+            spacing: 12px; cross-axis-alignment: center;
+            Text { text: "Мой архив"; color: Theme.text; font-weight: 700; font-size: 20px; }
+            Text { text: MusicMemories.coverage; color: Theme.muted; font-size: 13px; horizontal-stretch: 1; overflow: elide; }
+            Button { text: "Обновить"; enabled: !MusicMemories.busy; clicked => { MusicMemories.refresh(); } }
+        }
+        if MusicMemories.warning != "" : Text {
+            text: MusicMemories.warning; color: Theme.orange; font-size: 12px; wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            for card[i] in MusicMemories.cards : VerticalLayout {
+                horizontal-stretch: 1; spacing: 3px;
+                Button { text: card.title; enabled: !MusicMemories.busy; clicked => { MusicMemories.choose(i); } }
+                Rectangle { height: 2px; background: MusicMemories.view == i ? Theme.orange : Theme.line; }
+            }
+        }
+        HorizontalLayout {
+            spacing: 6px; cross-axis-alignment: center;
+            Text { text: "С"; color: Theme.muted; }
+            LineEdit {
+                width: 116px; enabled: !MusicMemories.busy; placeholder-text: "ДД.ММ.ГГГГ";
+                text <=> MusicMemories.start; accessible-label: "Дата начала, ДД.ММ.ГГГГ";
+            }
+            Text { text: "по"; color: Theme.muted; }
+            LineEdit {
+                width: 116px; enabled: !MusicMemories.busy; placeholder-text: "ДД.ММ.ГГГГ";
+                text <=> MusicMemories.end; accessible-label: "Дата окончания включительно, ДД.ММ.ГГГГ";
+                accepted(text) => { MusicMemories.range(MusicMemories.start, text, ""); }
+            }
+            Button {
+                text: "Собрать"; enabled: !MusicMemories.busy;
+                clicked => { MusicMemories.range(MusicMemories.start, MusicMemories.end, ""); }
+            }
+            LineEdit {
+                horizontal-stretch: 1; min-width: 80px; enabled: !MusicMemories.busy;
+                placeholder-text: "Например, первая квартира"; accessible-label: "Название периода жизни";
+                text <=> MusicMemories.name; accepted(text) => { MusicMemories.save-period(); }
+            }
+            Button {
+                text: "Запомнить период"; enabled: !MusicMemories.busy && MusicMemories.name != "";
+                clicked => { root.deleting = ""; calendar.scroll-y = 0px; MusicMemories.save-period(); }
+            }
+        }
+        if MusicMemories.status != "" || MusicMemories.busy : Text {
+            text: MusicMemories.busy ? "Запрос к Хабу…" : MusicMemories.status;
+            color: Theme.orange; font-size: 13px; wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 10px; vertical-stretch: 1;
+            Rectangle {
+                width: 236px; border-radius: 10px; background: Theme.bg;
+                calendar := ScrollPort {
+                    VerticalLayout {
+                        padding: 10px; spacing: 5px;
+                        Text { text: "Мои периоды"; font-weight: 600; font-size: 15px; color: Theme.text; }
+                        if MusicMemories.periods.length == 0 : Text {
+                            text: "Назовите период, чтобы возвращаться к его песням.";
+                            color: Theme.muted; font-size: 12px; wrap: word-wrap;
+                        }
+                    }
+                    for period in MusicMemories.periods : HorizontalLayout {
+                        spacing: 3px; padding-right: 3px; cross-axis-alignment: center;
+                        ArchiveLine {
+                            item: period; select => { root.deleting = ""; MusicMemories.range(period.start, period.end, period.title); }
+                        }
+                        Button {
+                            text: root.deleting == period.token ? "Удалить?" : "×";
+                            accessible-label: (root.deleting == period.token ? "Подтвердить удаление " : "Убрать период ") + period.title;
+                            enabled: !MusicMemories.busy;
+                            clicked => {
+                                if root.deleting == period.token { root.deleting = ""; MusicMemories.forget(period.token); }
+                                else { root.deleting = period.token; }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        padding: 10px; spacing: 4px;
+                        Text { text: "По месяцам"; font-weight: 600; font-size: 15px; color: Theme.text; }
+                        if MusicMemories.months.length == 0 : Text {
+                            text: "Пока нет прослушиваний"; font-size: 12px; color: Theme.muted;
+                        }
+                    }
+                    for month in MusicMemories.months : ArchiveLine {
+                        item: month; select => { root.deleting = ""; MusicMemories.range(month.start, month.end, month.title); }
+                    }
+                }
+            }
+            Rectangle {
+                min-width: 0px; horizontal-stretch: 1; border-radius: 10px; background: Theme.bg;
+                VerticalLayout {
+                    padding: 11px; spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 8px; cross-axis-alignment: center;
+                        Text { text: root.current.title; color: Theme.text; font-weight: 600; font-size: 16px; horizontal-stretch: 1; overflow: elide; }
+                        Button { text: "Слушать подборку"; enabled: root.ready; clicked => { MusicMemories.play(-1); } }
+                    }
+                    Text { text: root.current.hint; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
+                    Text { text: root.current.summary; color: Theme.orange; font-size: 12px; wrap: word-wrap; }
+                    Rectangle {
+                        vertical-stretch: 1; min-height: 52px;
+                        songs := ScrollPort {
+                            for row[i] in root.current.rows : Rectangle {
+                                height: 53px; border-radius: 6px; background: mod(i, 2) == 0 ? Theme.panel : transparent;
+                                HorizontalLayout {
+                                    spacing: 8px; padding-left: 9px; padding-right: 5px; cross-axis-alignment: center;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1; min-width: 0px; alignment: center; spacing: 4px;
+                                        Text { text: row.artist == "" ? row.title : row.artist + " — " + row.title; color: Theme.text; font-size: 14px; font-weight: 600; overflow: elide; }
+                                        Text { text: row.detail; color: Theme.muted; font-size: 12px; overflow: elide; }
+                                    }
+                                    if row.song-id != "" : Button {
+                                        text: "Играть"; accessible-label: "Слушать с трека " + row.artist + " — " + row.title;
+                                        enabled: root.ready; clicked => { MusicMemories.play(i); }
+                                    }
+                                    if row.song-id == "" : Text { text: row.unavailable; font-size: 12px; color: Theme.dim; }
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        LineEdit {
+                            text <=> MusicMemories.playlist-name; placeholder-text: "Название плейлиста";
+                            accessible-label: "Название нового плейлиста в Navidrome";
+                            enabled: root.ready; min-width: 80px; horizontal-stretch: 1;
+                        }
+                        Button {
+                            text: "Создать плейлист"; enabled: root.ready && MusicMemories.playlist-name != "";
+                            clicked => { MusicMemories.save-playlist(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

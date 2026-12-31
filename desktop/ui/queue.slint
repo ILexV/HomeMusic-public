@@ -1,5 +1,5 @@
 import { TrackList } from "item-menus.slint";
-import { CoverArt, EmptyNote, Glyph, StereoLevels, Theme, TitleButton, TrackActions, VerticalScrollBar, VisualizationMode } from "theme.slint";
+import { CoverArt, EmptyNote, Glyph, LiveMark, PlaybackSignal, Theme, TitleButton, TrackActions, VerticalScrollBar } from "theme.slint";
 import { QueueItem } from "types.slint";
 
 // Independent viewports share the cover cache, not their scroll positions.
@@ -19,6 +19,7 @@ export global CollectionArtwork {
     in property <int> first;
     in property <[ArtworkTile]> tiles;
     callback request(int, int, bool) -> bool;
+    callback request-pins(int, int);
 }
 
 // Observe hover before dispatch to child controls, including the drag gutter outside the Flickable.
@@ -31,12 +32,7 @@ export component QueueView inherits Rectangle {
     // Index in the displayed (possibly filtered) model; -1 disables following.
     in property <int> current-row: -1;
     in property <bool> playing;
-    in property <float> position;
-    in property <float> duration;
-    in property <[float]> wave;
-    in property <VisualizationMode> visualizer-mode;
-    in property <[float]> spectrum-levels;
-    in property <StereoLevels> levels;
+    in property <PlaybackSignal> signal;
     in property <string> current-status;
     in property <bool> quiet-actions;
     private property <length> current-top: root.current-row * root.row-height + flick.content-y;
@@ -56,7 +52,12 @@ export component QueueView inherits Rectangle {
     private property <int> drag-source: -1;
     private property <bool> dragging: false;
     private property <int> target: -1;
-    private property <length> row-height: 40px;
+    private property <length> row-height: 40px + Theme.space;
+    changed row-height => {
+        root.reset-drag();
+        flick.content-y = clamp(flick.content-y, min(0px, flick.height - flick.content-height), 0px);
+        root.reveal-current();
+    }
     private property <int> first: clamp(root.row-at(0px), 0, root.queue.length);
     private property <int> end: QueueArtwork.enabled && flick.height > 0px
         ? clamp(ceil((flick.height - flick.content-y) / root.row-height), root.first, root.queue.length) : root.first;
@@ -64,13 +65,6 @@ export component QueueView inherits Rectangle {
     private property <bool> show-state: QueueArtwork.enabled && root.has-current && !root.current-offscreen &&
         root.drag-source != root.queue[root.current-row].source &&
         !(root.hovered-row == root.current-row && pointer.mouse-x < 24px);
-    private property <bool> use-spectrum: (root.visualizer-mode == VisualizationMode.cover
-        || root.visualizer-mode == VisualizationMode.vinyl || root.visualizer-mode == VisualizationMode.spectrum
-        || root.visualizer-mode == VisualizationMode.circular-spectrum) && root.spectrum-levels.length >= 10;
-    private property <bool> use-stereo: root.visualizer-mode == VisualizationMode.stereo
-        || root.visualizer-mode == VisualizationMode.analog-vu;
-    private property <bool> live-bars: root.playing && root.current-status == "" && Theme.motion > 0 &&
-        (root.use-stereo || root.use-spectrum || (root.duration > 0 && root.wave.length > 0));
     private property <int> hovered-row: pointer.has-hover && pointer.mouse-x >= 0px &&
         pointer.mouse-x < pointer.width - 7px && pointer.mouse-y >= 0px && pointer.mouse-y < pointer.height
         ? root.row-at(pointer.mouse-y) : -1;
@@ -92,22 +86,6 @@ export component QueueView inherits Rectangle {
     }
     pure function show-actions(index: int, source: int) -> bool {
         !root.quiet-actions || root.hovered-row == index || root.row-focused(index) || root.drag-source == source
-    }
-    // Other visualizations already use the audio tap. Use the local RMS envelope
-    // there rather than attaching a second filter to the playing deck.
-    pure function bar-level(bar: int) -> float {
-        if root.use-spectrum {
-            let i = bar * 2;
-            return max(root.spectrum-levels[i], root.spectrum-levels[i + 1],
-                bar == 3 ? max(root.spectrum-levels[8], root.spectrum-levels[9]) : 0);
-        }
-        if root.use-stereo {
-            return bar == 0 ? root.levels.peak-left : bar == 1 ? root.levels.left
-                : bar == 2 ? root.levels.right : root.levels.peak-right;
-        }
-        if root.duration <= 0 || root.wave.length == 0 { return 0; }
-        let bin = floor(root.position / root.duration * root.wave.length);
-        return root.wave[clamp(bin + bar - 2, 0, root.wave.length - 1)];
     }
     function defer-artwork() {
         if artwork.running { artwork.restart(); }
@@ -232,7 +210,7 @@ export component QueueView inherits Rectangle {
                         Tooltip { text: @markdown("\{row.track-status}"); }
                     }
                     TitleButton {
-                        x: parent.width - 76px; y: 9px; width: 24px;
+                        x: parent.width - 76px; y: (parent.height - self.height) / 2; width: 24px;
                         visible: row.actions;
                         border-width: root.row-focused(index) && root.keyboard-action == 1 ? 1px : 0px;
                         border-color: Theme.orange;
@@ -240,7 +218,7 @@ export component QueueView inherits Rectangle {
                         clicked => { root.queue-row-next(item.source); }
                     }
                     TitleButton {
-                        x: parent.width - 52px; y: 9px; width: 24px;
+                        x: parent.width - 52px; y: (parent.height - self.height) / 2; width: 24px;
                         visible: row.actions;
                         border-width: root.row-focused(index) && root.keyboard-action == 2 ? 1px : 0px;
                         border-color: Theme.orange;
@@ -270,7 +248,7 @@ export component QueueView inherits Rectangle {
                 for offset in root.end - root.first : CoverArt {
                     property <int> index: root.first + offset;
                     property <int> slot: self.index - QueueArtwork.first;
-                    x: 9px; y: self.index * root.row-height + 5px;
+                    x: 9px; y: self.index * root.row-height + (root.row-height - self.height) / 2;
                     width: 30px; height: 30px; mark: 16px;
                     // The row may have changed underneath a pending response.
                     has-cover: self.slot >= 0 && self.slot < QueueArtwork.tiles.length &&
@@ -295,20 +273,9 @@ export component QueueView inherits Rectangle {
                     width: 18px; height: 16px;
                     accessible-role: image;
                     accessible-label: root.playing ? "Воспроизводится" : "Пауза";
-                    if !root.live-bars : Glyph {
-                        x: 1px; kind: root.playing ? "play" : "pause"; tint: Theme.orange;
-                    }
-                    if root.live-bars : Rectangle {
-                        for bar in 4 : Rectangle {
-                            x: bar * 5px;
-                            width: 3px;
-                            height: 3px + 13px * clamp(root.bar-level(bar), 0, 1);
-                            y: parent.height - self.height;
-                            background: Theme.orange;
-                            border-radius: 1.5px;
-                            animate height { duration: root.use-spectrum ? 0ms : 95ms * Theme.motion; easing: ease-out; }
-                        }
-                    }
+                    background: Theme.panel.with-alpha(90%); border-radius: 3px;
+                    if !root.playing : Glyph { x: 1px; kind: "pause"; tint: Theme.orange; }
+                    if root.playing : LiveMark { signal: root.signal; }
                 }
                 handle := TouchArea {
                     mouse-cursor: grab;

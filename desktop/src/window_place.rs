@@ -145,10 +145,10 @@ fn save_at(path: &Path, place: Place) -> std::io::Result<bool> {
         body.push_str(&format!(
             "theme = {}\nadaptive-theme = {}\naccent = \"{:02x}{:02x}{:02x}\"\n\
              opacity = {}\nblur = {}\nwave-width = {}\nwave-gap = {}\nround-bars = {}\n\
-             animation-speed = {}\nnotice-corner = {}\n",
+             animation-speed = {}\nnotice-corner = {}\ndensity = {}\n",
             look.preset, look.adaptive, look.accent.red(), look.accent.green(), look.accent.blue(),
             look.opacity, look.blur, look.wave_width, look.wave_gap, look.round_bars,
-            look.speed, look.notice_corner,
+            look.speed, look.notice_corner, look.density,
         ));
         body.push_str(&format!(
             "lyrics-size = {}\nlyrics-color = {}\nlyrics-opacity = {}\n",
@@ -264,6 +264,7 @@ pub fn parse(text: &str) -> Option<Place> {
             "wave-gap" => read_setting(value, &mut appearance.wave_gap, 0..=4),
             "round-bars" => appearance.round_bars = parse_bool(value).unwrap_or(true),
             "animation-speed" => read_setting(value, &mut appearance.speed, 0..=3),
+            "density" => read_setting(value, &mut appearance.density, 0..=2),
             "notice-corner" => read_setting(value, &mut appearance.notice_corner, 0..=4),
             "lyrics-size" => read_setting(value, &mut appearance.lyrics_size, 16..=36),
             "lyrics-color" => read_setting(value, &mut appearance.lyrics_color, 0..=4),
@@ -471,7 +472,7 @@ mod tests {
     fn malformed_appearance_does_not_override_legacy_theme_or_geometry() {
         let place = parse("x=-2\ny=3\nadaptive-theme=false\ntheme=8\nopacity=-1\nblur=101\n\
                            wave-width=0\nwave-gap=-4\naccent=+11abc\nanimation-speed=4\nnotice-corner=5\n\
-                           lyrics-size=0\nlyrics-color=5\nlyrics-opacity=101").unwrap();
+                           lyrics-size=0\nlyrics-color=5\nlyrics-opacity=101\ndensity=-1").unwrap();
         assert_eq!(place.appearance, Appearance { adaptive: false, ..Appearance::default() });
         assert_eq!((place.x, place.y), (-2.0, 3.0));
     }
@@ -615,7 +616,7 @@ mod tests {
         let mut place = bare(80.0, 60.0);
         assert!(save_at(&path, place).unwrap());
         assert!(!save_at(&path, place).unwrap());
-        for change in 0..29 {
+        for change in 0..31 {
             match change {
                 0 => place.x = 100.0,
                 1 => place.mode = Some(0),
@@ -645,6 +646,8 @@ mod tests {
                 25 => place.appearance.round_bars = false,
                 26 => place.appearance.speed = 0,
                 27 => place.appearance.notice_corner = 4,
+                28 => place.appearance.density = 0,
+                29 => place.appearance.density = 2,
                 _ => place.visualizer_mode = VisualizationMode::Cover,
             }
             assert!(save_at(&path, place).unwrap(), "change {change}");

@@ -1,0 +1,191 @@
+import { Button } from "std-widgets.slint";
+import { Theme, ScrollPort } from "theme.slint";
+
+export struct RecoLabTrend {
+    title: string, detail: string, current: string, previous: string, change: string,
+    ratio: float, prior: float, warning: bool,
+}
+
+export struct RecoLabReturn { song: string, detail: string, latest: string, count: string }
+
+export struct RecoLabGroup {
+    title: string, count: string, finish: string, skip: string, liked: string, adopted: string, returned: string,
+}
+
+export global RecoLab {
+    in property <bool> busy;
+    in property <bool> loaded;
+    in property <bool> comparing;
+    in property <string> error;
+    in property <string> summary;
+    in property <string> caveats;
+    in property <string> trials;
+    in property <[RecoLabTrend]> trends;
+    in property <[RecoLabTrend]> variants;
+    in property <[RecoLabGroup]> algorithms;
+    in property <[RecoLabGroup]> sources;
+    in property <[RecoLabReturn]> revisited;
+    callback refresh();
+    callback compare(bool);
+}
+
+component Note inherits Text {
+    color: Theme.muted; font-size: 13px; wrap: word-wrap; vertical-alignment: center;
+}
+
+component Cell inherits Text {
+    color: Theme.text; font-size: 13px; horizontal-alignment: center; vertical-alignment: center;
+    horizontal-stretch: 1; min-width: 0px; overflow: elide;
+}
+
+component TrendLine inherits Rectangle {
+    in property <RecoLabTrend> item;
+    in property <bool> trial;
+    height: 60px;
+    HorizontalLayout {
+        padding-left: 12px; padding-right: 10px; spacing: 6px; cross-axis-alignment: center;
+        VerticalLayout {
+            min-width: 0px; horizontal-stretch: 1; spacing: 3px;
+            Text { text: root.item.title; color: Theme.text; font-size: 14px; font-weight: 600; overflow: elide; }
+            Text { text: root.item.detail; color: root.item.warning ? Theme.orange : Theme.muted; font-size: 12px; overflow: elide; }
+        }
+        if !root.trial : VerticalLayout {
+            width: 84px; spacing: 4px;
+            for n[i] in [root.item.ratio, root.item.prior] : Rectangle {
+                height: 5px; border-radius: 2px; background: n >= 0 ? Theme.raised : transparent;
+                Rectangle { x: 0; width: parent.width * max(n, 0); height: 100%; border-radius: 2px; background: i == 0 ? Theme.orange : Theme.muted; }
+            }
+        }
+        Cell { width: 80px; text: root.item.current; font-size: 15px; font-weight: 700; }
+        Cell { width: root.trial ? 110px : 80px; text: root.item.previous; color: Theme.muted; }
+        Cell { width: 102px; text: root.item.change; color: root.item.warning ? Theme.orange : Theme.text; }
+    }
+}
+
+component TableLine inherits Rectangle {
+    in property <RecoLabGroup> item;
+    in property <bool> heading;
+    height: root.heading ? 40px : 63px;
+    HorizontalLayout {
+        padding-left: 10px; padding-right: 7px; spacing: 3px; cross-axis-alignment: center;
+        Text {
+            width: 180px; text: root.item.title; wrap: word-wrap; color: root.heading ? Theme.muted : Theme.text;
+            font-size: 13px; font-weight: 600; vertical-alignment: center;
+        }
+        Cell { width: 57px; text: root.item.count; color: Theme.orange; font-weight: 600; }
+        Cell { width: 75px; text: root.item.finish; }
+        Cell { width: 68px; text: root.item.skip; }
+        Cell { text: root.item.liked; }
+        Cell { text: root.item.adopted; }
+        Cell { text: root.item.returned; }
+    }
+}
+
+export component RecoLabPanel inherits Rectangle {
+    private property <int> page;
+    private property <bool> by-group: root.page == 1 || root.page == 2;
+    private property <[RecoLabGroup]> groups: root.page == 1 ? RecoLab.algorithms : RecoLab.sources;
+    private property <bool> trial: root.page == 4;
+    init => { RecoLab.refresh(); }
+    VerticalLayout {
+        spacing: 9px;
+        HorizontalLayout {
+            height: 36px; spacing: 7px;
+            for name[i] in ["Динамика", "Алгоритмы", "Источники", "Возвраты", "Фоновое сравнение"] : Button {
+                text: name; checked: root.page == i; horizontal-stretch: 1;
+                clicked => { root.page = i; list.scroll-y = 0px; }
+            }
+            Button { text: "Обновить"; enabled: !RecoLab.busy; clicked => { RecoLab.refresh(); } }
+        }
+        Rectangle {
+            height: 67px; border-radius: 11px;
+            background: @linear-gradient(120deg, Theme.orange.mix(Theme.panel, 12%), Theme.panel 80%);
+            HorizontalLayout {
+                padding-left: 13px; padding-right: 12px; spacing: 10px; cross-axis-alignment: center;
+                VerticalLayout {
+                    spacing: 3px; min-width: 0px; horizontal-stretch: 1;
+                    Text {
+                        text: root.trial ? "Лаборатория · без изменений в плеере" : "Качество рекомендаций";
+                        color: Theme.text; font-size: 17px; font-weight: 700; overflow: elide;
+                    }
+                    Note {
+                        text: RecoLab.busy ? "Запрашиваем данные Хаба…" : !RecoLab.loaded ? "Нет свежего отчёта" :
+                            root.trial ? (RecoLab.comparing ? "Фоновая проверка включена" : "Фоновая проверка выключена") : RecoLab.summary;
+                    }
+                }
+                if root.trial && (RecoLab.loaded || RecoLab.error != "") : Button {
+                    text: !RecoLab.loaded || RecoLab.comparing ? "Выключить и очистить" : "Включить сравнение";
+                    enabled: !RecoLab.busy;
+                    clicked => { list.scroll-y = 0px; RecoLab.compare(RecoLab.loaded && !RecoLab.comparing); }
+                }
+            }
+        }
+        if RecoLab.error != "" : Note { text: RecoLab.error; color: Theme.orange; }
+        Rectangle {
+            vertical-stretch: 1; min-height: 110px; border-radius: 11px; background: Theme.panel;
+            list := ScrollPort {
+                if root.trial : VerticalLayout {
+                    padding: 13px; spacing: 8px;
+                    Note {
+                        text: "Хаб меняет вес сходства по звуку только в расчёте. По умолчанию сбор выключен. Для последних 64 выдач волны и микса Хаб хранит оценки, время и обезличенные ключи треков. Выключение удаляет эти данные.";
+                    }
+                    if RecoLab.loaded && RecoLab.comparing : Note { text: RecoLab.trials; color: Theme.text; }
+                }
+                if RecoLab.loaded && (root.page == 0 || (root.trial && RecoLab.comparing)) : HorizontalLayout {
+                    height: 33px; padding-left: 12px; padding-right: 10px; spacing: 6px;
+                    Note { horizontal-stretch: 1; text: root.trial ? "Оценка кандидатов" : "Два периода по 28 дней"; }
+                    Cell { width: 80px; text: root.trial ? "AUC" : "Сейчас"; color: Theme.orange; }
+                    Cell { width: root.trial ? 110px : 80px; text: root.trial ? "Интервал 95 %" : "Раньше"; color: Theme.muted; }
+                    Cell { width: 102px; text: root.trial ? "Замены в топ-5" : "Разница"; color: Theme.muted; }
+                }
+                if RecoLab.loaded && (root.page == 0 || root.trial) : VerticalLayout {
+                    for row[i] in (root.trial ? RecoLab.variants : RecoLab.trends) : TrendLine {
+                        item: row; trial: root.trial; background: mod(i, 2) == 0 ? Theme.bg : transparent;
+                    }
+                }
+                if RecoLab.loaded && root.page == 3 : VerticalLayout {
+                    VerticalLayout {
+                        padding: 12px;
+                        Note { text: RecoLab.revisited.length == 0 ? "Пока нет подтверждённых ручных возвратов за 14 дней с рекомендации." : "До 20 последних возвратов · показаны число ручных запусков за 14 дней и дата последнего из них (UTC), включая незавершённые периоды."; }
+                    }
+                    for song[i] in RecoLab.revisited : Rectangle {
+                        height: 57px; background: mod(i, 2) == 0 ? Theme.bg : transparent;
+                        HorizontalLayout {
+                            padding-left: 12px; padding-right: 8px; spacing: 10px; cross-axis-alignment: center;
+                            VerticalLayout {
+                                horizontal-stretch: 1; min-width: 0px; spacing: 4px;
+                                Text { text: song.song; color: Theme.text; font-size: 14px; font-weight: 600; overflow: elide; }
+                                Text { text: song.detail; color: Theme.muted; font-size: 12px; overflow: elide; }
+                            }
+                            Cell { text: song.count; width: 54px; font-weight: 700; color: Theme.orange; }
+                            Cell { text: song.latest; width: 100px; }
+                        }
+                    }
+                }
+                if RecoLab.loaded && root.by-group : VerticalLayout {
+                    TableLine {
+                        heading: true;
+                        item: { title: "Сейчас / раньше", count: "Всего", finish: "До конца", skip: "Ранние", liked: "Лайки", adopted: "Прижились", returned: "Вернулись" };
+                    }
+                    if root.groups.length == 0 : Note { height: 64px; horizontal-alignment: center; text: "Нет подтверждённых рекомендаций за выбранные периоды"; }
+                    for row[i] in root.groups : TableLine { item: row; background: mod(i, 2) == 0 ? Theme.bg : transparent; }
+                }
+                if RecoLab.loaded && !root.trial : VerticalLayout {
+                    padding: 13px; spacing: 7px;
+                    if root.by-group : Note { text: "Сверху — последние 28 дней, снизу — предыдущие 28. Всего — дослушивания и пропуски; ранние — до 30 секунд. Прижившиеся — из новых треков, лайки и возвраты — из всех услышанных рекомендаций с полным сроком наблюдения."; }
+                    if root.page == 2 : Note { text: "Если песню нашли несколько источников, её вклад делится между ними по сохранённым весам. Для старых записей учитывается ведущий источник."; }
+                    Note { text: RecoLab.caveats; }
+                    Note { text: "Для возвратов и открытий оба периода сдвинуты на 14 дней назад. Трек учитывается один раз, по первой услышанной рекомендации за 70 дней. Новизна — по решению Хаба и этой истории. Прижился — лайк или два ручных возврата за 14 дней."; }
+                    if root.page == 0 : Note { text: "Разнообразие — вероятность разных меток у пары запусков. Звук — направления вкуса в момент подбора, не жанры. Жанры — теги из журнала или библиотеки. Неизвестные метки исключены."; }
+                    Note { text: "Меньше 20 наблюдений — мало для выводов. Это сравнение наблюдений, не доказательство улучшения: музыка и контекст меняются."; }
+                }
+                if root.trial && RecoLab.loaded && RecoLab.comparing : VerticalLayout {
+                    padding: 13px; spacing: 7px;
+                    Note { text: "Сравнивается исходный балл, а не весь порядок выдачи. До 300 кандидатов и первые 10 выбранных треков. Замены в пятёрке не означают прослушиваний. Без аудио балл не меняется."; }
+                    Note { text: "AUC — как часто вариант ставит дослушанный трек выше рано пропущенного (0,50 — случайный уровень). Учитываем первый исход реально выданных треков за 14 дней. Для интервала повторно выбираем дни. Прочерк — недостаточно данных."; }
+                    Note { text: "Это не A/B-тест: исходов невыданных песен нет, выборка смещена. Хаб никогда не переключает алгоритм по этим результатам."; }
+                }
+            }
+        }
+    }
+}

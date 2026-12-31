@@ -23,6 +23,7 @@ export struct Appearance {
     wave-gap: int = 1,
     round-bars: bool = true,
     speed: int = 2,
+    density: int = 1,
     notice-corner: int = 1,
     lyrics-size: int = 24,
     lyrics-color: int = 0,
@@ -43,6 +44,13 @@ export global Theme {
     out property <bool> light: look.preset == 3;
     private property <bool> oled: look.preset == 1;
     out property <float> motion: look.speed == 0 ? 0 : look.speed == 1 ? 0.60 : look.speed == 2 ? 1 : 1.5;
+    out property <length> space: look.density == 0 ? -4px : look.density == 2 ? 6px : 0px;
+    in property <image> held-cover;
+    in property <color> glow-color: #e8872a;
+    in property <string> song-id;
+    in property <string> portrait-key;
+    in property <image> portrait;
+    in property <image> portrait-mist;
     in property <float> vinyl-degrees;
     in-out property <int> edit-effect;
     out property <[VisualizationMode]> effects: [
@@ -678,8 +686,74 @@ export component PlaybackActions inherits HorizontalLayout {
     }
 }
 
+export struct StereoLevels {
+    left: float,
+    right: float,
+    peak-left: float,
+    peak-right: float,
+}
+
+// Share existing analysis. In artwork-only compact modes there is no live
+// tap, so sample the recording's actual local envelope at the playhead.
+export struct PlaybackSignal {
+    active: bool,
+    queue-spectrum: bool,
+    mode: VisualizationMode,
+    bands: [float],
+    levels: StereoLevels,
+    wave: [float],
+    position: float,
+    duration: float,
+}
+
+export component LiveMark inherits Rectangle {
+    in property <PlaybackSignal> signal;
+    in property <bool> pause-button;
+    in property <color> tint: Theme.orange;
+    private property <bool> spectrum: (root.signal.mode == VisualizationMode.spectrum
+        || root.signal.mode == VisualizationMode.circular-spectrum
+        || (root.signal.queue-spectrum && (root.signal.mode == VisualizationMode.cover
+            || root.signal.mode == VisualizationMode.vinyl))) && root.signal.bands.length >= 10;
+    private property <bool> stereo: root.signal.mode == VisualizationMode.stereo || root.signal.mode == VisualizationMode.analog-vu;
+    private property <bool> live: root.signal.active && Theme.motion > 0 &&
+        (root.stereo || root.spectrum || (root.signal.duration > 0 && root.signal.wave.length > 0));
+    width: 18px; height: 16px;
+    pure function level(bar: int) -> float {
+        if root.spectrum {
+            let i = bar * 2;
+            return max(root.signal.bands[i], root.signal.bands[i + 1],
+                bar == 3 ? max(root.signal.bands[8], root.signal.bands[9]) : 0);
+        }
+        if root.stereo {
+            return bar == 0 ? root.signal.levels.peak-left : bar == 1 ? root.signal.levels.left
+                : bar == 2 ? root.signal.levels.right : root.signal.levels.peak-right;
+        }
+        if root.signal.duration <= 0 || root.signal.wave.length == 0 { return 0; }
+        let bin = floor(root.signal.position / root.signal.duration * root.signal.wave.length);
+        return root.signal.wave[clamp(bin + bar - 2, 0, root.signal.wave.length - 1)];
+    }
+    if !root.live : Glyph { x: 1px; kind: root.pause-button ? "pause" : "play"; tint: root.tint; }
+    if root.live : Rectangle {
+        for bar in 4 : Rectangle {
+            // Two full-height pause strokes remain legible without hover.
+            property <bool> stroke: root.pause-button && (bar == 1 || bar == 2);
+            width: self.stroke ? 4px : root.pause-button ? 2px : 3px;
+            x: root.pause-button ? (bar == 0 ? -1px : bar == 1 ? 4px : bar == 2 ? 10px : 17px) : bar * 5px;
+            height: self.stroke ? 15px : 3px + (root.pause-button ? 9px : 13px) * clamp(root.level(bar), 0, 1);
+            y: (parent.height - self.height) * (root.pause-button ? 0.5 : 1);
+            background: root.tint; border-radius: 1px;
+            animate height { duration: root.spectrum ? 0ms : 95ms * Theme.motion; easing: ease-out; }
+        }
+    }
+}
+
 export component TransportButton inherits Rectangle {
     in property <string> kind;
+    in property <PlaybackSignal> signal;
+    private property <bool> show-signal: root.primary && root.kind == "pause" && root.signal.active && Theme.motion > 0;
+    accessible-role: button;
+    accessible-label: root.name-for(root.kind);
+    accessible-action-default => { root.clicked(); }
     in property <bool> primary: false;
     callback clicked();
     width: root.primary ? 40px : 32px;
@@ -697,7 +771,7 @@ export component TransportButton inherits Rectangle {
     }
 
     ControlFace {
-        icon: root.kind;
+        icon: root.show-signal ? "" : root.kind;
         tint: root.primary ? Theme.bg : touch.pressed ? Theme.orange
             : touch.has-hover ? Theme.orange.mix(Theme.text, 52%) : Theme.text;
         radius: root.primary ? 20px : 8px;
@@ -706,6 +780,10 @@ export component TransportButton inherits Rectangle {
         surface: root.primary
             ? Theme.orange.mix(Theme.text, touch.pressed ? 65% : touch.has-hover ? 32% : 0%)
             : Theme.orange.with-alpha(touch.pressed ? 24% : touch.has-hover ? 13% : 0%);
+    }
+    if root.show-signal : LiveMark {
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        signal: root.signal; pause-button: true; tint: Theme.bg;
     }
 
     touch := TouchArea {
@@ -800,6 +878,12 @@ export component SearchField inherits Rectangle {
     }
 }
 
+export global SignalWave {
+    in property <[float]> balance;
+    in property <bool> colored: true;
+    callback moments();
+}
+
 component WaveBars inherits Rectangle {
     in property <[float]> wave;
     in property <float> progress;
@@ -826,8 +910,11 @@ component WaveBars inherits Rectangle {
         height: min(root.height, 2px + max(0px, root.height - 2px) * level);
         y: (root.height - self.height) / 2;
         border-radius: Theme.round-bars ? min(self.width, self.height) / 2 : 0px;
+        property <float> tone: SignalWave.colored && SignalWave.balance.length == root.wave.length && root.wave.length > 0
+            ? SignalWave.balance[min(root.wave.length - 1, floor(at * root.wave.length))] : 0;
+        property <color> accent: Theme.orange.mix(tone < 0 ? #a383fc : #42ddc6, min(0.74, sqrt(abs(tone)) * 0.74));
         background: root.progress > 0 && at <= root.progress
-            ? root.highlight.mix(Theme.orange, clamp(at / root.progress, 0, 1)) : #7a7a7a;
+            ? root.highlight.mix(accent, 0.48 + 0.52 * clamp(at / root.progress, 0, 1)) : #7a7a7a;
     }
 }
 
@@ -969,7 +1056,11 @@ export component SeekBar inherits Rectangle {
         enabled: root.seek-enabled;
         mouse-cursor: pointer;
         pointer-event(event) => {
-            if (root.seek-enabled && (event.kind == PointerEventKind.down || (event.kind == PointerEventKind.move && root.dragging))) {
+            if event.kind == PointerEventKind.up && event.button == PointerEventButton.right && root.has-wave {
+                SignalWave.moments();
+            }
+            if (root.seek-enabled && ((event.kind == PointerEventKind.down && event.button == PointerEventButton.left)
+                || (event.kind == PointerEventKind.move && root.dragging))) {
                 root.dragging = true;
                 root.seek(root.pointer-ratio);
                 root.follow(false);
@@ -1438,7 +1529,7 @@ export component QueueRow inherits Rectangle {
     in property <QueueItem> item;
     in property <TrackList> list;
     callback clicked();
-    height: 32px;
+    height: 32px + Theme.space * 0.5;
     background: root.item.current ? Theme.orange.with-alpha(touch.has-hover ? 18% : 11%)
         : touch.has-hover ? Theme.raised : transparent;
     private property <color> secondary: root.item.current ? Theme.text.with-alpha(80%) : Theme.muted;
@@ -1611,6 +1702,41 @@ export component CoverArt inherits Rectangle {
     }
 }
 
+export component ArtistHero inherits Rectangle {
+    in property <string> artist;
+    in property <string> caption;
+    in property <string> detail;
+    private property <bool> photo: Theme.portrait.width > 0;
+    height: 82px + Theme.space;
+    min-width: 0px;
+    clip: true; border-radius: 10px;
+    background: @linear-gradient(110deg, Theme.orange.mix(Theme.panel, 24%), Theme.raised);
+    if root.photo : Image {
+        source: Theme.portrait-mist; width: 100%; height: 100%; image-fit: cover;
+        opacity: Theme.light ? 0.22 : 0.38;
+    }
+    Rectangle { background: @linear-gradient(95deg, Theme.panel.with-alpha(72%), Theme.panel.with-alpha(18%)); }
+    HorizontalLayout {
+        padding: 9px; spacing: 12px; cross-axis-alignment: center;
+        Rectangle {
+            width: root.height - 18px; height: self.width; border-radius: self.width / 2;
+            clip: true; background: Theme.panel;
+            if root.photo : Image { source: Theme.portrait; width: 100%; height: 100%; image-fit: cover; }
+            if !root.photo : Glyph {
+                kind: "vinyl"; width: parent.width / 2; height: self.width; tint: Theme.orange;
+                x: (parent.width - self.width) / 2; y: self.x;
+            }
+        }
+        VerticalLayout {
+            min-width: 0px; horizontal-stretch: 1; alignment: center; spacing: 2px;
+            Text { text: root.caption; font-size: 11px; color: Theme.muted; overflow: elide; }
+            Text { text: root.artist; font-size: 18px; font-weight: 700; color: Theme.text; overflow: elide; }
+            if root.detail != "" : Text { text: root.detail; font-size: 11px; color: Theme.text; overflow: elide; }
+        }
+    }
+    Tooltip { text: @markdown("\{root.artist}  \n\{root.detail}"); }
+}
+
 // Only the playing image and its thumbnail backdrop crossfade. Library tiles
 // stay static. Reuse the less visible layer if tracks change mid-transition.
 component ArtLayer inherits Rectangle {
@@ -1633,8 +1759,10 @@ export component ArtFade inherits Rectangle {
     in property <image> source;
     in property <length> mark;
     in property <bool> glow;
+    private property <image> target: root.mark > 0px && root.source.width == 0 && Theme.motion > 0
+        ? Theme.held-cover : root.source;
     // Soft edge also on the software renderer, which has no box shadows.
-    if root.glow && Theme.adaptive && Theme.look.preset != 1 && Theme.tint > 0 && root.source.width > 0 : Rectangle {
+    if root.glow && Theme.adaptive && Theme.look.preset != 1 && Theme.tint > 0 && root.target.width > 0 : Rectangle {
         for i in 8 : Rectangle {
             private property <length> spread: min(24px, root.width * 0.095) * (i + 1) / 8;
             x: -self.spread; y: -self.spread;
@@ -1649,36 +1777,27 @@ export component ArtFade inherits Rectangle {
     private property <bool> use-second;
     private property <float> mix: root.use-second ? 1 : 0;
     animate mix { duration: 340ms * Theme.motion; easing: ease-in-out; }
-    init => { root.first = root.source; }
-    changed source => {
+    init => { root.first = root.target; }
+    changed target => {
         if root.mix < 0.5 {
-            root.second = root.source;
+            root.second = root.target;
             root.use-second = true;
         } else {
-            root.first = root.source;
+            root.first = root.target;
             root.use-second = false;
         }
     }
-    // A direct selection can clear the cover briefly while its request is in
-    // flight. Bring the fallback icon in only near the end of a missing-cover fade.
-    pure function layer-opacity(picture: image, amount: float) -> float {
-        return root.mark > 0px && picture.width == 0 ? max(0, 4 * amount - 3) : amount;
-    }
+    // Keep the lower picture opaque while the one above dissolves. Fading
+    // both would expose the panel through the middle of every transition.
     ArtLayer {
         picture: root.first; mark: root.mark;
-        opacity: root.layer-opacity(root.first, 1 - root.mix); visible: self.opacity > 0;
+        opacity: root.mark == 0px && root.second.width == 0 ? 1 - root.mix : 1;
+        visible: root.mix < 1;
     }
     ArtLayer {
         picture: root.second; mark: root.mark;
-        opacity: root.layer-opacity(root.second, root.mix); visible: self.opacity > 0;
+        opacity: root.mix; visible: root.mix > 0;
     }
-}
-
-export struct StereoLevels {
-    left: float,
-    right: float,
-    peak-left: float,
-    peak-right: float,
 }
 
 component MeterChannel inherits Rectangle {
@@ -1784,6 +1903,25 @@ component ScopeTrace inherits Rectangle {
         LineTo { x: 17 * trace.step; y: root.sample-y(trace.first + 17); }
         LineTo { x: 18 * trace.step; y: root.sample-y(trace.first + 18); }
         LineTo { x: 19 * trace.step; y: root.sample-y(trace.first + 19); }
+    }
+}
+
+// A stationary light field: only palette transitions require new frames.
+export component AmbientLight inherits Rectangle {
+    in property <image> source;
+    in property <bool> compact;
+    private property <image> blank;
+    private property <color> glow: Theme.glow-color;
+    private property <float> strength: Theme.adaptive && Theme.look.preset != 1
+        ? Theme.tint * (Theme.light ? 0.10 : root.compact ? 0.15 : 0.13) : 0;
+    animate glow { duration: 340ms * Theme.motion; easing: ease-in-out; }
+    ArtFade {
+        source: Theme.adaptive && Theme.look.preset != 1 && Theme.look.blur > 0 ? root.source : root.blank;
+        opacity: Theme.glass ? (root.compact ? 0.20 : 0.13) : 0.07;
+    }
+    if root.strength > 0 : Rectangle {
+        background: @linear-gradient(120deg, Theme.orange.with-alpha(root.strength),
+            Theme.orange.with-alpha(0) 44%, root.glow.with-alpha(0) 58%, root.glow.with-alpha(root.strength));
     }
 }
 

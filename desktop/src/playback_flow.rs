@@ -65,6 +65,8 @@ impl FailedRun {
 
 struct Prepared {
     revision: u64,
+    private: bool,
+    offline_revision: u64,
     recording_revision: u64,
     current: Option<u64>,
     next: u64,
@@ -215,14 +217,22 @@ impl State {
         };
         let current = queue.current_token();
         let recording_revision = ctx.hub.recording_revision.get();
-        let changed = self.prepared.as_ref().is_none_or(|prepared|
-            prepared.revision != queue.revision() || prepared.recording_revision != recording_revision
-            || prepared.current != current || prepared.next != next);
+        let private = ctx.hub.private_mode.get();
+        let offline_revision = ctx.hub.offline.revision();
+        let changed = self.prepared.as_mut().is_none_or(|prepared| {
+            if prepared.private != private || prepared.revision != queue.revision() || prepared.recording_revision != recording_revision
+                || prepared.current != current || prepared.next != next { return true; }
+            // A completed lookahead download replaces the network preload, not the
+            // playing deck. Unrelated cache writes must not restart a prepared song.
+            if prepared.offline_revision == offline_revision { return false; }
+            prepared.offline_revision = offline_revision;
+            queue.peek_next().is_some_and(|item| ctx.hub.offline.source_changed(item, &ctx.hub.recordings.borrow(), &prepared.target))
+        });
         if changed {
             let Some(item) = queue.peek_next() else { return; };
             let next_index = queue.row_index(next).unwrap();
             let wave = ctx.hub.wave.borrow().on();
-            let full_only = wave || queue.context().starts_with("mix:") || queue.recommendation(next_index).is_some();
+            let full_only = wave || queue.requires_full(next_index);
             let Some((target, cookie)) = crate::item_target(item, &ctx.config, &ctx.hub, full_only) else {
                 self.prepared = None;
                 ctx.player.borrow_mut().cancel_preload();
@@ -238,8 +248,8 @@ impl State {
                 && current.album == item.album && (queue.context() == "album"
                     || (!current.artist.is_empty() && current.artist == item.artist)));
             let can_mix = beat::eligible(&queue, wave, next_index);
-            self.prepared = Some(Prepared { revision: queue.revision(), recording_revision, current, next,
-                key: format!("{}:{next}:{recording_revision}", current.unwrap_or(0)), target, cookie, same_album, can_mix });
+            self.prepared = Some(Prepared { revision: queue.revision(), private, recording_revision, offline_revision, current, next,
+                key: format!("{}:{next}:{recording_revision}:{offline_revision}", current.unwrap_or(0)), target, cookie, same_album, can_mix });
         }
         if let Some(prepared) = self.prepared.as_ref() {
             // Idempotent in Player; still re-prepares after crossfade settings invalidated its deck.

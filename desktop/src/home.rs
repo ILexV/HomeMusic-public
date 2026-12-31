@@ -2,7 +2,7 @@
 
 mod personal;
 mod pins;
-pub(super) use personal::{apply, bind, fetch_personal, request_art, Event, Personal};
+pub(super) use personal::{apply, artist_art, bind, fetch_personal, request_art, Event, Personal};
 
 use std::collections::HashSet;
 

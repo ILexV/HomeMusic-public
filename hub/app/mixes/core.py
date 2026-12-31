@@ -169,6 +169,8 @@ async def build_for(user_id: int) -> Mix | None:
         mix = await save(s, user, built)
         mix_id = mix.id
         await enqueue_sync(s, mix_id, delay_s=0)
+    from app.mixes import reco_lab
+    reco_lab.observe(user_id, built.active + built.reserve, built.active, f"mix:{mix_id}")
     try:
         await sync(mix_id)
     except Exception:

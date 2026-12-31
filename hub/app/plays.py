@@ -13,6 +13,7 @@ scrobble history of Navidrome (other clients) imported every hour.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import uuid
 from collections.abc import Iterable
@@ -28,7 +29,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.schemas import PlayEventIn
 from app.catalog.models import split_ref
 from app.db import session_scope
-from app.models import CatalogCache, DownloadItem, Dislike, Import, ImportItem, NavidromeSync, PlayEvent, Track, User, utcnow
+from app.models import (
+    CatalogCache,
+    Dislike,
+    DownloadItem,
+    Import,
+    ImportItem,
+    NavidromeSync,
+    PlayEvent,
+    Track,
+    User,
+    utcnow,
+)
 
 log = logging.getLogger(__name__)
 
@@ -169,6 +181,7 @@ class Recorded:
     accepted: int = 0
     duplicates: int = 0
     rejected: list[dict[str, Any]] = field(default_factory=list)
+    latest_playback: datetime | None = None
 
 
 async def _track_length(s: AsyncSession, nd_song_id: str, duration_s: float | None) -> timedelta:
@@ -249,6 +262,32 @@ async def _listening_metadata(s: AsyncSession, e: PlayEventIn, nd: str | None) -
     return data
 
 
+async def behavior_enabled(s: AsyncSession, user_id: int) -> bool:
+    from app.models import ListenerOption
+
+    option = await s.get(ListenerOption, (user_id, "behavior"))
+    return option is None or option.value.get("enabled") is True
+
+
+async def playlist_additions(s: AsyncSession, user_id: int, songs: Iterable[str]) -> None:
+    """Only successful personal edits, never imports or generated lists. One cue per song per UTC day."""
+    ids = dict.fromkeys(x for x in songs if x and len(x) <= 64)
+    if not ids or not await behavior_enabled(s, user_id):
+        return
+    now = utcnow()
+    # No playlist name, playlist ID or new metadata request. Taste loading resolves aliases in bulk.
+    rows = []
+    for song in ids:
+        identity = hashlib.sha256(f"{now.date()}:{song}".encode()).hexdigest()[:48]
+        rows.append(dict(user_id=user_id, event_id=f"playlist-{identity}", nd_song_id=song, ts=now,
+                         received_at=now, target_type="track", kind="playlist_add", client="hub"))
+        if len(rows) == 250:
+            await s.execute(sqlite_insert(PlayEvent).on_conflict_do_nothing(), rows)
+            rows = []
+    if rows:
+        await s.execute(sqlite_insert(PlayEvent).on_conflict_do_nothing(), rows)
+
+
 async def record_events(s: AsyncSession, user_id: int, raw: Iterable[Any], now: datetime | None = None) -> Recorded:
     """Stores a batch of events (`PlayEventIn` each). A malformed event is rejected alone, so a client can drop the
     whole batch it sent; an `event_id` seen before is a duplicate."""
@@ -274,6 +313,7 @@ async def record_events(s: AsyncSession, user_id: int, raw: Iterable[Any], now: 
         from app.favorites import snapshot
         before_favorites = await snapshot(s, user_id, now)
     fill = Ids(s)
+    cues_enabled = not any(e.kind in ("finish", "skip") for e in events) or await behavior_enabled(s, user_id)
     for e in events:
         if e.event_id in seen:
             out.duplicates += 1
@@ -281,24 +321,34 @@ async def record_events(s: AsyncSession, user_id: int, raw: Iterable[Any], now: 
         seen.add(e.event_id)
         ref, nd = await fill.complete(e.ref, e.nd_song_id) if e.target_type == "track" else (e.ref, None)
         metadata = await _listening_metadata(s, e, nd) if e.kind in ("start", "progress", "interrupted", "error", "skip", "finish") else None
+        target_data = e.target_data
+        if e.kind in ("finish", "skip"):
+            if not cues_enabled or e.no_behavior:
+                target_data = {**(target_data or {}), "no_behavior": True}
+            elif e.behavior:
+                cues = e.behavior.model_dump(exclude_defaults=True)
+                if cues:
+                    target_data = {**(target_data or {}), "behavior": cues}
         values = dict(user_id=user_id, event_id=e.event_id, ts=event_time(e.ts, now), kind=e.kind, ref=ref,
                       nd_song_id=nd, position_s=e.position_s, duration_s=e.duration_s, context=e.context,
                       client=e.client, received_at=now, playback_id=e.playback_id, play_trigger=e.play_trigger, device_id=e.device_id,
                       listened_ms=e.listened_ms, track_metadata=metadata, target_type=e.target_type, nd_album_id=e.nd_album_id,
-                      nd_artist_id=e.nd_artist_id, target_data=e.target_data, reverts_event_id=e.reverts_event_id,
+                      nd_artist_id=e.nd_artist_id, target_data=target_data, reverts_event_id=e.reverts_event_id,
                       launch_id=e.launch_id, launch_origin=e.launch_origin)
         res = await s.execute(sqlite_insert(PlayEvent).values(**values).on_conflict_do_nothing())
         if not res.rowcount:  # a concurrent request stored it first
             out.duplicates += 1
             continue
         out.accepted += 1
+        if e.kind in ("start", "progress") and (out.latest_playback is None or values["ts"] > out.latest_playback):
+            out.latest_playback = values["ts"]
         if e.kind == "start" and ref and (e.context or "").startswith("wave:"):
             from app.listen import confirm_wave_start
 
             confirm_wave_start(user_id, ref, values["ts"])
         if e.kind in ("like", "unlike"):
-            from app.favorites import analyze_liked_track, remember
             from app.api.schemas import FavoriteTarget
+            from app.favorites import analyze_liked_track, remember
 
             subject = await remember(s, FavoriteTarget(target_type=e.target_type, ref=ref, nd_song_id=nd,
                                                        nd_album_id=e.nd_album_id, nd_artist_id=e.nd_artist_id,

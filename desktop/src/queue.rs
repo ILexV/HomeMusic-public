@@ -498,6 +498,11 @@ impl Queue {
         self.rows.get(index).and_then(|id| self.recommendations.get(id))
     }
 
+    pub(crate) fn requires_full(&self, index: usize) -> bool {
+        self.context.starts_with("mix:") || self.row_source(index).unwrap_or(&self.context) == "discover"
+            || self.recommendation(index).is_some()
+    }
+
     /// Only the actual launch source may provide this, never a display title.
     pub fn set_context(&mut self, context: impl Into<String>) {
         let context = context.into();
@@ -828,7 +833,7 @@ fn spread_artists(items: &[Item], rows: &[u64], start: usize, order: &mut [u64])
 }
 
 fn valid_context(context: &str) -> bool {
-    matches!(context, "liked" | "album" | "library" | "search")
+    matches!(context, "liked" | "album" | "library" | "search" | "discover")
         || ["playlist:", "mix:", "wave:"].iter().any(|prefix|
             context.strip_prefix(*prefix).is_some_and(|id| !id.is_empty() && id.len() <= 64 && !id.chars().any(char::is_whitespace)))
 }

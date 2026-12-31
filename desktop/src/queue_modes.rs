@@ -110,7 +110,10 @@ impl State {
     }
 
     pub(crate) fn queue_event(&self, event: Value) {
-        self.events.borrow_mut().push(event);
+        if self.ctx.hub.private_mode.get() { return; }
+        let mut pending = self.events.borrow_mut();
+        pending.push(event);
+        crate::listening_events::trim_feedback(&mut pending);
         self.pending.set(true);
         self.due.set(Instant::now());
     }
@@ -229,7 +232,9 @@ impl State {
                                 self.message(&format!("Умное перемешивание недоступно; обычное перемешивание. {error}"));
                                 self.refresh();
                             } else {
-                                self.events.borrow_mut().splice(0..0, events);
+                                let mut pending = self.events.borrow_mut();
+                                pending.splice(0..0, events);
+                                crate::listening_events::trim_feedback(&mut pending);
                                 self.pending.set(true);
                                 self.due.set(Instant::now() + Duration::from_secs(15));
                                 self.message(&error);
@@ -271,6 +276,11 @@ impl State {
             return;
         }
         if self.ctx.queue.borrow().shuffle() != Shuffle::Smart { return; }
+        // Even an empty feedback batch normally carries the current row ("at").
+        if self.ctx.hub.private_mode.get() || self.ctx.hub.listening.borrow().private_attempt() {
+            self.message("Приватный режим: обновление умной очереди приостановлено.");
+            return;
+        }
         if !self.can_smart() { return; }
         if self.session.borrow().is_empty() && !self.busy.get() {
             // A persisted queue carries the real session, not a new recommendation run.
@@ -445,6 +455,7 @@ impl State {
         let item = q.items()[at].clone();
         let path = format!("/api/smart-shuffle/{}/{}", encode(&rec.session), if hide { "hide" } else { "add" });
         let liked = q.context() == "liked";
+        let private = self.ctx.hub.private_mode.get() || self.ctx.hub.listening.borrow().private_attempt();
         let (epoch, instance) = (self.epoch.get(), q.instance());
         let hub = self.ctx.hub.hub.clone();
         let tx = self.tx.clone();
@@ -452,7 +463,7 @@ impl State {
         self.refresh();
         std::thread::spawn(move || {
             let result = (|| {
-                let body = json!({"ref": if item.listen_ref.is_empty() { None } else { Some(&item.listen_ref) }, "nd_song_id": if item.id.is_empty() { None } else { Some(&item.id) }});
+                let body = json!({"ref": if item.listen_ref.is_empty() { None } else { Some(&item.listen_ref) }, "nd_song_id": if item.id.is_empty() { None } else { Some(&item.id) }, "private": private});
                 if liked && !hide {
                     let mut target = body.clone();
                     target["target_type"] = json!("track");

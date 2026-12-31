@@ -3,7 +3,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use slint::ComponentHandle;
 use crate::feature_context::Context;
 use crate::player::{AudioTrack, Normalization, Processing};
@@ -20,6 +20,7 @@ pub(crate) struct State {
     tools: slint::Weak<crate::ToolsWindow>,
     timer: slint::Timer,
     frame_timer: slint::Timer,
+    frame_ms: Cell<u64>,
     tick: Cell<u32>,
     meter: RefCell<crate::visualizer::Meter>,
     token: Cell<Option<u64>>,
@@ -98,7 +99,7 @@ pub(crate) fn bind(ctx: &Context, tools: &crate::ToolsWindow) -> Rc<State> {
         ctx: ctx.clone(), tools: tools.as_weak(), timer: slint::Timer::default(),
         tick: Cell::new(0), token: Cell::new(None), revision: Cell::new(0), album_requested: Cell::new(false),
         next_requested: Cell::new(None),
-        meter: RefCell::default(), frame_timer: slint::Timer::default(),
+        meter: RefCell::default(), frame_timer: slint::Timer::default(), frame_ms: Cell::new(16),
         jobs, results: RefCell::new(results), crossfade: Cell::new(crossfade), overlap: Cell::new(overlap),
         settings: settings_pending, save_signal,
     });
@@ -143,10 +144,17 @@ pub(crate) fn bind(ctx: &Context, tools: &crate::ToolsWindow) -> Rc<State> {
         state.save();
     });
     let weak = Rc::downgrade(&state);
+    let mut cost_ms = 0.;
     state.frame_timer.start(slint::TimerMode::Repeated, Duration::from_millis(16), move || {
         let Some(state) = weak.upgrade() else { return };
         if let Some(ui) = state.ctx.ui.upgrade() {
+            let started = Instant::now();
             state.meter.borrow_mut().update(&ui, &state.ctx.player.borrow());
+            cost_ms = 0.85 * cost_ms + 150. * started.elapsed().as_secs_f64();
+            let period = frame_period(ui.get_mode(), ui.get_music_mode(), ui.get_playing(), cost_ms);
+            if state.frame_ms.replace(period) != period {
+                state.frame_timer.set_interval(Duration::from_millis(period));
+            }
         }
     });
     state.frame_timer.stop();
@@ -155,6 +163,15 @@ pub(crate) fn bind(ctx: &Context, tools: &crate::ToolsWindow) -> Rc<State> {
         if let Some(state) = weak.upgrade() { state.poll(); }
     });
     state
+}
+
+// Spend at most about a quarter core on the visualizer; never slow the transport clock.
+fn frame_period(mode: crate::Mode, stage: bool, playing: bool, cost_ms: f64) -> u64 {
+    if !playing { return 66; }
+    let base = if stage { 16 } else {
+        match mode { crate::Mode::Ultra => 40, crate::Mode::Mini => 32, _ => 16 }
+    };
+    base.max(if cost_ms > 11. { 66 } else if cost_ms > 7. { 48 } else if cost_ms > 4. { 32 } else { 16 })
 }
 
 fn set_modes(tools: &crate::ToolsWindow, modes: Processing) {

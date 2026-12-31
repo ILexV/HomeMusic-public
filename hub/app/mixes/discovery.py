@@ -93,6 +93,8 @@ def _rank(c: build.Cand, p: Profile, seeds: list[TasteTrack], evidence: dict[str
     history -= min(1., .4 * p.artist_track_dislikes[c.artist])
     novelty = 0. if liked or c.familiar else .5 if known and known.last_played else 1.
     value += .10 * max(-1., min(1., history)) + .10 * novelty
+    # This scale is 0..1, unlike the generator-weighted wave and daily mix.
+    value += .2 * (c.dna_fit + c.moment_fit)
     if known:
         value -= .35 * known.fatigue
     factor = policy.multiplier(c)
@@ -177,6 +179,10 @@ def _describe(m: Match, row: TrackOut, tempo: dict[str, rhythm.Rhythm],
         why.append('С одного альбома')
     if c.inspiration and c.inspiration != title:
         why.append(f'По звучанию близко к «{c.inspiration}»')
+    if c.moment_fit > 0:
+        why.append('Есть участки, похожие на ваши любимые фрагменты')
+    if c.dna_fit > 0:
+        why.append('Соответствует вашим настройкам музыкальной ДНК')
     if len(m.sources) > 1:
         why.append('Несколько сервисов рекомендуют этот трек')
     elif not why and m.sources:
@@ -244,6 +250,7 @@ async def discover(user: User, *, ref: str | None = None, songs: list[TrackOut] 
         return []
     vectors = await affinity.measure(p, candidates, likes, [t.key for t in seeds])
     await affinity.attach(p, candidates, vectors, likes, exact=exact)
+    await build.personalize(user.id, candidates)
     weights = await recommendations.adapted_weights(user.id, cfg.weights)
     offered = await recent_offers.load(user.id, now=p.now)
     liked = {k for t in likes for k in (t.key, t.ref, t.fp) if k}

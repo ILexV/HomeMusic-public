@@ -91,6 +91,8 @@ class Cand:
     inspiration: str | None = None
     likeness: float | None = None
     exact: bool = False
+    dna_fit: float = 0.
+    moment_fit: float = 0.
 
     @property
     def key(self) -> str:
@@ -500,6 +502,26 @@ def popularity(rank: int | None) -> float:
     return min(1.0, math.log10(rank + 1) / 6) if rank else 0.0
 
 
+async def personalize(user_id: int, candidates: list[Cand]) -> str | None:
+    """Recompute soft adjustments by recording, never by artist or a queue position."""
+    from app.mixes import dna, moments
+
+    if not candidates:
+        return None
+    keys = list(dict.fromkeys(c.key for c in candidates))
+    notice = None
+    try:
+        taste = await dna.boosts(user_id, keys)
+    except dna.Unavailable as exc:
+        taste = {}
+        notice = str(exc)
+    fragments = await moments.boosts(user_id, keys)
+    for c in candidates:
+        c.dna_fit = taste.get(c.key, 0.)
+        c.moment_fit = fragments.get(c.key, 0.)
+    return notice
+
+
 def score_parts(c: Cand, weights: dict[str, float], profile: Profile | None = None) -> dict[str, Any]:
     """Generator ranks, audio similarity, popularity and bounded negative evidence. Active track dislikes
     demote other songs by the artist even with no audio or a positive playback history; they never ban the artist."""
@@ -524,8 +546,9 @@ def score_parts(c: Cand, weights: dict[str, float], profile: Profile | None = No
         maturity = None
     artist_penalty = -.3 * min(negative_artist, 3)
     like_sound = (4. if c.exact else .5) * (c.likeness or 0.)
-    total = gens + sound + like_sound + pop + track_penalty + artist_penalty - fatigue
+    total = gens + sound + like_sound + pop + track_penalty + artist_penalty - fatigue + c.dna_fit + c.moment_fit
     return {"generators": gens, "sound": sound, "popularity": pop, "track_penalty": track_penalty,
+            "dna_fit": c.dna_fit, "moment_fit": c.moment_fit,
             "like_sound": like_sound, "inspiration": c.inspiration, "direction": c.direction, "fatigue": fatigue,
             "artist_penalty": artist_penalty, "maturity": maturity, "total": total,
             "generator_weights": effective,
@@ -941,6 +964,8 @@ async def build(p: Profile, mode: str, gens: dict[str, Gen] | None = None,
         vectors = await sound(p, kept[:EMBED_CANDIDATES], stats)
     if exact or isinstance(p, V2Profile):
         await affinity.attach(p, kept, vectors, likes, exact=exact)
+    if notice := await personalize(p.user_id, kept):
+        stats["personalization_notice"] = notice
     for c in kept:
         apply_score(c, weights, p, policy.multiplier(c))
     share = await discovery_share(p.user_id) if mode == "discover" else None

@@ -412,6 +412,9 @@ class ChatTools:
         pl = await nd.create_playlist(name, ids[:CHUNK])
         if pl.get("id") and len(ids) > CHUNK:
             await nd.set_playlist_songs(pl["id"], ids, chunk=CHUNK)
+        if pl.get("id") and song_ids:
+            from app.plays import playlist_additions
+            await playlist_additions(self.s, self.user.id, song_ids)
         self.done.append(f"Создан плейлист «{name}»" + (f": {tracks_word(len(ids))}" if ids else ""))
         return {"playlist_id": pl.get("id"), "songs": len(ids)}
 
@@ -425,6 +428,10 @@ class ChatTools:
             ids = [x for x in ids if x not in have]
             for k in range(0, len(ids), CHUNK):
                 await nd.update_playlist(playlist_id, add=ids[k:k + CHUNK])
+            if song_ids and ids:
+                from app.plays import playlist_additions
+                requested = set(song_ids)
+                await playlist_additions(self.s, self.user.id, (x for x in ids if x in requested))
             out["added"] = len(ids)
             if ids:
                 self.done.append(f"В плейлист «{await self._playlist_name(playlist_id)}» добавлено "

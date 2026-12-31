@@ -1,0 +1,99 @@
+import { Button } from "std-widgets.slint";
+import { Theme, ScrollPort } from "theme.slint";
+
+export global ListeningPrivacy {
+    in property <bool> is-private;
+    in property <bool> latched;
+    in property <bool> busy;
+    in property <bool> loaded;
+    in property <bool> cues;
+    in property <string> local-error;
+    in property <string> remote-error;
+    in property <string> outbox;
+    callback toggle-private();
+    callback toggle-cues();
+    callback refresh();
+    callback sync-status();
+}
+
+component Note inherits Text {
+    color: Theme.muted; wrap: word-wrap; font-size: 13px;
+}
+
+component CueLine inherits Rectangle {
+    in property <string> label;
+    in property <string> description;
+    height: 47px;
+    HorizontalLayout {
+        padding-left: 12px; padding-right: 12px; spacing: 12px; cross-axis-alignment: center;
+        Rectangle { width: 3px; height: 20px; background: Theme.orange.with-alpha(48%); border-radius: 1.5px; }
+        Text { text: root.label; width: 172px; color: Theme.text; font-weight: 600; font-size: 13px; }
+        Note { text: root.description; horizontal-stretch: 1; }
+    }
+}
+
+export component PrivacyPanel inherits Rectangle {
+    background: Theme.panel;
+    init => { ListeningPrivacy.sync-status(); ListeningPrivacy.refresh(); }
+    Timer { interval: 2s; running: true; triggered => { ListeningPrivacy.sync-status(); } }
+    VerticalLayout {
+        padding: 14px; spacing: 10px;
+        HorizontalLayout {
+            spacing: 8px; cross-axis-alignment: center;
+            Text { text: "Приватность и обучение"; color: Theme.text; font-size: 20px; font-weight: 600; horizontal-stretch: 1; }
+            Button { text: ListeningPrivacy.busy ? "Связь с Хабом…" : "Обновить"; enabled: !ListeningPrivacy.busy; clicked => { ListeningPrivacy.refresh(); } }
+        }
+        Rectangle {
+            border-radius: 12px; border-width: 1px;
+            border-color: ListeningPrivacy.is-private ? Theme.orange.with-alpha(60%) : Theme.line;
+            background: @linear-gradient(125deg, Theme.orange.mix(Theme.panel, 12%), Theme.panel 88%);
+            VerticalLayout {
+                padding: 12px; spacing: 6px;
+                HorizontalLayout {
+                    spacing: 8px; cross-axis-alignment: center;
+                    Text {
+                        text: ListeningPrivacy.is-private ? "Приватный режим включён" : "Обычное прослушивание";
+                        color: Theme.text; font-size: 16px; font-weight: 600; horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: ListeningPrivacy.is-private ? "Выключить приватный режим" : "Включить приватный режим";
+                        clicked => { ListeningPrivacy.toggle-private(); }
+                    }
+                }
+                Note {
+                    text: ListeningPrivacy.is-private ? "Прослушивания не участвуют в обучении. Передача очереди и удалённые команды приостановлены, устройство остаётся в сети. Лайки и другие явные действия сохраняются."
+                        : ListeningPrivacy.latched ? "Текущая запись останется приватной. История возобновится с новой песни."
+                        : "В приватном режиме музыка не меняет ваши рекомендации. Настройка действует для этой учётной записи на этом устройстве, даже без сети.";
+                }
+                if ListeningPrivacy.local-error != "" : Note { color: Theme.orange; text: ListeningPrivacy.local-error; }
+            }
+        }
+        HorizontalLayout {
+            spacing: 10px; cross-axis-alignment: center;
+            VerticalLayout {
+                horizontal-stretch: 1; spacing: 3px;
+                Text { text: "Дополнительные сигналы на Хабе"; color: Theme.text; font-weight: 600; font-size: 15px; }
+                Note { text: "Влияют слабее лайка. Отключение не стирает историю и не отменяет обычный учёт прослушиваний."; }
+            }
+            Button {
+                enabled: ListeningPrivacy.loaded && !ListeningPrivacy.busy;
+                text: !ListeningPrivacy.loaded ? "Нет данных" : ListeningPrivacy.cues ? "Отключить сигналы" : "Включить сигналы";
+                clicked => { ListeningPrivacy.toggle-cues(); }
+            }
+        }
+        if ListeningPrivacy.remote-error != "" : Note { text: ListeningPrivacy.remote-error; color: Theme.orange; }
+        Rectangle {
+            vertical-stretch: 1; min-height: 84px; background: Theme.bg; border-radius: 10px;
+            ScrollPort {
+                CueLine { label: "Перемотка назад"; description: "Если вы переслушали момент, Хаб запомнит секунду возврата."; }
+                CueLine { label: "Повтор вручную"; description: "Быстрый повтор усиливает интерес. Зацикливание не считается ручным выбором."; }
+                CueLine { label: "Личный плейлист"; description: "Добавление песни — небольшой, но более долгий сигнал интереса."; }
+                CueLine { label: "Громкость"; description: "Хаб узнаёт лишь о заметном повышении, без точных уровней звука."; }
+                CueLine { label: "Пропуск вступления"; description: "Если вы продолжили слушать, короткое прослушивание не считается отказом от песни."; }
+                CueLine { label: "Возврат к находке"; description: "Повторный выбор через два дня или позже помогает оценить рекомендацию."; }
+                CueLine { label: "Время суток"; description: "Если трек часто звучит вечером, Хаб чуть чаще предложит его вечером."; }
+            }
+        }
+        Note { text: "История обычных прослушиваний синхронизируется автоматически, в том числе после работы без сети. " + ListeningPrivacy.outbox; }
+    }
+}

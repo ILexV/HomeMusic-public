@@ -124,8 +124,10 @@ pub(super) fn bind(ctx: &Context, browser: &Rc<RefCell<Browser>>) -> Binding {
             if artist {
                 let browser = catalog.borrow();
                 let artist = browser.catalog.artists.iter().find(|a| a.id == id.as_str())?;
-                let cover = browser.catalog.albums.iter().find(|a| a.artist_id == artist.id && !a.cover_id.is_empty())
-                    .map(|a| a.cover_id.as_str()).unwrap_or(&artist.id);
+                let cover = if artist.cover_id.is_empty() {
+                    browser.catalog.albums.iter().find(|a| a.artist_id == artist.id && !a.cover_id.is_empty())
+                        .map(|a| a.cover_id.as_str()).unwrap_or(&artist.id)
+                } else { &artist.cover_id };
                 pin(kind, &artist.id, &artist.name, cover)
             } else {
                 let lists = hub.personal.pin_lists.borrow();

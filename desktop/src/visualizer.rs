@@ -269,6 +269,7 @@ impl Turntable {
 pub(crate) struct Meter {
     active: VisualizationMode,
     vinyl: Turntable,
+    paused_since: Option<Instant>,
     last_sample: Option<Instant>,
     channels: [Channel; 2],
     spectrum: Option<Rc<VecModel<f32>>>,
@@ -355,6 +356,13 @@ impl Meter {
             self.last_sample = None;
             if let Some(plot) = &mut self.waterfall { plot.freeze(); }
             if let Some(notes) = &mut self.notes { notes.plot.freeze(); }
+            return false;
+        }
+        if playing {
+            self.paused_since = None;
+        } else if self.paused_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(650) {
+            // Let the envelopes decay once, then keep a still frame until playback resumes.
+            self.last_sample = None;
             return false;
         }
         !matches!(mode, VisualizationMode::Cover | VisualizationMode::Vinyl)

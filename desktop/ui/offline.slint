@@ -1,4 +1,4 @@
-import { Button, SpinBox } from "std-widgets.slint";
+import { Button, CheckBox, SpinBox } from "std-widgets.slint";
 import { Theme, ScrollPort } from "theme.slint";
 
 export struct OfflineRow {
@@ -6,6 +6,30 @@ export struct OfflineRow {
     title: string,
     detail: string,
     pinned: bool,
+}
+
+export struct OfflinePlaylist {
+    playlist-id: string,
+    title: string,
+    detail: string,
+    selected: bool,
+    ready: int,
+}
+
+export global OfflineAuto {
+    in-out property <bool> frequent;
+    in-out property <bool> ahead;
+    in-out property <bool> paused;
+    in-out property <bool> enabled;
+    in-out property <string> summary;
+    in-out property <string> like-status;
+    in-out property <[OfflinePlaylist]> playlists;
+    callback set-frequent(bool);
+    callback set-ahead(bool);
+    callback pause();
+    callback lists();
+    callback select-list(string);
+    callback play-list(string);
 }
 
 export component OfflinePanel inherits Rectangle {
@@ -26,72 +50,134 @@ export component OfflinePanel inherits Rectangle {
     callback set-quota(int);
     callback refresh();
     private property <bool> confirm-clear: false;
+    private property <bool> auto-tab: false;
     background: Theme.panel;
 
     VerticalLayout {
-        padding: 12px;
-        spacing: 8px;
-        Text { text: "Музыка на этом устройстве"; color: Theme.text; font-size: 17px; }
-        Text {
-            text: "Сохранить — закрепить полную запись. Кэш очереди — загрузить без закрепления; старые незакреплённые записи вытесняются при нехватке места. Само прослушивание кэш не заполняет.";
-            color: Theme.muted; font-size: 13px; wrap: word-wrap;
+        padding: 12px; spacing: 8px;
+        HorizontalLayout {
+            spacing: 6px;
+            Text { text: "Офлайн-музыка"; color: Theme.text; font-size: 18px; font-weight: 600; vertical-alignment: center; }
+            Button { text: "На устройстве"; checked: !root.auto-tab; clicked => { root.auto-tab = false; } }
+            Button { text: "Автокэш"; checked: root.auto-tab; clicked => { root.auto-tab = true; root.confirm-clear = false; } }
         }
+        Text { text: root.usage; color: Theme.text; font-size: 13px; wrap: word-wrap; }
         HorizontalLayout {
             spacing: 6px; alignment: start;
-            Button { text: "Сохранить трек"; enabled: !root.busy; clicked => { root.save-current(); } }
-            Button { text: "Сохранить очередь"; enabled: !root.busy; clicked => { root.save-queue(); } }
-            Button { text: "Кэш очереди"; enabled: !root.busy; clicked => { root.cache-queue(); } }
-            Button { text: "Отмена"; enabled: root.busy; clicked => { root.cancel(); } }
+            Text { text: "Лимит, МиБ"; color: Theme.muted; vertical-alignment: center; }
+            quota := SpinBox { value: root.quota-mib; minimum: 1; maximum: 1048576; enabled: !root.busy; }
+            Button { text: "Применить"; enabled: !root.busy && quota.value != root.quota-mib; clicked => { root.set-quota(quota.value); } }
+            Button { text: "Обновить"; enabled: !root.busy; clicked => { root.refresh(); } }
+            if root.busy : Button { text: "Отмена"; clicked => { root.cancel(); } }
         }
+        if OfflineAuto.like-status != "" : Text { text: OfflineAuto.like-status; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
         Text { text: root.status; color: Theme.orange; font-size: 12px; wrap: word-wrap; }
         if root.busy : Rectangle {
             height: 4px; background: Theme.line;
             Rectangle { width: parent.width * root.progress / 100; height: parent.height; background: Theme.orange; }
         }
-        Text { text: root.usage; color: Theme.muted; wrap: word-wrap; }
-        HorizontalLayout {
-            spacing: 6px; alignment: start;
-            Text { text: "Лимит, МиБ:"; color: Theme.text; vertical-alignment: center; }
-            quota := SpinBox { value: root.quota-mib; minimum: 1; maximum: 1048576; enabled: !root.busy; }
-            Button { text: "Применить"; enabled: !root.busy && quota.value != root.quota-mib; clicked => { root.set-quota(quota.value); } }
-        }
-        HorizontalLayout {
-            spacing: 6px; alignment: start;
-            Button { text: "Обновить"; clicked => { root.refresh(); } }
-            Button { text: root.confirm-clear ? "Да, удалить копии" : "Очистить хранилище"; enabled: !root.busy && root.rows.length > 0; clicked => {
-                if root.confirm-clear { root.clear(); root.confirm-clear = false; }
-                else { root.confirm-clear = true; }
-            } }
-            if root.confirm-clear : Button { text: "Не удалять"; clicked => { root.confirm-clear = false; } }
-        }
-        Text {
-            text: "Удаление не меняет очередь и библиотеку на сервере. Копия выбранного трека защищена: сначала переключите трек. Снятие закрепления не удаляет запись сразу.";
-            color: Theme.dim; font-size: 13px; wrap: word-wrap;
-        }
-        if root.rows.length == 0 : Text { text: "Локальных записей пока нет"; color: Theme.muted; }
-        Rectangle {
+        Rectangle { height: 1px; background: Theme.line; }
+        if root.auto-tab : Rectangle {
             vertical-stretch: 1;
-            min-height: 80px;
-        ScrollPort {
-            for row in root.rows : Rectangle {
-                height: 64px;
-                HorizontalLayout {
-                    padding: 5px; spacing: 6px;
-                    VerticalLayout {
-                        spacing: 2px; alignment: center;
-                        Text { text: row.title; color: Theme.text; font-size: 12px; overflow: elide; }
-                        Text { text: row.detail; color: Theme.dim; font-size: 13px; overflow: elide; }
+            ScrollPort {
+                VerticalLayout {
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: OfflineAuto.summary; color: Theme.text; wrap: word-wrap; vertical-alignment: center; }
+                        if OfflineAuto.enabled : Button {
+                            text: OfflineAuto.paused ? "Продолжить" : "Пауза до выхода";
+                            clicked => { OfflineAuto.pause(); }
+                        }
                     }
-                    Button { text: "Играть"; clicked => { root.play(row.key); } }
-                    Button {
-                        text: row.pinned ? "Открепить" : "Закрепить";
-                        checked: row.pinned;
-                        clicked => { root.pin(row.key, !row.pinned); }
+                    CheckBox {
+                        text: "Сохранять часто прослушиваемые песни";
+                        checked <=> OfflineAuto.frequent; enabled: !root.busy;
+                        toggled => { OfflineAuto.set-frequent(self.checked); }
                     }
-                    Button { text: "Удалить"; clicked => { root.remove(row.key); } }
+                    Text {
+                        text: "До 12 песен, которые вы слушали хотя бы дважды за последние 200 прослушиваний на этом устройстве. Считаем 30 секунд или половину короткого трека. Отключение удаляет счётчики.";
+                        color: Theme.muted; font-size: 12px; wrap: word-wrap;
+                    }
+                    CheckBox {
+                        text: "Готовить до трёх следующих треков очереди";
+                        checked <=> OfflineAuto.ahead; enabled: !root.busy;
+                        toggled => { OfflineAuto.set-ahead(self.checked); }
+                    }
+                    Text {
+                        text: "В приватном режиме автокэш не работает. Приоритет у очереди, затем у частых треков, затем у плейлистов. Оставляем на диске минимум 128 МиБ.";
+                        color: Theme.dim; font-size: 12px; wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: "Любимые плейлисты"; color: Theme.text; font-size: 15px; font-weight: 600; vertical-alignment: center; }
+                        Button { text: "Получить список"; enabled: !root.busy; clicked => { OfflineAuto.lists(); } }
+                    }
+                    Text {
+                        text: "Выберите до 8 плейлистов Хаба, до 2000 треков в каждом. Проверяем состав каждые 15 минут. Без сети играют только готовые копии. После отключения копии останутся до вытеснения.";
+                        color: Theme.muted; font-size: 12px; wrap: word-wrap;
+                    }
+                    for list in OfflineAuto.playlists : HorizontalLayout {
+                        spacing: 6px;
+                        VerticalLayout {
+                            spacing: 2px; alignment: center;
+                            Text { text: list.title; color: Theme.text; overflow: elide; }
+                            Text { text: list.detail; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
+                        }
+                        if list.selected : Button { text: "Играть"; enabled: list.ready > 0; clicked => { OfflineAuto.play-list(list.playlist-id); } }
+                        Button {
+                            text: list.selected ? "Отключить" : "В автокэш"; checked: list.selected; enabled: !root.busy;
+                            clicked => { OfflineAuto.select-list(list.playlist-id); }
+                        }
+                    }
                 }
             }
         }
+        if !root.auto-tab : VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 6px; alignment: start;
+                Button { text: "Сохранить трек"; enabled: !root.busy; clicked => { root.save-current(); } }
+                Button { text: "Сохранить очередь"; enabled: !root.busy; clicked => { root.save-queue(); } }
+                Button { text: "Кэш очереди"; enabled: !root.busy; clicked => { root.cache-queue(); } }
+            }
+            Text {
+                text: "Сохранение закрепляет запись. Из кэша первыми удаляются копии, которые давно не слушали. Текущий трек защищён.";
+                color: Theme.muted; font-size: 12px; wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 6px; alignment: start;
+                Button { text: root.confirm-clear ? "Удалить копии и отключить автокэш" : "Очистить хранилище"; enabled: !root.busy; clicked => {
+                    if root.confirm-clear { root.clear(); root.confirm-clear = false; }
+                    else { root.confirm-clear = true; }
+                } }
+                if root.confirm-clear : Button { text: "Не удалять"; clicked => { root.confirm-clear = false; } }
+            }
+            if root.confirm-clear : Text { text: "Удалятся и закреплённые записи. Библиотека Хаба, очередь и лайки не изменятся."; color: Theme.orange; font-size: 12px; wrap: word-wrap; }
+            if root.rows.length == 0 : Text { text: "Локальных записей пока нет"; color: Theme.muted; }
+            Rectangle {
+                vertical-stretch: 1;
+                ScrollPort {
+                    for row in root.rows : Rectangle {
+                        height: 60px;
+                        HorizontalLayout {
+                            padding: 5px; spacing: 6px;
+                            VerticalLayout {
+                                spacing: 2px; alignment: center;
+                                Text { text: row.title; color: Theme.text; font-size: 13px; overflow: elide; }
+                                Text { text: row.detail; color: Theme.dim; font-size: 12px; overflow: elide; }
+                            }
+                            Button { text: "Играть"; clicked => { root.play(row.key); } }
+                            Button {
+                                text: row.pinned ? "Открепить" : "Закрепить";
+                                checked: row.pinned; enabled: !root.busy;
+                                clicked => { root.pin(row.key, !row.pinned); }
+                            }
+                            Button { text: "Удалить"; enabled: !root.busy; clicked => { root.remove(row.key); } }
+                        }
+                    }
+                }
+            }
         }
     }
 }

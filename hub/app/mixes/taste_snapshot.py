@@ -54,8 +54,26 @@ class TasteEvent:
         return None if self.playback_id else self.position_s
 
     @property
+    def cues(self) -> dict:
+        data = self.target_data or {}
+        cues = data.get("behavior")
+        return cues if isinstance(cues, dict) and not data.get("no_behavior") else {}
+
+    @property
+    def intro_heard(self) -> bool:
+        # Skipping the intro alone says nothing. Require a confirmed, sustained listen afterwards.
+        intro = self.cues.get("intro_to_s")
+        return (type(intro) is int and 5 <= intro <= min(60, (self.duration_s or 0) / 3)
+                and (self.listened_ms or 0) >= 15000)
+
+    @property
     def early_skip(self) -> bool:
-        return self.kind == "skip" and self.seconds is not None and self.seconds < 30
+        return self.kind == "skip" and self.seconds is not None and self.seconds < 30 and not self.intro_heard
+
+    def without_cues(self) -> TasteEvent:
+        if not self.cues:
+            return self
+        return replace(self, target_data={k: v for k, v in self.target_data.items() if k != "behavior"})
 
 
 PLAYBACK_KINDS = ("start", "progress", "skip", "finish", "interrupted", "error")
@@ -190,6 +208,7 @@ class TasteSnapshot:
     picked_artists: tuple[dict[str, Any], ...] = ()
     excluded_user_ids: frozenset[int] = frozenset()
     limitations: tuple[str, ...] = ()
+    behavior: bool = True
 
 
 async def load_dislikes(session, user_id: int, now: datetime, history) -> tuple[DislikedTarget, ...]:
@@ -236,7 +255,7 @@ async def load_snapshot(session, user_id: int, *, now: datetime) -> TasteSnapsho
     from app.favorites import AliasIndex, aliases
     from app.library.owned import quiet
     from app.models import Album, DownloadItem, FavoriteSubject, MixSettings, PlayEvent, Track
-    from app.plays import Ids
+    from app.plays import Ids, behavior_enabled
 
     now = utc(now)
     rows = list((await session.execute(select(PlayEvent).where(
@@ -296,4 +315,5 @@ async def load_snapshot(session, user_id: int, *, now: datetime) -> TasteSnapsho
     settings = await session.get(MixSettings, user_id)
     events = tuple(TasteEvent.from_row(x) for x in rows)
     return TasteSnapshot(user_id, events, tuple(subjects), tuple(metadata), tuple(downloads), dislikes,
-                         tuple(settings.artists_json or ()) if settings else ())
+                         tuple(settings.artists_json or ()) if settings else (),
+                         behavior=await behavior_enabled(session, user_id))

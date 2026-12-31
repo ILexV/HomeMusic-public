@@ -156,40 +156,64 @@ impl Hub {
         }
     }
 
-    pub fn load_marks(&self) -> Result<Marks, String> {
+    pub(crate) fn load_stars(&self) -> Result<Marks, String> {
         let starred = self.send("GET", "/api/starred", None)?;
+        if !starred["song_ids"].is_array() || !starred["album_ids"].is_array() {
+            return Err("Хаб не вернул список лайков".into());
+        }
         let mut marks = parse_starred(&starred);
+        // Once a catalog favorite is mirrored into Navidrome its ref disappears
+        // from `refs`. Keep the heart on catalog-only queue rows as well.
+        for row in starred["subjects"].as_array().into_iter().flatten() {
+            if row["target_type"] == "track" && row["liked"] == true {
+                if let Some(reference) = row["ref"].as_str().filter(|s| !s.is_empty()) {
+                    marks.refs.insert(reference.into());
+                }
+            }
+        }
+        Ok(marks)
+    }
+
+    pub fn load_marks(&self) -> Result<Marks, String> {
+        let mut marks = self.load_stars()?;
         if let Ok(dislikes) = self.send("GET", "/api/dislikes", None) {
             marks.disliked = parse_dislikes(&dislikes);
         }
         Ok(marks)
     }
 
-    pub fn star_song(&self, id: &str, unstar: bool) -> Result<(), String> {
-        self.send("POST", "/api/star", Some(star_body(&[id], &[], unstar)))?;
+    pub(crate) fn send_star(&self, mut body: Value, event: &str, ts: &str) -> Result<(), String> {
+        body["event_id"] = event.into();
+        body["ts"] = ts.into();
+        let reply = self.send("POST", "/api/star", Some(body))?;
+        if reply["ok"] != true { return Err("Хаб не подтвердил изменение лайка".into()); }
         Ok(())
     }
 
-    pub fn star_reference(&self, reference: &str, unstar: bool) -> Result<String, String> {
+    pub fn star_song(&self, id: &str, unstar: bool, event: &str, ts: &str) -> Result<(), String> {
+        self.send_star(star_body(&[id], &[], unstar), event, ts)
+    }
+
+    pub fn star_reference(&self, reference: &str, unstar: bool, event: &str, ts: &str) -> Result<String, String> {
         if unstar {
-            self.send("POST", "/api/star", Some(serde_json::json!({
+            self.send_star(serde_json::json!({
                 "refs": [reference],
                 "unstar": true,
                 "client": CLIENT,
-            })))?;
+            }), event, ts)?;
             Ok("Лайк снят".into())
         } else {
             let body = self.send("POST", "/api/downloads", Some(serde_json::json!({
-                "track_refs": [reference],
-                "star": true,
+                "track_refs": [reference], "star": true, "favorite_event_id": event,
+                "favorite_ts": ts, "favorite_client": CLIENT,
             })))?;
+            if body["batch_id"].as_u64().is_none() { return Err("Хаб не подтвердил лайк".into()); }
             Ok(format!("Лайк сохранён. {}", download_summary(&body)))
         }
     }
 
-    pub fn star_album(&self, id: &str, unstar: bool) -> Result<(), String> {
-        self.send("POST", "/api/star", Some(star_body(&[], &[id], unstar)))?;
-        Ok(())
+    pub fn star_album(&self, id: &str, unstar: bool, event: &str, ts: &str) -> Result<(), String> {
+        self.send_star(star_body(&[], &[id], unstar), event, ts)
     }
 
     pub fn dislike_song(&self, track: &DislikedTrack, artist: &str, title: &str) -> Result<DislikedTrack, String> {
@@ -1078,7 +1102,7 @@ pub fn wave_event(
 }
 
 // Keep the Subsonic identity, not a URL or an arbitrary remote image endpoint.
-fn home_cover_id(row: &Value) -> String {
+pub(crate) fn home_cover_id(row: &Value) -> String {
     let url = text(row, "cover_url");
     let Some(path) = url.strip_prefix("/api/nd/cover/") else {
         return String::new();
@@ -1195,19 +1219,18 @@ pub(crate) fn event_id() -> String {
     format!("d{secs:x}-{:x}-{n:x}", std::process::id())
 }
 
-fn rfc3339_now() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
+pub(crate) fn rfc3339_now() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let secs = now.as_secs();
     let days = (secs / 86_400) as i64;
     let tod = secs % 86_400;
     let (year, month, day) = civil_from_days(days);
     format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:06}Z",
         tod / 3600,
         (tod / 60) % 60,
-        tod % 60
+        tod % 60,
+        now.subsec_micros()
     )
 }
 

@@ -9,11 +9,11 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import plays
+from app import plays, resources
 from app.api.schemas import DislikeIn, DislikeOut, PlayEventRejected, PlayEventsIn, PlayEventsOut
 from app.auth import current_user
 from app.db import get_session
-from app.models import Dislike, User
+from app.models import Dislike, User, utcnow
 
 router = APIRouter(tags=["plays"])
 
@@ -24,6 +24,10 @@ async def events(body: PlayEventsIn, user: User = Depends(current_user),
     if body.expected_user_id is not None and body.expected_user_id != user.id:
         raise HTTPException(409, "Listening events belong to another account")
     r = await plays.record_events(s, user.id, body.events)
+    # Older players only send progress checkpoints. Renew priority on a fresh
+    # one, not on a duplicate or on an offline journal uploaded hours later.
+    if r.latest_playback and abs((utcnow() - r.latest_playback).total_seconds()) < resources.TTL:
+        resources.playback()
     # a catalog track the app played from its precache never asked the stream as a listen: its `start` is one
     # (a track of an economy import is downloaded once listened to)
     refs = {e.get("ref") for e in body.events if isinstance(e, dict) and e.get("kind") == "start"}

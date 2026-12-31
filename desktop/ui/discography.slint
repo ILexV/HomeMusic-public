@@ -1,5 +1,5 @@
 import { Button, ComboBox } from "std-widgets.slint";
-import { ScrollPort, Theme } from "theme.slint";
+import { ArtistHero, ScrollPort, Theme } from "theme.slint";
 
 export global Discography {
     in-out property <string> track;
@@ -21,8 +21,12 @@ export component DiscographyPanel inherits Rectangle {
     background: Theme.panel;
     VerticalLayout {
         padding: 16px; spacing: 10px;
-        Text { text: "Дискография"; color: Theme.text; font-size: 20px; font-weight: 600; }
-        Text { text: Discography.track; color: Theme.muted; overflow: elide; }
+        ArtistHero {
+            caption: "ДИСКОГРАФИЯ";
+            artist: Discography.selected >= 0 && Discography.selected < Discography.artists.length
+                ? Discography.artists[Discography.selected] : "Исполнитель";
+            detail: Discography.track;
+        }
         if Discography.artists.length > 0 : HorizontalLayout {
             spacing: 10px;
             Text { text: "Исполнитель"; color: Theme.text; vertical-alignment: center; }
@@ -40,16 +44,18 @@ export component DiscographyPanel inherits Rectangle {
                 clicked => { Discography.select-catalog(index == 1); }
             }
         }
-        if Discography.warning != "" : Text { text: Discography.warning; color: Theme.orange; wrap: word-wrap; }
-        if Discography.status != "" : Text {
-            text: Discography.status; color: Discography.failed ? Theme.orange : Theme.muted; wrap: word-wrap;
-        }
-        if Discography.failed : Button { text: "Повторить"; clicked => { Discography.retry(); } }
         Rectangle {
             vertical-stretch: 1;
-            if Discography.releases.length > 0 : ScrollPort {
+            ScrollPort {
+                property <[string]> entries: Discography.releases;
+                changed entries => { self.scroll-y = 0px; }
+                if Discography.warning != "" : Text { text: Discography.warning; color: Theme.orange; wrap: word-wrap; }
+                if Discography.status != "" : Text {
+                    text: Discography.status; color: Discography.failed ? Theme.orange : Theme.muted; wrap: word-wrap;
+                }
+                if Discography.failed : Button { text: "Повторить"; clicked => { Discography.retry(); } }
                 for label[index] in Discography.releases : Rectangle {
-                    height: 38px;
+                    height: 38px + Theme.space;
                     background: touch.has-hover || keys.has-focus ? Theme.raised : Theme.panel;
                     border-width: keys.has-focus ? 1px : 0px;
                     border-color: Theme.orange;

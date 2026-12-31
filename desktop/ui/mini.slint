@@ -127,6 +127,9 @@ export component Mini inherits Rectangle {
                 TransportButton {
                     kind: root.playing ? "pause" : "play";
                     primary: true;
+                    signal: { active: root.playing && root.playback-message == "", queue-spectrum: false,
+                        mode: root.visualizer-mode, bands: root.spectrum-levels, levels: root.levels,
+                        wave: root.wave, position: root.position, duration: root.duration };
                     clicked => { root.play-pause(); }
                 }
                 TransportButton { kind: "stop"; clicked => { root.stop(); } }

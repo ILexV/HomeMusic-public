@@ -1,0 +1,184 @@
+import { Button, Slider } from "std-widgets.slint";
+import { Theme, ScrollPort } from "theme.slint";
+
+export struct DnaRow {
+    title: string, low-label: string, high-label: string, high: bool, strength: int,
+    reading: string, measured: bool, tilt: float, support: string,
+}
+
+export global MusicDna {
+    in property <bool> busy;
+    in property <bool> dirty;
+    in property <string> headline;
+    in property <string> notes;
+    in property <string> status;
+    in property <[DnaRow]> rows;
+    callback load();
+    callback measure();
+    callback save(bool);
+    callback adjust(int, bool, int);
+}
+
+component Pole inherits Rectangle {
+    in property <string> caption;
+    in property <string> axis;
+    in property <bool> selected;
+    in property <bool> active;
+    in property <bool> enabled;
+    callback choose();
+    callback reveal();
+    width: 105px; height: 30px; border-radius: 7px;
+    background: root.selected ? (root.active ? Theme.orange.with-alpha(18%) : Theme.raised)
+        : area.has-hover ? Theme.line : transparent;
+    border-color: key.has-focus ? Theme.text : root.active ? Theme.orange : Theme.dim;
+    border-width: key.has-focus || root.selected ? 1px : 0px;
+    accessible-role: button;
+    accessible-label: root.axis + ": " + root.caption + (root.selected ? ", выбрано" : "");
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.choose(); } }
+    Text {
+        text: root.caption; color: root.selected || area.has-hover ? Theme.text : Theme.muted;
+        font-size: 13px; font-weight: root.selected ? 600 : 400;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    key := FocusScope {
+        enabled: root.enabled;
+        changed has-focus => { if self.has-focus { root.reveal(); } }
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " { if !e.repeat { root.choose(); } return accept; }
+            return reject;
+        }
+    }
+    area := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.choose(); } }
+}
+
+component Caption inherits Text {
+    color: Theme.muted; font-size: 12px; font-weight: 600; vertical-alignment: center;
+}
+
+export component DnaPanel inherits Rectangle {
+    background: Theme.panel;
+    private property <bool> confirming;
+    private property <bool> ready: MusicDna.rows.length > 0 && !MusicDna.busy && !root.confirming;
+    init => { if !MusicDna.dirty && !MusicDna.busy { MusicDna.load(); } }
+    function reveal(index: int) {
+        if list.scroll-y + index * 56px < 0px { list.scroll-y = -index * 56px; }
+        else if list.scroll-y + (index + 1) * 56px > list.height { list.scroll-y = list.height - (index + 1) * 56px; }
+    }
+    VerticalLayout {
+        padding: 12px; spacing: 8px;
+        HorizontalLayout {
+            height: 34px; spacing: 8px; cross-axis-alignment: center;
+            Text { text: "Музыкальная ДНК"; color: Theme.text; font-size: 21px; font-weight: 600; horizontal-stretch: 1; }
+            Button {
+                text: MusicDna.headline == "" ? "Измерить профиль" : "Повторить замер";
+                enabled: root.ready; clicked => { MusicDna.measure(); }
+            }
+            Button {
+                text: MusicDna.dirty ? "Отменить правки" : "Обновить настройки";
+                enabled: !MusicDna.busy && !root.confirming; clicked => { MusicDna.load(); }
+            }
+        }
+        Rectangle {
+            height: 58px; border-radius: 9px;
+            background: @linear-gradient(110deg, Theme.orange.mix(Theme.panel, 16%), Theme.raised 80%);
+            VerticalLayout {
+                padding-left: 12px; padding-right: 12px; spacing: 4px; alignment: center;
+                Text {
+                    text: MusicDna.headline == "" ? "По лайкам и прослушиваниям сравним звучание и уточним темп до 8 записей из медиатеки." : MusicDna.headline;
+                    color: Theme.text; font-size: 13px; font-weight: 600; overflow: elide;
+                }
+                Text {
+                    text: "Модель оценивает фрагменты, от 3 треков. BPM — средние 50% замеров ритма. Возможен двойной темп.";
+                    color: Theme.muted; font-size: 12px; overflow: elide;
+                }
+            }
+        }
+        if MusicDna.notes != "" : Text { text: MusicDna.notes; color: Theme.orange; font-size: 13px; wrap: word-wrap; }
+        HorizontalLayout {
+            padding-left: 10px; spacing: 8px; height: 18px;
+            Caption { text: "ПРИЗНАК"; width: 155px; }
+            Caption { text: "ПО ИСТОРИИ"; width: 141px; }
+            Caption { text: "ЧАЩЕ ПРЕДЛАГАТЬ"; width: 218px; horizontal-alignment: center; }
+            Caption { text: "ВЛИЯНИЕ"; horizontal-stretch: 1; horizontal-alignment: center; }
+        }
+        Rectangle {
+            vertical-stretch: 1; min-height: 105px; border-radius: 9px; background: Theme.bg;
+            if MusicDna.rows.length == 0 : Text {
+                text: MusicDna.busy ? "Загружаем параметры…" : "Чтобы начать, обновите настройки Хаба";
+                color: Theme.muted; font-size: 14px; horizontal-alignment: center; vertical-alignment: center;
+            }
+            list := ScrollPort {
+                for row[index] in MusicDna.rows : Rectangle {
+                    height: 56px; background: mod(index, 2) == 0 ? transparent : Theme.panel;
+                    HorizontalLayout {
+                        padding-left: 10px; padding-right: 8px; spacing: 8px; cross-axis-alignment: center;
+                        VerticalLayout {
+                            width: 155px; alignment: center; spacing: 4px;
+                            Text { text: row.title; color: Theme.text; font-size: 14px; font-weight: 600; overflow: elide; }
+                            if row.support != "" : Text { text: row.support; color: Theme.muted; font-size: 12px; }
+                        }
+                        VerticalLayout {
+                            width: 141px; alignment: center; spacing: 8px;
+                            Text { text: row.reading; color: row.measured ? Theme.text : Theme.muted; font-size: 13px; }
+                            if row.measured : Rectangle {
+                                height: 4px; width: 123px; background: Theme.line; border-radius: 2px;
+                                Rectangle { x: 61px; y: -2px; width: 1px; height: 8px; background: Theme.dim; }
+                                Rectangle {
+                                    x: 57px + row.tilt * 57px; y: -2.5px; width: 9px; height: 9px;
+                                    background: Theme.orange; border-radius: 4.5px;
+                                }
+                            }
+                        }
+                        Pole {
+                            axis: row.title; caption: row.low-label; enabled: root.ready;
+                            selected: !row.high; active: row.strength > 0;
+                            reveal => { root.reveal(index); }
+                            choose => { MusicDna.adjust(index, false, row.strength); }
+                        }
+                        Pole {
+                            axis: row.title; caption: row.high-label; enabled: root.ready;
+                            selected: row.high; active: row.strength > 0;
+                            reveal => { root.reveal(index); }
+                            choose => { MusicDna.adjust(index, true, row.strength); }
+                        }
+                        Slider {
+                            accessible-label: "Влияние: " + row.title + ", " + (row.high ? row.high-label : row.low-label);
+                            minimum: 0; maximum: 100; step: 1; value: row.strength;
+                            min-width: 70px; horizontal-stretch: 1; enabled: root.ready;
+                            changed(value) => { root.reveal(index); MusicDna.adjust(index, row.high, round(value)); }
+                        }
+                        Text {
+                            width: 42px; text: row.strength + "%"; horizontal-alignment: right;
+                            color: row.strength > 0 ? Theme.orange : Theme.muted; font-size: 13px;
+                        }
+                    }
+                }
+            }
+        }
+        Text {
+            text: "Выберите направление и силу для волны и микса. 0% — без поправки. Учитываются только треки с данными.";
+            color: Theme.muted; font-size: 12px; wrap: word-wrap;
+        }
+        HorizontalLayout {
+            height: 35px; spacing: 8px; cross-axis-alignment: center;
+            Rectangle {
+                horizontal-stretch: 1; min-width: 0px; height: 35px;
+                status := Text {
+                    text: root.confirming ? "Отключить все поправки и удалить правки?" : MusicDna.status;
+                    color: Theme.orange; font-size: 13px; wrap: word-wrap; overflow: elide; vertical-alignment: center;
+                }
+                Tooltip { text: @markdown("\{status.text}"); }
+            }
+            if root.confirming : Button { text: "Отмена"; clicked => { root.confirming = false; } }
+            Button {
+                text: root.confirming ? "Да, сбросить" : "Сбросить"; enabled: !MusicDna.busy && MusicDna.rows.length > 0;
+                clicked => {
+                    if root.confirming { root.confirming = false; MusicDna.save(true); }
+                    else { root.confirming = true; }
+                }
+            }
+            if !root.confirming : Button { text: "Сохранить"; enabled: root.ready && MusicDna.dirty; clicked => { MusicDna.save(false); } }
+        }
+    }
+}

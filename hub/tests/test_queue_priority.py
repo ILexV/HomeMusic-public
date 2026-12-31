@@ -52,6 +52,21 @@ async def test_background_work_leaves_a_worker_for_the_user(db):
     assert await _claimed() == "listen"
 
 
+async def test_playback_limits_background_downloads_until_the_lease_expires(db, monkeypatch):
+    from app import resources
+
+    monkeypatch.setattr(resources, '_play_until', 0.)
+    resources.playback()
+    for _ in range(2):
+        await _add('download_item', queue.PRIORITY_IMPORT)
+    assert await _claimed() == 'download_item'
+    assert await _claimed() is None
+    await _add('listen')
+    assert await _claimed() == 'listen'
+    monkeypatch.setattr(resources, '_play_until', 0.)
+    assert await _claimed() == 'download_item'
+
+
 async def test_background_job_runs_with_background_network_priority(db):
     from app.net import in_background
 

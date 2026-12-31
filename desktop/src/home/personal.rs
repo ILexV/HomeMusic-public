@@ -67,21 +67,39 @@ fn release_cards(body: &Value) -> Vec<Row> {
 // construct a fixed HTTPS thumbnail request without cookies, parameters or redirects.
 fn catalog_art(raw: &Value) -> String {
     for field in ["cover_small_url", "cover_url"] {
-        let Some(url) = raw[field].as_str().and_then(|s| url::Url::parse(s).ok()) else { continue };
-        if url.scheme() != "https" || !matches!(url.host_str(), Some("e-cdns-images.dzcdn.net" | "cdn-images.dzcdn.net")) {
-            continue;
-        }
-        let Some(id) = url.path().strip_prefix("/images/cover/").and_then(|rest| rest.split('/').next()) else { continue };
-        if digest(id) { return format!("dz-art:{id}"); }
+        if let Some(id) = image_digest(&raw[field], "/images/cover/") { return format!("dz-art:{id}"); }
     }
     String::new()
+}
+
+fn image_digest(raw: &Value, prefix: &str) -> Option<String> {
+    let url = url::Url::parse(raw.as_str()?).ok()?;
+    if url.scheme() != "https" || !matches!(url.host_str(), Some("e-cdns-images.dzcdn.net" | "cdn-images.dzcdn.net")) {
+        return None;
+    }
+    let id = url.path().strip_prefix(prefix)?.split('/').next()?;
+    digest(id).then(|| id.to_owned())
+}
+
+pub(crate) fn artist_art(raw: &Value) -> String {
+    image_digest(&raw["picture_url"], "/images/artist/").map(|id| format!("dz-artist:{id}")).unwrap_or_default()
+}
+
+fn catalog_key(key: &str) -> Option<(&'static str, &str)> {
+    let (kind, id) = key.split_once(':')?;
+    if !digest(id) { return None; }
+    match kind {
+        "dz-art" => Some(("cover", id)),
+        "dz-artist" => Some(("artist", id)),
+        _ => None,
+    }
 }
 
 fn digest(id: &str) -> bool { id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()) }
 
 fn fetch_art(client: &ureq::Agent, key: &str) -> Option<Vec<u8>> {
-    let id = key.strip_prefix("dz-art:").filter(|id| digest(id))?;
-    let response = client.get(&format!("https://e-cdns-images.dzcdn.net/images/cover/{id}/250x250-000000-80-0-0.jpg"))
+    let (kind, id) = catalog_key(key)?;
+    let response = client.get(&format!("https://e-cdns-images.dzcdn.net/images/{kind}/{id}/250x250-000000-80-0-0.jpg"))
         .call().ok()?;
     if response.status() != 200 { return None; }
     let mut bytes = Vec::new();
@@ -92,7 +110,7 @@ fn fetch_art(client: &ureq::Agent, key: &str) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn request_art(hub: &HubState, id: &str) -> Option<slint::Image> {
-    if !id.starts_with("dz-art:") { return crate::request_cover(hub, id); }
+    if catalog_key(id).is_none() { return crate::request_cover(hub, id); }
     let mut cache = hub.covers.borrow_mut();
     if let Some(image) = cache.images.get(id) { return image.clone(); }
     let sender = hub.personal.art.borrow();
@@ -276,6 +294,17 @@ mod tests {
         let card = rows.last().unwrap();
         assert_eq!(card.title, "Guest");
         state.with_songs(card.kind, |_, songs| assert_eq!(songs[card.key.parse::<usize>().unwrap()].reference, "dz:1"));
+    }
+
+    #[test]
+    fn artist_portrait_cannot_follow_an_external_url_or_reuse_an_album_digest() {
+        let id = "1234567890abcdef1234567890abcdef";
+        let photo = |host: &str, folder: &str| json!({"picture_url":format!("https://{host}/images/{folder}/{id}/big.jpg?token=secret")});
+        let key = artist_art(&photo("e-cdns-images.dzcdn.net", "artist"));
+        assert_eq!(catalog_key(&key), Some(("artist", id)));
+        assert!(artist_art(&photo("other.invalid", "artist")).is_empty());
+        assert!(artist_art(&photo("e-cdns-images.dzcdn.net", "cover")).is_empty());
+        assert!(catalog_key("dz-artist:../fake").is_none());
     }
 
     #[test]

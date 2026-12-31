@@ -147,6 +147,27 @@ async def test_navidrome_failure_retries_without_losing_pending_songs(playlist_e
     assert state["writes"] == 1
 
 
+async def test_playlist_cue_only_after_confirmed_delivery_and_not_for_private_adds(playlist_env):
+    from app.models import PlayEvent
+
+    uid, state = playlist_env
+    first, second = await seed(uid, ["done", "done"])
+    async with db.session_scope() as s:
+        private = await s.get(DownloadItem, first)
+        private.query_json = {**private.query_json, "no_playlist_cue": True}
+    state["fail"] = True
+    await sync()
+    async with db.session_scope() as s:
+        assert not (await s.scalars(select(PlayEvent))).all()
+    state["fail"] = False
+    await sync()
+    await sync()
+    assert state["songs"] == ["existing", f"song{first}", f"song{second}"]
+    async with db.session_scope() as s:
+        rows = (await s.scalars(select(PlayEvent))).all()
+        assert [(r.user_id, r.kind, r.nd_song_id) for r in rows] == [(uid, "playlist_add", f"song{second}")]
+
+
 async def test_concurrent_completions_do_not_duplicate_playlist_songs(playlist_env):
     user_id, state = playlist_env
     ids = await seed(user_id, ["needs_review", "done", "done"])

@@ -1,0 +1,229 @@
+import { Button, CheckBox } from "std-widgets.slint";
+import { Theme, ScrollPort, CoverArt } from "theme.slint";
+
+export struct DiscoverRow {
+    title: string, artist: string, album: string, duration: string, reason: string, catalog: bool,
+}
+
+export enum DiscoverAction { enter, refresh, later, back, previous, skip, replay, stop, like, save, full }
+
+export global QuickDiscover {
+    in-out property <DiscoverRow> card;
+    in-out property <[DiscoverRow]> later;
+    in-out property <image> artwork;
+    in-out property <int> index;
+    in-out property <int> count;
+    in-out property <int> seconds: 20;
+    in-out property <bool> advance: true;
+    in-out property <float> elapsed;
+    in-out property <string> section;
+    in-out property <string> status;
+    in-out property <string> notice;
+    in-out property <bool> listing;
+    in-out property <bool> from-later;
+    in-out property <bool> loading;
+    in-out property <bool> editing;
+    in-out property <bool> playing;
+    in-out property <bool> analyzing;
+    in-out property <bool> saved;
+    in-out property <bool> liked;
+    in-out property <bool> private-mode;
+    callback action(DiscoverAction);
+    callback choose(int, bool);
+    out property <bool> ready: count > 0 && !listing && !loading;
+    out property <bool> writable: !private-mode && !editing && !loading;
+}
+
+export component DiscoverPanel inherits Rectangle {
+    background: Theme.panel;
+    forward-focus: keys;
+    init => { keys.focus(); QuickDiscover.action(DiscoverAction.enter); }
+    private property <bool> busy: QuickDiscover.loading || QuickDiscover.editing;
+    private property <bool> running: QuickDiscover.analyzing || QuickDiscover.playing;
+    private property <bool> can-skip: QuickDiscover.ready && QuickDiscover.index + 1 < QuickDiscover.count;
+    private property <bool> can-go-back: QuickDiscover.ready && QuickDiscover.index > 0;
+    function send(action: DiscoverAction) {
+        keys.focus();
+        QuickDiscover.action(action);
+    }
+    keys := FocusScope {
+        width: 100%; height: 100%;
+        key-pressed(e) => {
+            if e.modifiers.control || e.modifiers.alt || !QuickDiscover.ready { return reject; }
+            if e.text == Key.RightArrow {
+                if !e.repeat && root.can-skip { root.send(DiscoverAction.skip); }
+                return accept;
+            }
+            if e.text == Key.LeftArrow {
+                if !e.repeat && root.can-go-back { root.send(DiscoverAction.previous); }
+                return accept;
+            }
+            if e.text == Key.UpArrow || e.text == Key.DownArrow {
+                if !e.repeat && QuickDiscover.writable {
+                    root.send(e.text == Key.UpArrow ? DiscoverAction.like : DiscoverAction.save);
+                }
+                return accept;
+            }
+            if e.text == "r" || e.text == "R" || e.text == "к" || e.text == "К" {
+                if !e.repeat { root.send(DiscoverAction.replay); }
+                return accept;
+            }
+            if e.text == " " || e.text == Key.Return {
+                if !e.repeat { root.send(e.text == Key.Return ? DiscoverAction.full : (root.running ? DiscoverAction.stop : DiscoverAction.replay)); }
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 14px; spacing: 10px;
+            HorizontalLayout {
+                height: 36px; spacing: 8px; cross-axis-alignment: center;
+                Text {
+                    text: QuickDiscover.listing ? "Послушать потом" : "Быстрые открытия";
+                    color: Theme.text; font-size: 21px; font-weight: 600; horizontal-stretch: 1; overflow: elide;
+                }
+                if QuickDiscover.private-mode : Text { text: "Приватно · без лайков и сохранений"; color: Theme.orange; font-size: 12px; }
+                if QuickDiscover.listing || QuickDiscover.from-later : Button {
+                    text: "К открытиям"; enabled: !root.busy;
+                    clicked => { root.send(DiscoverAction.back); }
+                }
+                if !QuickDiscover.listing : Button {
+                    text: "На потом · \{QuickDiscover.later.length}"; enabled: !root.busy;
+                    clicked => { root.send(DiscoverAction.later); }
+                }
+                if !QuickDiscover.listing && !QuickDiscover.from-later : Button {
+                    text: QuickDiscover.loading ? "Подбираем…" : "Ещё подборка"; enabled: !root.busy;
+                    clicked => { root.send(DiscoverAction.refresh); }
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1; min-height: 296px; border-radius: 14px;
+                background: @linear-gradient(115deg, Theme.orange.mix(Theme.bg, 13%), Theme.bg 65%);
+                if QuickDiscover.listing : ScrollPort {
+                    if QuickDiscover.later.length == 0 : Rectangle {
+                        height: 100px;
+                        Text {
+                            text: QuickDiscover.loading ? "Получаем отложенные треки…" : "Здесь появятся песни, которые вы отложите на потом.";
+                            color: Theme.muted; horizontal-alignment: center; vertical-alignment: center;
+                        }
+                    }
+                    for row[i] in QuickDiscover.later : Rectangle {
+                        height: 62px; background: mod(i, 2) == 0 ? Theme.raised.with-alpha(40%) : transparent;
+                        HorizontalLayout {
+                            padding-left: 14px; padding-right: 10px; spacing: 10px; cross-axis-alignment: center;
+                            Text { text: "\{i+1}"; width: 26px; color: Theme.dim; }
+                            VerticalLayout {
+                                horizontal-stretch: 1; alignment: center; spacing: 3px;
+                                Text { text: row.title; color: Theme.text; font-weight: 600; overflow: elide; }
+                                Text { text: row.artist; color: Theme.muted; font-size: 13px; overflow: elide; }
+                            }
+                            Text { text: row.duration; color: Theme.muted; }
+                            Button {
+                                text: "Фрагмент"; enabled: !root.busy; accessible-label: "Фрагмент · " + row.title;
+                                clicked => { keys.focus(); QuickDiscover.choose(i, false); }
+                            }
+                            Button {
+                                text: "Убрать"; enabled: QuickDiscover.writable; accessible-label: "Убрать из отложенных · " + row.title;
+                                clicked => { QuickDiscover.choose(i, true); }
+                            }
+                        }
+                    }
+                }
+                if !QuickDiscover.listing && QuickDiscover.count == 0 : Text {
+                    text: QuickDiscover.loading ? "Ищем незнакомые записи…" : "Пока нет новых полных записей.\nОбновите подборку или откройте отложенные треки.";
+                    color: Theme.muted; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap;
+                }
+                if !QuickDiscover.listing && QuickDiscover.count > 0 : HorizontalLayout {
+                    padding: 16px; spacing: 22px; cross-axis-alignment: center;
+                    Rectangle {
+                        width: clamp(root.width * 0.34, 240px, 348px); height: 100%;
+                        CoverArt {
+                            width: min(parent.width, parent.height); height: self.width;
+                            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                            cover: QuickDiscover.artwork; has-cover: QuickDiscover.artwork.width > 0;
+                            mark: 70px; border-radius: 14px;
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1; alignment: center; spacing: 9px;
+                        Text {
+                            text: (QuickDiscover.from-later ? "ОТЛОЖЕННЫЕ" : QuickDiscover.card.catalog ? "КАТАЛОГ" : "БИБЛИОТЕКА")
+                                + "    ·    \{QuickDiscover.index + 1} / \{QuickDiscover.count}";
+                            color: Theme.orange; font-weight: 700; font-size: 12px;
+                        }
+                        Text { text: QuickDiscover.card.title; color: Theme.text; font-size: 25px; font-weight: 700; overflow: elide; }
+                        Text { text: QuickDiscover.card.artist; color: Theme.text; font-size: 17px; overflow: elide; }
+                        Text {
+                            text: QuickDiscover.card.duration + (QuickDiscover.card.album == "" ? "" : "  ·  " + QuickDiscover.card.album);
+                            color: Theme.muted; font-size: 13px; overflow: elide;
+                        }
+                        Rectangle {
+                            height: 57px;
+                            ScrollPort {
+                                Text { text: QuickDiscover.card.reason; color: Theme.muted; wrap: word-wrap; font-size: 14px; }
+                            }
+                        }
+                        Rectangle {
+                            height: 5px; border-radius: 3px; background: Theme.line;
+                            Rectangle {
+                                width: parent.width * clamp(QuickDiscover.elapsed / QuickDiscover.seconds, 0, 1); height: 100%;
+                                border-radius: 3px; background: Theme.orange;
+                            }
+                        }
+                        Text {
+                            text: QuickDiscover.analyzing ? "Ищем выразительный фрагмент…"
+                                : QuickDiscover.section == "" ? "По энергии и ритму записи"
+                                : QuickDiscover.section + "  ·  \{floor(QuickDiscover.elapsed)} / \{QuickDiscover.seconds} с";
+                            color: Theme.orange; font-size: 13px; overflow: elide;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Button { text: "← Назад"; enabled: root.can-go-back; clicked => { root.send(DiscoverAction.previous); } }
+                            Button {
+                                text: QuickDiscover.section == "" ? "Фрагмент" : "Повторить";
+                                enabled: QuickDiscover.ready && !QuickDiscover.analyzing;
+                                clicked => { root.send(DiscoverAction.replay); }
+                            }
+                            Button { text: "Стоп"; enabled: root.running; clicked => { root.send(DiscoverAction.stop); } }
+                            Button { text: "Пропустить →"; enabled: root.can-skip; clicked => { root.send(DiscoverAction.skip); } }
+                        }
+                    }
+                }
+            }
+            if !QuickDiscover.listing : HorizontalLayout {
+                spacing: 6px; height: 35px; cross-axis-alignment: center;
+                Button {
+                    text: QuickDiscover.liked ? "Убрать лайк" : "Нравится ↑"; enabled: QuickDiscover.ready && QuickDiscover.writable;
+                    clicked => { root.send(DiscoverAction.like); }
+                }
+                Button {
+                    text: QuickDiscover.saved ? "Убрать из списка" : "На потом ↓"; enabled: QuickDiscover.ready && QuickDiscover.writable;
+                    clicked => { root.send(DiscoverAction.save); }
+                }
+                Button { text: "Слушать целиком"; enabled: QuickDiscover.ready; clicked => { root.send(DiscoverAction.full); } }
+                Rectangle { horizontal-stretch: 1; }
+                CheckBox { text: "Автопереход"; checked <=> QuickDiscover.advance; }
+                Button {
+                    text: "−"; accessible-label: "Сократить фрагмент"; enabled: !root.running && QuickDiscover.seconds > 15;
+                    clicked => { QuickDiscover.seconds -= 5; QuickDiscover.section = ""; QuickDiscover.elapsed = 0; keys.focus(); }
+                }
+                Text { text: "\{QuickDiscover.seconds} с"; color: Theme.text; font-weight: 600; }
+                Button {
+                    text: "+"; accessible-label: "Удлинить фрагмент"; enabled: !root.running && QuickDiscover.seconds < 30;
+                    clicked => { QuickDiscover.seconds += 5; QuickDiscover.section = ""; QuickDiscover.elapsed = 0; keys.focus(); }
+                }
+            }
+            if !QuickDiscover.listing : Text {
+                text: "← → Треки   ·   Пробел — фрагмент / стоп   ·   R — повтор   ·   Enter — целиком   ·   Фрагменты ставят плеер на паузу и не попадают в историю";
+                color: Theme.muted; font-size: 12px; wrap: word-wrap;
+            }
+            Rectangle {
+                height: 42px;
+                ScrollPort {
+                    Text { text: QuickDiscover.status; color: Theme.orange; font-size: 13px; wrap: word-wrap; }
+                    Text { text: QuickDiscover.listing || QuickDiscover.from-later ? "" : QuickDiscover.notice; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
+                }
+            }
+        }
+    }
+}

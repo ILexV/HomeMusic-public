@@ -7,6 +7,7 @@ from app.api.schemas import PlaylistAddIn, PlaylistCreateIn, PlaylistOut, Playli
 from app.auth import current_user, user_navidrome
 from app.db import get_session
 from app.models import Track, User
+from app.plays import playlist_additions
 
 router = APIRouter(prefix="/api/playlists", tags=["playlists"])
 
@@ -54,6 +55,8 @@ async def add(playlist_id: str, body: PlaylistAddIn, user: User = Depends(curren
         await nd.update_playlist(playlist_id, add=ids)
     finally:
         await nd.aclose()
+    if not body.private:
+        await playlist_additions(s, user.id, ids)
     return {"ok": True, "added": len(ids)}
 
 

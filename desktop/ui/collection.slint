@@ -52,7 +52,7 @@ component CollectionRow inherits Rectangle {
             Glyph { kind: "play"; x: 11px; y: 11px; tint: Theme.on-accent; }
         }
         if !root.heading && !root.action : TileArt {
-            width: root.playlist ? 46px : 38px; height: self.width;
+            width: (root.playlist ? 46px : 38px) + Theme.space; height: self.width;
             index: root.item.source; cover-id: root.item.cover-id;
             icon: root.playlist ? "playlist" : "vinyl";
             preview: root.item.kind == "track" && root.active;
@@ -138,14 +138,15 @@ export component CollectionView inherits Rectangle {
     in property <[HomeRow]> rows;
     in property <[AlbumItem]> albums;
     in property <bool> playlists;
+    in property <float> entrance: 1;
     in-out property <length> scroll-y <=> flick.content-y;
     callback pick(int);
     callback like(int);
     private property <bool> grid: root.albums.length > 0;
     private property <int> count: root.grid ? root.albums.length : root.rows.length;
-    private property <int> columns: root.grid ? max(2, floor((flick.width + 8px) / 154px)) : 1;
+    private property <int> columns: root.grid ? max(2, floor((flick.width + 8px) / (154px + Theme.space * 4))) : 1;
     private property <length> stride: (flick.width + 8px) / root.columns;
-    private property <length> row-height: root.grid ? root.stride + 78px : root.playlists ? 66px : 52px;
+    private property <length> row-height: root.grid ? root.stride + 78px : (root.playlists ? 66px : 52px) + Theme.space * 2;
     private property <int> first: clamp(floor(-root.scroll-y / root.row-height) * root.columns, 0, root.count);
     private property <int> end: clamp(ceil((flick.height - root.scroll-y) / root.row-height) * root.columns, root.first, root.count);
     vertical-stretch: 1;
@@ -159,6 +160,7 @@ export component CollectionView inherits Rectangle {
     changed rows => { root.refresh(); }
     changed albums => { root.refresh(); }
     changed playlists => { root.scroll-y = 0px; }
+    changed row-height => { root.scroll-y = clamp(root.scroll-y, min(0px, flick.height - flick.content-height), 0px); }
     artwork := Timer {
         interval: 120ms; running: false;
         triggered => { if !CollectionArtwork.request(root.first, root.end, root.grid) { self.stop(); } }
@@ -169,6 +171,7 @@ export component CollectionView inherits Rectangle {
         content-height: ceil(root.count / root.columns) * root.row-height;
         for offset in root.end - root.first : cell := Rectangle {
             property <int> index: root.first + offset;
+            opacity: 0.4 + 0.6 * max(0, root.entrance - min(offset, 5) * 0.07 * (1 - root.entrance));
             x: mod(self.index, root.columns) * root.stride;
             y: floor(self.index / root.columns) * root.row-height;
             width: root.stride - 8px;

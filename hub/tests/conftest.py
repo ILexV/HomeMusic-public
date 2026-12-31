@@ -64,7 +64,7 @@ def hub_env(db_file: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> I
 
 
 def _clear_caches() -> None:
-    from app import accounts, config, google_auth, security
+    from app import accounts, config, google_auth, resources, security
     from app.library.navidrome import NavidromeAdmin, NavidromeHistory
     from app.mixes import sources, wave
     from app.providers import ytdlp
@@ -72,6 +72,7 @@ def _clear_caches() -> None:
     config.get_settings.cache_clear()
     security._fernet.cache_clear()
     accounts._failures.clear()
+    resources.reset()
     google_auth._keys.clear()
     NavidromeAdmin.forget_token()
     NavidromeHistory.forget_tokens()

@@ -107,6 +107,7 @@ pub struct Artist {
     pub id: String,
     pub name: String,
     pub album_count: u32,
+    pub cover_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -585,6 +586,35 @@ fn first_playlist(body: &Value) -> Option<(String, String)> {
     Some((id.to_string(), name))
 }
 
+/// Only request the image identities for one visible playlist. Do not keep
+/// track metadata or accept an image URL supplied by a playlist entry.
+pub(super) fn playlist_art(config: &ServerConfig, id: &str) -> Vec<String> {
+    if require_login(config).is_err() || id.is_empty() { return Vec::new(); }
+    let url = view_url(config, "getPlaylist.view", &format!("id={}", encode(id)));
+    let client = ureq::AgentBuilder::new().timeout(Duration::from_secs(6)).redirects(0).build();
+    let Some(body) = client.get(&url).call().ok().filter(|response| response.status() == 200)
+        .and_then(|response| serde_json::from_reader::<_, Value>(response.into_reader().take(4 * 1024 * 1024)).ok())
+    else { return Vec::new() };
+    playlist_art_ids(&body, id)
+}
+
+fn playlist_art_ids(body: &Value, id: &str) -> Vec<String> {
+    let playlist = &subsonic(body)["playlist"];
+    if !status_ok(body) || playlist["id"] != id { return Vec::new(); }
+    let tracks = &playlist["entry"];
+    let tracks = tracks.as_array().map_or(std::slice::from_ref(tracks), Vec::as_slice);
+    let mut art = Vec::new();
+    for row in tracks {
+        let Some(key) = ["coverArt", "id"].iter().find_map(|&field| row[field].as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 2048 && !s.contains("://"))) else { continue };
+        if !art.iter().any(|existing| existing == key) {
+            art.push(key.to_owned());
+            if art.len() == 4 { break; }
+        }
+    }
+    art
+}
+
 fn playlist_tracks(body: &Value) -> (String, Vec<LibraryTrack>) {
     let playlist = subsonic(body).pointer("/playlist");
     let name = playlist
@@ -686,6 +716,7 @@ fn artist_parts(value: &Value) -> Option<Artist> {
             name
         },
         album_count: number_field(value, "albumCount"),
+        cover_id: text_field(value, "coverArt"),
     })
 }
 
@@ -1023,11 +1054,23 @@ mod tests {
     }
 
     #[test]
+    fn playlist_tiles_are_distinct_bounded_and_tied_to_the_requested_list() {
+        let data = serde_json::json!({"status":"ok","playlist":{"id":"one","entry":[
+            {"coverArt":"a","id":"track-1"},{"coverArt":"a","id":"track-2"},
+            {"coverArt":"https://not-an-id","id":"b"},{},{"id":"c"},{"coverArt":"d"},{"coverArt":"e"}
+        ]}});
+        assert_eq!(playlist_art_ids(&data, "one"), ["a", "b", "c", "d"]);
+        assert!(playlist_art_ids(&data, "other").is_empty());
+        let one = serde_json::json!({"status":"ok","playlist":{"id":"one","entry":{"id":"only"}}});
+        assert_eq!(playlist_art_ids(&one, "one"), ["only"]);
+    }
+
+    #[test]
     fn reads_artists_albums_and_a_search() {
         let artists = serde_json::json!({
             "subsonic-response": {"status": "ok", "artists": {"index": [
                 {"name": "D", "artist": [
-                    {"id": "ar1", "name": "Damned Anthem", "albumCount": 2},
+                    {"id": "ar1", "name": "Damned Anthem", "albumCount": 2, "coverArt": "ar-photo"},
                     {"id": "ar2", "name": "Другой", "albumCount": 1}
                 ]},
                 {"name": "E", "artist": {"id": "ar3", "name": "Escala", "albumCount": 4}}
@@ -1036,6 +1079,8 @@ mod tests {
         let artists = artists_from_body(&artists);
         assert_eq!(artists.len(), 3);
         assert_eq!(artists[0].name, "Damned Anthem");
+        assert_eq!(artists[0].cover_id, "ar-photo");
+        assert!(artists[1].cover_id.is_empty());
         assert_eq!(artists[2].album_count, 4);
 
         let albums = serde_json::json!({

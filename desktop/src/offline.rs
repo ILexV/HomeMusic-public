@@ -1,13 +1,18 @@
-//! Desktop-only, account-scoped full recordings. Network and mutations run on one worker.
-//! Explicit Save pins recordings; Cache queue downloads evictable recordings. Playback does
-//! not silently download anything. Only canonical metadata is persisted, never stream URLs.
+//! Desktop-only account storage. One worker serializes audio and quota changes. Automatic
+//! sources are opt-in and evictable; explicit saves pin. Never store stream URLs or credentials.
+mod automatic;
+mod likes;
+mod space;
+pub(crate) use likes::{overlay, toggle_album, toggle_discovery, toggle_track};
+pub(crate) use space::available;
+use automatic::{Change, Plan};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -23,18 +28,26 @@ const INDEX_ERROR: &str = "Индекс офлайн повреждён или �
 
 #[derive(Clone, PartialEq, Eq)]
 struct Entry { key: String, item: Item, bytes: u64, pinned: bool, touched: u64, recording: String }
-struct Index { entries: Vec<Entry>, quota: u64, writable: bool }
-#[derive(Clone)]
-struct View { entries: Vec<Entry>, quota: u64, status: String, busy: bool, progress: i32, revision: u64, list_revision: u64 }
+struct Index { entries: Vec<Entry>, quota: u64, writable: bool, reserved: HashSet<String> }
+struct View {
+    entries: Vec<Entry>, quota: u64, status: String, busy: bool, progress: i32,
+    revision: u64, list_revision: u64, auto_revision: u64, auto: automatic::Info,
+}
 
 enum Command {
     Save(Vec<Item>, bool, u64, Arc<Preferences>), Pin(String, bool), Remove(String), Clear, Quota(u64), Refresh,
+    Configure(Change), Heard(Item), Auto(Vec<Item>, u64, Arc<Preferences>),
 }
 
 pub(crate) struct Cache {
     root: PathBuf,
     view: Mutex<View>,
     protected: Mutex<Option<String>>,
+    likes: Mutex<likes::Journal>,
+    heard_attempt: Mutex<String>,
+    auto_queued: AtomicBool,
+    auto_running: AtomicBool,
+    block_auto: AtomicBool,
     epoch: AtomicU64,
     tx: mpsc::SyncSender<Command>,
     receiver: Mutex<Option<mpsc::Receiver<Command>>>,
@@ -46,8 +59,16 @@ fn recording_key(file: Option<&str>) -> String {
     file.map(|file| format!("{:x}", Md5::digest(file.as_bytes()))).unwrap_or_default()
 }
 
+fn private(hub: &crate::HubState) -> bool { hub.private_mode.get() || hub.listening.borrow().private_attempt() }
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().count() <= 64 && !id.contains("://") && !id.contains(['?', '&', '#'])
+        && !id.chars().any(char::is_control)
+}
 fn key(item: &Item) -> Option<String> {
     // Library ids and online refs occupy different namespaces. Local paths are not catalog ids.
+    if (!item.id.is_empty() && !valid_id(&item.id)) || (!item.listen_ref.is_empty() && !valid_id(&item.listen_ref)) {
+        return None;
+    }
     let identity = if !item.id.is_empty() { format!("nd:{}", item.id) }
         else if !item.listen_ref.is_empty() { format!("ref:{}", item.listen_ref) }
         else { return None };
@@ -78,24 +99,32 @@ fn parse_item(value: &Value) -> Option<Item> {
         duration_s: value.get("duration_s").and_then(Value::as_u64).unwrap_or(0).min(u32::MAX as u64) as u32 };
     Some(item)
 }
-fn persist(root: &Path, index: &Index) -> Result<(), String> {
-    if !index.writable { return Err("Хранилище недоступно; очистите его для восстановления".into()) }
-    let entries: Vec<Value> = index.entries.iter().map(|e| json!({"item": item_json(&e.item), "bytes": e.bytes,
-        "pinned": e.pinned, "touched": e.touched, "recording": e.recording})).collect();
-    let bytes = serde_json::to_vec(&json!({"version": 1, "quota": index.quota, "entries": entries})).map_err(|_| disk_error())?;
-    let temp = root.join("index.pending");
-    let mut file = File::create(&temp).map_err(|_| disk_error())?;
-    file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|_| disk_error())?;
-    drop(file);
-    fs::rename(temp, root.join("index.json")).map_err(|_| disk_error())?;
+fn read_json(root: &Path, name: &str) -> Result<Option<Value>, String> {
+    match fs::read(root.join(name)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|_| format!("Повреждён файл офлайн: {name}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(format!("Не удалось прочитать файл офлайн: {name}")),
+    }
+}
+fn write_json(root: &Path, name: &str, body: &Value) -> Result<(), String> {
+    let mut file = tempfile::Builder::new().prefix("offline-").suffix(".pending").tempfile_in(root).map_err(|_| disk_error())?;
+    let bytes = serde_json::to_vec(body).map_err(|_| disk_error())?;
+    file.write_all(&bytes).and_then(|_| file.as_file().sync_all()).map_err(|_| disk_error())?;
+    file.persist(root.join(name)).map_err(|_| disk_error())?;
     #[cfg(unix)]
     File::open(root).and_then(|f| f.sync_all()).map_err(|_| disk_error())?;
     Ok(())
 }
+fn persist(root: &Path, index: &Index) -> Result<(), String> {
+    if !index.writable { return Err("Хранилище недоступно; очистите его для восстановления".into()) }
+    let entries: Vec<Value> = index.entries.iter().map(|e| json!({"item": item_json(&e.item), "bytes": e.bytes,
+        "pinned": e.pinned, "touched": e.touched, "recording": e.recording})).collect();
+    write_json(root, "index.json", &json!({"version": 1, "quota": index.quota, "entries": entries}))
+}
 fn load(root: &Path) -> Result<Index, String> {
     fs::create_dir_all(root).map_err(|_| disk_error())?;
     let path = root.join("index.json");
-    let mut index = Index { entries: Vec::new(), quota: DEFAULT_QUOTA, writable: true };
+    let mut index = Index { entries: Vec::new(), quota: DEFAULT_QUOTA, writable: true, reserved: HashSet::new() };
     let bytes = match fs::read(path) {
         Ok(bytes) => Some(bytes),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -109,6 +138,7 @@ fn load(root: &Path) -> Result<Index, String> {
         }
         Err(_) => return Err(disk_error()),
     };
+    let first_launch = bytes.is_none();
     if let Some(bytes) = bytes {
         let body: Value = serde_json::from_slice(&bytes).map_err(|_| INDEX_ERROR)?;
         if body["version"].as_u64() != Some(1) { return Err("Неизвестная версия офлайн-хранилища".into()) }
@@ -137,11 +167,13 @@ fn load(root: &Path) -> Result<Index, String> {
     for entry in fs::read_dir(root).map_err(|_| disk_error())? {
         let entry = entry.map_err(|_| disk_error())?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".part") || name == "index.pending" || (name.ends_with(".audio") && !known.contains(&name)) {
+        if name.ends_with(".part") || name == "index.pending" || (name.starts_with("offline-") && name.ends_with(".pending"))
+            || (name.ends_with(".audio") && !known.contains(&name)) {
             fs::remove_file(entry.path()).map_err(|_| disk_error())?;
         }
     }
-    persist(root, &index)?;
+    // Reopening an existing account must still permit playback on a full disk.
+    if first_launch { persist(root, &index)?; }
     Ok(index)
 }
 
@@ -150,11 +182,14 @@ impl Cache {
     fn at(root: PathBuf) -> Arc<Self> {
         let (index, status) = match load(&root) {
             Ok(index) => (index, "Сохраняйте трек или очередь; кэш очереди можно вытеснять автоматически".into()),
-            Err(error) => (Index { entries: Vec::new(), quota: DEFAULT_QUOTA, writable: false }, error),
+            Err(error) => (Index { entries: Vec::new(), quota: DEFAULT_QUOTA, writable: false, reserved: HashSet::new() }, error),
         };
         let (tx, rx) = mpsc::sync_channel(16);
-        Arc::new(Self { root, view: Mutex::new(View { entries: index.entries.clone(), quota: index.quota, status,
-            busy: false, progress: 0, revision: 1, list_revision: 1 }), protected: Mutex::new(None), epoch: AtomicU64::new(1),
+        let likes = Mutex::new(likes::Journal::open(&root));
+        Arc::new(Self { root, likes, view: Mutex::new(View { entries: index.entries.clone(), quota: index.quota, status,
+            busy: false, progress: 0, revision: 1, list_revision: 1, auto_revision: 1, auto: automatic::Info::default() }),
+            protected: Mutex::new(None), epoch: AtomicU64::new(1), heard_attempt: Mutex::new(String::new()),
+            auto_queued: AtomicBool::new(false), auto_running: AtomicBool::new(false), block_auto: AtomicBool::new(false),
             tx, receiver: Mutex::new(Some(rx)), initial: Mutex::new(Some(index)) })
     }
     pub(crate) fn local_path(&self, item: &Item, prefs: Option<&Preferences>) -> Option<String> {
@@ -170,13 +205,36 @@ impl Cache {
         let metadata = fs::symlink_metadata(&path).ok()?;
         (metadata.file_type().is_file() && metadata.len() == bytes).then(|| path.to_string_lossy().into_owned())
     }
+    pub(crate) fn revision(&self) -> u64 { self.view.lock().unwrap().list_revision }
+    pub(crate) fn source_changed(&self, item: &Item, prefs: &Preferences, target: &str) -> bool {
+        let was_local = Path::new(target).parent() == Some(self.root.as_path());
+        was_local != self.local_path(item, Some(prefs)).is_some()
+    }
     pub(crate) fn protect_current(&self, item: Option<&Item>) { *self.protected.lock().unwrap() = item.and_then(key); }
+    // Called by the listener only for non-private attempts, using its seek-free measurement.
+    pub(crate) fn listened(&self, item: &Item, attempt: &str, listened_ms: u64) {
+        let threshold = if item.duration_s == 0 { 30_000 } else { (u64::from(item.duration_s) * 500).min(30_000) };
+        if listened_ms < threshold { return; }
+        let mut last = self.heard_attempt.lock().unwrap();
+        if last.as_str() == attempt { return; }
+        let view = self.view.lock().unwrap();
+        if !view.auto.frequent && view.entries.is_empty() { return; }
+        let Some(id) = key(item) else { return; };
+        if !view.auto.frequent && !view.entries.iter().any(|e| e.key == id) { return; }
+        drop(view);
+        if self.tx.try_send(Command::Heard(canonical(item))).is_ok() { attempt.clone_into(&mut *last); }
+    }
+    fn changed(&self) { self.view.lock().unwrap().revision += 1; }
     fn publish(&self, index: &Index) {
         let mut view = self.view.lock().unwrap();
-        if view.entries != index.entries {
-            view.entries = index.entries.clone();
+        // LRU timestamps are private to the worker. A listen doesn't invalidate every
+        // row, playlist count, and prepared deck just because its timestamp changed.
+        let same = view.entries.len() == index.entries.len() && view.entries.iter().zip(&index.entries)
+            .all(|(a, b)| a.key == b.key && a.bytes == b.bytes && a.pinned == b.pinned && a.recording == b.recording);
+        if !same {
+            view.entries.clone_from(&index.entries);
             view.list_revision = view.list_revision.wrapping_add(1);
-        }
+        } else if view.quota == index.quota { return; }
         view.quota = index.quota;
         view.revision = view.revision.wrapping_add(1);
     }
@@ -201,6 +259,7 @@ impl Cache {
         let mut index = self.initial.lock().unwrap().take().unwrap();
         let cache = self.clone();
         std::thread::spawn(move || {
+            let mut plan = Plan::load(&cache);
             while let Ok(command) = rx.recv() {
                 let result = match command {
                     Command::Save(items, pinned, epoch, prefs) => cache.save_batch(&mut index, items, pinned, epoch, &config, &hub, &prefs),
@@ -213,8 +272,21 @@ impl Cache {
                         }
                         result.map(|_| if pinned { "Запись закреплена".into() } else { "Закрепление снято; запись остаётся доступной до вытеснения".into() })
                     }
-                    Command::Remove(key) => cache.remove(&mut index, &key).map(|_| "Локальная копия удалена; очередь не изменена".into()),
-                    Command::Clear => cache.clear(&mut index),
+                    Command::Remove(key) => cache.remove(&mut index, &key).map(|_| {
+                        plan.remove(key);
+                        "Копия удалена. Автокэш пропустит её до обновления или перезапуска".into()
+                    }),
+                    Command::Clear => plan.clear(&cache).and_then(|_| cache.clear(&mut index)),
+                    Command::Configure(change) => plan.change(change, &cache, &hub),
+                    Command::Heard(item) => plan.heard(&cache, &mut index, item),
+                    Command::Auto(queue, epoch, prefs) => {
+                        cache.auto_running.store(true, Ordering::Release);
+                        let result = plan.step(&cache, &mut index, queue, epoch, &config, &hub, &prefs);
+                        index.reserved.clear();
+                        cache.auto_running.store(false, Ordering::Release);
+                        cache.auto_queued.store(false, Ordering::Release);
+                        result
+                    }
                     Command::Quota(quota) => cache.set_quota(&mut index, quota).map(|_| "Лимит сохранён".into()),
                     Command::Refresh => cache.reconcile(&mut index).map(|_| String::new()),
                 };
@@ -236,37 +308,59 @@ impl Cache {
             index.writable = true;
             if let Err(error) = persist(&self.root, index) { index.writable = false; return Err(error) }
         }
-        let keys: Vec<String> = index.entries.iter().map(|e| e.key.clone()).collect();
+        // One inventory commit, even for a playlist containing thousands of copies.
         let mut result = Ok("Хранилище очищено".into());
-        for key in keys { if let Err(error) = self.remove(index, &key) { result = Err(error); } }
+        index.entries.retain(|entry| match self.unlink(&entry.key) {
+            Ok(()) => false,
+            Err(error) => { result = Err(error); true }
+        });
+        persist(&self.root, index)?;
         result
     }
     fn reconcile(&self, index: &mut Index) -> Result<(), String> {
         let before = index.entries.len();
-        index.entries.retain(|e| fs::symlink_metadata(audio_path(&self.root, &e.key)).map(|m| m.file_type().is_file() && m.len() == e.bytes).unwrap_or(false));
+        let mut failed = false;
+        index.entries.retain(|e| match fs::symlink_metadata(audio_path(&self.root, &e.key)) {
+            Ok(m) if m.file_type().is_file() && m.len() == e.bytes => true,
+            // Never release budget for a truncated or replaced file until it is gone.
+            Ok(_) => match self.unlink(&e.key) {
+                Ok(()) => false,
+                Err(_) => { failed = true; true }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => { failed = true; true }
+        });
         if before != index.entries.len() { persist(&self.root, index)?; }
+        if failed { return Err("Не удалось проверить офлайн-записи; проверьте доступ к диску".into()); }
         Ok(())
     }
-    fn remove(&self, index: &mut Index, key: &str) -> Result<(), String> {
-        if !index.writable { return Err(INDEX_ERROR.into()) }
+    fn unlink(&self, key: &str) -> Result<(), String> {
         // Keep this lock through deletion so playback protection cannot race eviction.
         let protected = self.protected.lock().unwrap();
         if protected.as_deref() == Some(key) { return Err("Текущий трек сохранён: переключите трек перед удалением его локальной копии".into()) }
-        let path = audio_path(&self.root, key);
-        match fs::remove_file(path) { Ok(()) => {}, Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}, Err(_) => return Err(disk_error()) }
+        match fs::remove_file(audio_path(&self.root, key)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(disk_error()),
+        }
+    }
+    fn remove(&self, index: &mut Index, key: &str) -> Result<(), String> {
+        if !index.writable { return Err(INDEX_ERROR.into()) }
+        if !index.entries.iter().any(|e| e.key == key) { return Err("Офлайн-копия отсутствует".into()); }
+        self.unlink(key)?;
         index.entries.retain(|e| e.key != key);
-        drop(protected);
         persist(&self.root, index)
     }
     fn make_room(&self, index: &mut Index, incoming: u64) -> Result<(), String> {
         let protected = self.protected.lock().unwrap().clone();
-        let required: u64 = index.entries.iter().filter(|e| e.pinned || protected.as_deref() == Some(&e.key)).map(|e| e.bytes).sum();
+        let required: u64 = index.entries.iter().filter(|e| e.pinned || index.reserved.contains(&e.key)
+            || protected.as_deref() == Some(&e.key)).map(|e| e.bytes).sum();
         if required.saturating_add(incoming) > index.quota { return Err(QUOTA_ERROR.into()) }
         loop {
             let used: u64 = index.entries.iter().map(|e| e.bytes).sum();
             if used.saturating_add(incoming) <= index.quota { return Ok(()) }
             let protected = self.protected.lock().unwrap().clone();
-            let candidate = index.entries.iter().filter(|e| !e.pinned && protected.as_deref() != Some(&e.key))
+            let candidate = index.entries.iter().filter(|e| !e.pinned && !index.reserved.contains(&e.key) && protected.as_deref() != Some(&e.key))
                 .min_by_key(|e| e.touched).map(|e| e.key.clone()).ok_or_else(|| QUOTA_ERROR.to_string())?;
             self.remove(index, &candidate)?;
             self.publish(index);
@@ -283,7 +377,11 @@ impl Cache {
         Ok(())
     }
     fn check_cancel(&self, epoch: u64) -> Result<(), String> {
-        if self.epoch.load(Ordering::SeqCst) != epoch { Err("Загрузка отменена; завершённые записи сохранены".into()) } else { Ok(()) }
+        if self.epoch.load(Ordering::SeqCst) != epoch { return Err("Загрузка отменена; завершённые записи сохранены".into()); }
+        if self.auto_running.load(Ordering::Acquire) && self.block_auto.load(Ordering::Acquire) {
+            return Err("Автокэш приостановлен".into());
+        }
+        Ok(())
     }
     fn save_batch(&self, index: &mut Index, items: Vec<Item>, pinned: bool, epoch: u64, config: &ServerConfig, hub: &Hub, prefs: &Preferences) -> Result<String, String> {
         if !index.writable { return Err("Хранилище недоступно; очистите его для восстановления".into()) }
@@ -321,13 +419,17 @@ impl Cache {
             if result.is_err() { index.entries[position].pinned = previous; }
             return result;
         }
+        self.check_cancel(epoch)?;
+        space::check(&self.root, 1)?;
         let response = if file.is_some() {
             // The Hub retains the preferred candidate even after its search offer expires.
             hub.full_stream(&crate::recordings::reference(item).ok_or("Нет ссылки на песню")?)?
         } else if !item.id.is_empty() {
-            ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(8)).timeout_read(Duration::from_secs(20))
+            let response = ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(8)).timeout_read(Duration::from_secs(20))
                 .timeout(Duration::from_secs(600)).build().get(&crate::navidrome::stream_url(config, &item.id)).call()
-                .map_err(|_| "Не удалось загрузить полный трек из библиотеки".to_string())?
+                .map_err(|_| "Не удалось загрузить полный трек из библиотеки".to_string())?;
+            if response.status() != 200 { return Err("Полная запись из библиотеки недоступна".into()); }
+            response
         } else { hub.full_stream(&item.listen_ref)? };
         self.check_cancel(epoch)?;
         let content_type = response.header("Content-Type").unwrap_or("").to_ascii_lowercase();
@@ -340,11 +442,12 @@ impl Cache {
     fn store_reader(&self, index: &mut Index, item: &Item, pinned: bool, epoch: u64, mut reader: impl Read, expected: Option<u64>, recording: Option<&str>) -> Result<(), String> {
         self.check_cancel(epoch)?;
         let key = key(item).unwrap();
-        if let Some(bytes) = expected { self.make_room(index, bytes)?; }
+        space::check(&self.root, expected.unwrap_or(1))?;
         let temp = self.root.join(format!("{key}.part"));
         let result = (|| {
             let mut file = File::create(&temp).map_err(|_| disk_error())?;
             let mut bytes = 0u64;
+            let mut disk_check = 0u64;
             let mut last_progress = std::time::Instant::now();
             let mut buffer = [0u8; 64 * 1024];
             loop {
@@ -353,7 +456,15 @@ impl Cache {
                 if count == 0 { break }
                 bytes = bytes.saturating_add(count as u64);
                 if expected.is_some_and(|n| bytes > n) { return Err("Неверный размер загрузки; запись не сохранена".into()) }
-                if expected.is_none() { self.make_room(index, bytes)?; }
+                self.check_cancel(epoch)?;
+                if bytes > disk_check {
+                    let remaining = expected.map_or(MIB, |n| n - bytes + count as u64);
+                    space::check(&self.root, remaining.min(MIB))?;
+                    disk_check = bytes - count as u64 + MIB;
+                }
+                // A disconnected server can return headers and then disappear. Do not
+                // evict playable recordings before the first audio bytes arrive.
+                if bytes == count as u64 || expected.is_none() { self.make_room(index, expected.unwrap_or(bytes))?; }
                 file.write_all(&buffer[..count]).map_err(|_| disk_error())?;
                 if last_progress.elapsed() >= Duration::from_millis(250) {
                     let progress = expected.filter(|n| *n > 0).map(|n| ((bytes.saturating_mul(100) / n).min(99)) as i32).unwrap_or(0);
@@ -464,25 +575,90 @@ pub(crate) struct State {
     rows: RefCell<Vec<Entry>>,
     revision: Cell<u64>,
     list_revision: Cell<u64>,
+    auto_revision: Cell<u64>,
+    recording_revision: Cell<u64>,
+    protected_token: Cell<Option<u64>>,
+    paused: Cell<bool>,
+    private: Cell<bool>,
+    likes: RefCell<likes::Reconcile>,
     ticks: Cell<u32>,
 }
 impl State {
     fn cache(&self) -> &Arc<Cache> { &self.ctx.hub.offline }
-    fn render(&self) {
-        self.cache().protect_current(self.ctx.queue.borrow().current());
+    fn schedule(&self) {
+        use crate::player::PlaybackPhase;
+        let cache = self.cache();
+        let hub = &self.ctx.hub;
+        self.likes.borrow_mut().tick(hub);
+        let queue = self.ctx.queue.borrow();
+        let token = queue.current_token();
+        if self.protected_token.replace(token) != token { cache.protect_current(queue.current()); }
         let tick = self.ticks.get().wrapping_add(1); self.ticks.set(tick);
-        if tick % 20 == 0 && !self.cache().view.lock().unwrap().busy {
-            let _ = self.cache().tx.try_send(Command::Refresh);
+        let private = private(hub);
+        if self.private.replace(private) != private { cache.changed(); }
+        let paused = private || self.paused.get();
+        if paused { cache.block_auto.store(true, Ordering::Release); }
+        if tick % 12 != 0 { return; }
+        let view = cache.view.lock().unwrap();
+        if !view.busy && tick % 240 == 0 && !view.entries.is_empty() { let _ = cache.tx.try_send(Command::Refresh); }
+        if !view.auto.enabled() || paused { return; }
+        let ahead = view.auto.ahead;
+        let busy = view.busy;
+        drop(view);
+        let phase = self.ctx.player.borrow().snapshot().phase;
+        let waiting = matches!(phase, PlaybackPhase::Loading | PlaybackPhase::Buffering);
+        cache.block_auto.store(waiting, Ordering::Release);
+        if waiting || busy || cache.auto_queued.swap(true, Ordering::AcqRel) { return; }
+        let items = if ahead { automatic::upcoming(&queue) } else { Vec::new() };
+        let epoch = cache.epoch.load(Ordering::SeqCst);
+        if cache.tx.try_send(Command::Auto(items, epoch, hub.recordings.borrow().clone())).is_err() {
+            cache.auto_queued.store(false, Ordering::Release);
         }
+    }
+    fn render(&self) {
+        self.schedule();
         let Some(tools) = self.tools.upgrade() else { return };
         let view = self.cache().view.lock().unwrap();
-        if view.revision == self.revision.get() { return }
+        let recording_revision = self.ctx.hub.recording_revision.get();
+        let prefs_changed = self.recording_revision.replace(recording_revision) != recording_revision;
+        if view.revision == self.revision.get() && !prefs_changed { return }
         self.revision.set(view.revision);
+        let auto = tools.global::<crate::OfflineAuto>();
+        auto.set_frequent(view.auto.frequent);
+        auto.set_ahead(view.auto.ahead);
+        auto.set_enabled(view.auto.enabled());
+        auto.set_paused(self.paused.get());
+        let mode = if !view.auto.enabled() { "Автокэш отключён" }
+            else if self.private.get() { "Пауза: приватный режим" }
+            else if self.paused.get() { "Автокэш на паузе" }
+            else { "Автокэш включён" };
+        auto.set_summary(format!("{mode} · Частые: {} · Плейлисты: {}", view.auto.repeated, view.auto.mirrors).into());
+        auto.set_like_status(self.cache().likes.lock().unwrap().status().into());
+        let lists_changed = self.auto_revision.replace(view.auto_revision) != view.auto_revision;
+        if lists_changed || prefs_changed || self.list_revision.get() != view.list_revision {
+            let prefs = self.ctx.hub.recordings.borrow();
+            let cached: std::collections::HashMap<_, _> = if view.auto.mirrors == 0 { Default::default() }
+                else { view.entries.iter().map(|e| (e.key.as_str(), e.recording.as_str())).collect() };
+            let lists: Vec<_> = view.auto.choices.iter().map(|choice| {
+                let (ready, detail) = if let Some(items) = &choice.items {
+                    let ready = items.iter().filter(|item| key(item).and_then(|id| cached.get(id.as_str()).copied())
+                        .is_some_and(|file| !prefs.known || file == recording_key(prefs.selected(item)))).count();
+                    let mut detail = format!("Без сети: {ready} из {}", items.len());
+                    if !choice.detail.is_empty() { detail.push_str(" · "); detail.push_str(&choice.detail); }
+                    (ready, detail)
+                } else { (0, choice.detail.clone()) };
+                crate::OfflinePlaylist { playlist_id: choice.id.as_str().into(), title: choice.title.as_str().into(),
+                    selected: choice.items.is_some(), ready: ready as i32, detail: detail.into() }
+            }).collect();
+            auto.set_playlists(ModelRc::new(VecModel::from(lists)));
+        }
         let used: u64 = view.entries.iter().map(|e| e.bytes).sum();
+        let pinned: u64 = view.entries.iter().filter(|e| e.pinned).map(|e| e.bytes).sum();
         tools.set_offline_status(view.status.clone().into());
         tools.set_offline_busy(view.busy);
         tools.set_offline_progress(view.progress);
-        tools.set_offline_usage(format!("{:.1} / {:.0} МиБ · {} записей", used as f64 / MIB as f64, view.quota as f64 / MIB as f64, view.entries.len()).into());
+        tools.set_offline_usage(format!("{:.1} / {:.0} МиБ · закреплено {:.1} МиБ · записей: {}", used as f64 / MIB as f64,
+            view.quota as f64 / MIB as f64, pinned as f64 / MIB as f64, view.entries.len()).into());
         let quota = (view.quota / MIB).min(i32::MAX as u64) as i32;
         if tools.get_offline_quota_mib() != quota { tools.set_offline_quota_mib(quota); }
         if self.list_revision.get() == view.list_revision { return }
@@ -504,17 +680,35 @@ impl State {
         let items = if current { queue.current().cloned().into_iter().collect() } else { queue.items().to_vec() };
         self.cache().send(Command::Save(items, pinned, self.cache().epoch.load(Ordering::SeqCst), self.ctx.hub.recordings.borrow().clone()));
     }
+    fn play_list(&self, selected: &str) {
+        let view = self.cache().view.lock().unwrap();
+        let Some(choice) = view.auto.choices.iter().find(|choice| choice.id == selected) else { return; };
+        let Some(playlist) = choice.items.clone() else { return; };
+        let title = choice.title.clone();
+        drop(view);
+        let prefs = self.ctx.hub.recordings.borrow().clone();
+        let items: Vec<_> = playlist.iter().filter(|item| self.cache().local_path(item, Some(&prefs)).is_some()).cloned().collect();
+        if items.is_empty() {
+            self.cache().status("В плейлисте пока нет доступных копий выбранных версий", false, 0);
+            self.cache().send(Command::Refresh);
+            return;
+        }
+        let mut queue = Queue::from_tracks(title, items);
+        queue.set_context(format!("playlist:{selected}"));
+        queue.select(0);
+        self.ctx.launch_queue(queue, crate::queue::Start::Manual);
+    }
     fn play(&self, selected: &str) {
         let entries = self.rows.borrow();
         let mut items = Vec::new();
         let mut selected_index = None;
         for entry in entries.iter() {
-            if self.cache().local_path(&entry.item, None).is_none() { continue }
+            if self.cache().local_path(&entry.item, Some(&self.ctx.hub.recordings.borrow())).is_none() { continue }
             if entry.key == selected { selected_index = Some(items.len()); }
             // Keep canonical metadata. A changed personal choice supersedes a stale copy.
             items.push(entry.item.clone());
         }
-        let Some(index) = selected_index else { self.cache().status("Локальный файл удалён; обновите список", false, 0); self.cache().send(Command::Refresh); return };
+        let Some(index) = selected_index else { self.cache().status("Файл отсутствует или выбрана другая версия. Обновите список или сохраните трек заново", false, 0); self.cache().send(Command::Refresh); return };
         let mut queue = Queue::from_tracks("Офлайн", items);
         queue.set_context("library");
         queue.select(index);
@@ -526,7 +720,28 @@ impl State {
 pub(crate) fn bind(ctx: &crate::feature_context::Context, tools: &crate::ToolsWindow) -> Rc<State> {
     ctx.hub.offline.start((*ctx.config).clone(), ctx.hub.hub.clone());
     let state = Rc::new(State { timer: slint::Timer::default(), ctx: ctx.clone(), tools: tools.as_weak(),
-        rows: RefCell::new(Vec::new()), revision: Cell::new(0), list_revision: Cell::new(0), ticks: Cell::new(0) });
+        rows: RefCell::new(Vec::new()), revision: Cell::new(0), list_revision: Cell::new(0), ticks: Cell::new(0),
+        auto_revision: Cell::new(0), recording_revision: Cell::new(0), protected_token: Cell::new(None),
+        paused: Cell::new(false), private: Cell::new(false),
+        likes: RefCell::new(likes::Reconcile::open(&ctx.hub)) });
+    if let Some(ui) = ctx.ui.upgrade() { crate::refresh_track_likes(&ui, &ctx.queue.borrow(), &ctx.hub); }
+    let auto = tools.global::<crate::OfflineAuto>();
+    let weak = Rc::downgrade(&state);
+    auto.on_set_frequent(move |enabled| { if let Some(s) = weak.upgrade() { s.cache().send(Command::Configure(Change::Frequent(enabled))); } });
+    let weak = Rc::downgrade(&state);
+    auto.on_set_ahead(move |enabled| { if let Some(s) = weak.upgrade() { s.cache().send(Command::Configure(Change::Ahead(enabled))); } });
+    let weak = Rc::downgrade(&state);
+    auto.on_lists(move || { if let Some(s) = weak.upgrade() { s.cache().send(Command::Configure(Change::Lists)); } });
+    let weak = Rc::downgrade(&state);
+    auto.on_select_list(move |id| { if let Some(s) = weak.upgrade() { s.cache().send(Command::Configure(Change::Choose(id.to_string()))); } });
+    let weak = Rc::downgrade(&state);
+    auto.on_play_list(move |id| { if let Some(s) = weak.upgrade() { s.play_list(id.as_str()); } });
+    let weak = Rc::downgrade(&state);
+    auto.on_pause(move || { if let Some(s) = weak.upgrade() {
+        s.paused.set(!s.paused.get());
+        if s.paused.get() { s.cache().block_auto.store(true, Ordering::Release); }
+        s.cache().changed();
+    } });
     let weak = Rc::downgrade(&state);
     tools.on_offline_save_current(move || { if let Some(s) = weak.upgrade() { s.save(true, true); } });
     let weak = Rc::downgrade(&state);
@@ -534,7 +749,10 @@ pub(crate) fn bind(ctx: &crate::feature_context::Context, tools: &crate::ToolsWi
     let weak = Rc::downgrade(&state);
     tools.on_offline_cache_queue(move || { if let Some(s) = weak.upgrade() { s.save(false, false); } });
     let weak = Rc::downgrade(&state);
-    tools.on_offline_cancel(move || { if let Some(s) = weak.upgrade() { s.cache().cancel(); } });
+    tools.on_offline_cancel(move || { if let Some(s) = weak.upgrade() {
+        if s.cache().auto_running.load(Ordering::Acquire) { s.paused.set(true); }
+        s.cache().cancel();
+    } });
     let weak = Rc::downgrade(&state);
     tools.on_offline_play(move |key| { if let Some(s) = weak.upgrade() { s.play(key.as_str()); } });
     let weak = Rc::downgrade(&state);
@@ -552,7 +770,11 @@ pub(crate) fn bind(ctx: &crate::feature_context::Context, tools: &crate::ToolsWi
         if mib > 0 { s.cache().send(Command::Quota(mib as u64 * MIB)); }
     } });
     let weak = Rc::downgrade(&state);
-    tools.on_offline_refresh(move || { if let Some(s) = weak.upgrade() { s.cache().send(Command::Refresh); } });
+    tools.on_offline_refresh(move || { if let Some(s) = weak.upgrade() {
+        s.likes.borrow_mut().retry();
+        s.cache().send(Command::Refresh);
+        s.cache().send(Command::Configure(Change::Retry));
+    } });
     let weak = Rc::downgrade(&state);
     state.timer.start(slint::TimerMode::Repeated, Duration::from_millis(250), move || { if let Some(s) = weak.upgrade() { s.render(); } });
     state.render();
@@ -612,6 +834,82 @@ mod tests {
         assert!(save(&cache, &mut index, "blocked", true).is_err()); assert_eq!(index.entries.len(), 2);
         assert!(cache.remove(&mut index, &key(&item("replacement")).unwrap()).is_err());
         assert!(cache.set_quota(&mut index, wav().len() as u64).is_err());
+    }
+    #[test]
+    fn reconcile_does_not_leave_unaccounted_audio_after_external_truncation() {
+        let dir = Temp::new();
+        let cache = Cache::at(dir.0.clone());
+        let mut index = cache.initial.lock().unwrap().take().unwrap();
+        let song = item("truncated");
+        let key = key(&song).unwrap();
+        let local = audio_path(&dir.0, &key);
+        fs::write(&local, b"short").unwrap();
+        index.entries.push(Entry { key, item: song.clone(), bytes: 10, pinned: false, touched: 1, recording: String::new() });
+        cache.protect_current(Some(&song));
+        assert!(cache.reconcile(&mut index).is_err());
+        assert!(local.exists());
+        cache.protect_current(None);
+        cache.reconcile(&mut index).unwrap();
+        assert!(index.entries.is_empty());
+        assert!(!local.exists());
+    }
+    #[test]
+    fn source_changes_only_when_predicted_track_gains_or_loses_its_copy() {
+        let dir = Temp::new();
+        let cache = Cache::at(dir.0.clone());
+        let mut index = cache.initial.lock().unwrap().take().unwrap();
+        let song = item("next");
+        let prefs = Preferences::default();
+        let remote = "https://example.invalid/stream";
+        assert!(!cache.source_changed(&song, &prefs, remote));
+        let key = key(&song).unwrap();
+        let local = audio_path(&dir.0, &key);
+        fs::write(&local, b"track").unwrap();
+        index.entries.push(Entry { key, item: song.clone(), bytes: 5, pinned: false, touched: 1, recording: String::new() });
+        cache.publish(&index);
+        assert!(cache.source_changed(&song, &prefs, remote));
+        assert!(!cache.source_changed(&item("other"), &prefs, remote));
+        assert!(!cache.source_changed(&song, &prefs, local.to_str().unwrap()));
+        fs::remove_file(&local).unwrap();
+        assert!(cache.source_changed(&song, &prefs, local.to_str().unwrap()));
+    }
+    #[test]
+    fn disconnect_after_headers_and_private_interruption_preserve_the_existing_copy() {
+        let dir = Temp::new();
+        let cache = Cache::at(dir.0.clone());
+        let mut index = cache.initial.lock().unwrap().take().unwrap();
+        let song = item("available");
+        let key = key(&song).unwrap();
+        fs::write(audio_path(&dir.0, &key), b"local").unwrap();
+        index.entries.push(Entry { key, item: song.clone(), bytes: 5, pinned: false, touched: 1, recording: String::new() });
+        index.quota = 5;
+        cache.publish(&index);
+        assert!(cache.store_reader(&mut index, &item("failed"), false, 1, std::io::empty(), Some(5), None).is_err());
+        cache.block_auto.store(true, Ordering::Release);
+        cache.auto_running.store(true, Ordering::Release);
+        assert!(cache.store_reader(&mut index, &item("next"), false, 1, b"other".as_slice(), Some(5), None).is_err());
+        assert!(cache.local_path(&song, None).is_some());
+        assert_eq!(index.entries.len(), 1);
+    }
+    #[test]
+    fn recently_played_and_higher_priority_copies_survive_lru_pressure() {
+        let dir = Temp::new();
+        let cache = Cache::at(dir.0.clone());
+        let mut index = cache.initial.lock().unwrap().take().unwrap();
+        index.quota = 30;
+        for (id, touched) in [("queue", 1), ("played", 2), ("old", 3)] {
+            let entry = item(id);
+            let id = key(&entry).unwrap();
+            fs::write(audio_path(&dir.0, &id), [0u8; 10]).unwrap();
+            index.entries.push(Entry { key: id, item: entry, bytes: 10, pinned: false, touched, recording: String::new() });
+        }
+        Plan::default().heard(&cache, &mut index, canonical(&item("played"))).unwrap();
+        index.reserved.insert(key(&item("queue")).unwrap());
+        cache.make_room(&mut index, 10).unwrap();
+        let reopened = Cache::at(dir.0.clone());
+        assert!(reopened.local_path(&item("queue"), None).is_some());
+        assert!(reopened.local_path(&item("played"), None).is_some());
+        assert!(reopened.local_path(&item("old"), None).is_none());
     }
     #[test]
     fn incomplete_or_cancelled_download_never_becomes_available() {

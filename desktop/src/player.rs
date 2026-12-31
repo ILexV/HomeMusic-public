@@ -13,6 +13,7 @@ pub use analysis::{AudioTrack, Normalization};
 
 mod sound_lab;
 pub(crate) use sound_lab::Processing;
+pub(crate) mod fidelity;
 
 #[path = "spectrum.rs"]
 mod spectrum;
@@ -121,6 +122,8 @@ pub struct PlayerOptions {
 
 pub struct Player {
     mpv: Option<Mpv>,
+    pub(crate) decoder: std::sync::Arc<crate::wave::Decoder>,
+    fidelity: fidelity::Engine,
     volume: f32,
     sleep_gain: f64,
     processing: Processing,
@@ -148,6 +151,9 @@ pub struct Player {
     prepared: Option<Prepared>,
     audition: Option<Box<Player>>,
     calibration: bool,
+    audition_generation: u64,
+    sample_start: f32,
+    sample_limit: f32,
     promoted: Option<String>,
     native_ending: bool,
     fade: Option<Fade>,
@@ -175,7 +181,10 @@ fn open_mpv(null_audio: bool) -> Result<Mpv, libmpv2::Error> {
         init.set_option("vid", "no")?;
         init.set_option("audio-display", "no")?;
         init.set_option("ytdl", "no")?;
-        init.set_option("msg-level", "all=no")?;
+        // Receive only WASAPI's format negotiation, never HTTP or file logs.
+        init.set_option("msg-level", if cfg!(windows) && !null_audio {
+            "all=no,ao/wasapi=v"
+        } else { "all=no" })?;
         init.set_option("gapless-audio", "yes")?;
         init.set_option("prefetch-playlist", "yes")?;
         init.set_option("network-timeout", "15")?;
@@ -199,6 +208,8 @@ fn append_file(mpv: &Mpv, target: &str, cookie: &str) -> Result<(), libmpv2::Err
 }
 
 enum PlaybackEvent {
+    #[cfg(windows)]
+    Endpoint(Option<crate::audio_output::WasapiFormat>),
     StartFile(i64),
     EndFile(libmpv2::EndFileReason, libmpv2::MpvError, i64),
     FileLoaded,
@@ -217,6 +228,17 @@ fn playback_event(mpv: &Mpv) -> Option<PlaybackEvent> {
             let event = &*libmpv2_sys::mpv_wait_event(mpv.ctx.as_ptr(), 0.0);
             let boundary = match event.event_id {
                 id::None => return None,
+                #[cfg(windows)]
+                id::LogMessage => {
+                    let msg = &*event.data.cast::<libmpv2_sys::mpv_event_log_message>();
+                    if std::ffi::CStr::from_ptr(msg.prefix).to_bytes() != b"ao/wasapi" { continue; }
+                    let Ok(line) = std::ffi::CStr::from_ptr(msg.text).to_str() else { continue };
+                    if line.starts_with("Uninit wasapi") {
+                        PlaybackEvent::Endpoint(None)
+                    } else if let Some(format) = crate::audio_output::WasapiFormat::parse(line) {
+                        PlaybackEvent::Endpoint(Some(format))
+                    } else { continue; }
+                }
                 id::StartFile => {
                     let start = &*event.data.cast::<libmpv2_sys::mpv_event_start_file>();
                     PlaybackEvent::StartFile(start.playlist_entry_id)
@@ -242,6 +264,9 @@ impl Player {
         match opened {
             Ok(mpv) => {
                 let player = Self {
+                    decoder: Default::default(),
+                    fidelity: fidelity::Engine::open(&mpv, options.null_audio),
+                    audition_generation: 0, sample_start: 0., sample_limit: 30.,
                     mpv: Some(mpv),
                     volume: 0.8, sleep_gain: 1.0,
                     processing: Processing::default(), signal: sound_lab::Signal::default(),
@@ -267,6 +292,9 @@ impl Player {
             }
             Err(err) => Self {
                 mpv: None,
+                decoder: Default::default(),
+                fidelity: fidelity::Engine::default(),
+                audition_generation: 0, sample_start: 0., sample_limit: 30.,
                 volume: 0.8, sleep_gain: 1.0,
                 processing: Processing::default(), signal: sound_lab::Signal::default(),
                 night_active: false, requested_meter: MeterMode::Off,
@@ -292,45 +320,77 @@ impl Player {
     // A comparison never becomes a queue occurrence. Only the foreground deck
     // publishes position, listening events, EOF, failures and session state.
     pub(crate) fn audition(&mut self, target: &str, cookie: &str) -> Result<(), String> {
-        self.start_sample(target, cookie, false)
+        self.start_sample(target, cookie, false, 0., 30.)
     }
+
+    pub(crate) fn audition_excerpt(&mut self, target: &str, cookie: &str, start_s: f32, duration_s: f32) -> Result<(), String> {
+        if !start_s.is_finite() || start_s < 0. || !(0.001..=30.).contains(&duration_s)
+            || start_s + duration_s <= start_s {
+            return Err("Некорректные границы фрагмента (до 30 секунд)".into());
+        }
+        self.start_sample(target, cookie, false, start_s, duration_s)
+    }
+
+    pub(crate) fn audition_generation(&self) -> u64 { self.audition_generation }
 
     // The two calibration clips already contain the test curves and matched levels.
     pub(crate) fn audition_calibration(&mut self, path: &str) -> Result<(), String> {
-        self.start_sample(path, "", true)
+        self.start_sample(path, "", true, 0., 30.)
     }
 
     pub(crate) fn sample_position(&self) -> Option<f32> {
-        self.audition.as_ref().map(|deck| deck.snapshot().position_s)
+        self.audition.as_ref().map(|deck| (deck.snapshot().position_s - deck.sample_start).clamp(0., deck.sample_limit))
     }
 
-    fn start_sample(&mut self, target: &str, cookie: &str, calibration: bool) -> Result<(), String> {
-        self.set_paused(true);
+    fn start_sample(&mut self, target: &str, cookie: &str, calibration: bool, start: f32, limit: f32) -> Result<(), String> {
+        if self.audition.is_some() { self.stop_audition(); }
+        self.pause_foreground(true);
         self.finish_fade();
         if self.snapshot().playing { return Err("Не удалось приостановить воспроизведение".into()); }
         let mut deck = Box::new(Self::open(PlayerOptions { null_audio: self.null_audio }));
         deck.sleep_gain = self.sleep_gain;
         deck.calibration = calibration;
+        deck.sample_start = start;
+        deck.sample_limit = limit;
         if !calibration {
             deck.processing = self.processing;
+            deck.inherit_fidelity(self);
             deck.restore_eq(self.eq);
         }
         deck.set_volume(self.volume);
-        deck.load_cookie(target, cookie)?;
+        // Bound playback in mpv even if the UI timer is delayed or suspended.
+        deck.mpv.as_ref().ok_or("Звук недоступен")?
+            .set_property("end", format!("{:.6}", f64::from(start) + f64::from(limit)).as_str())
+            .map_err(|_| "Не удалось ограничить фрагмент")?;
+        self.suspend_exclusive()?;
+        if let Err(error) = deck.load_cookie_at(target, cookie, start, false) {
+            self.resume_exclusive();
+            return Err(error);
+        }
         self.audition = Some(deck);
+        self.audition_generation = self.audition_generation.wrapping_add(1);
         Ok(())
     }
 
     pub(crate) fn stop_audition(&mut self) {
-        if let Some(mut deck) = self.audition.take() { deck.stop(); }
+        self.audition_generation = self.audition_generation.wrapping_add(1);
+        self.finish_sample();
+    }
+
+    fn finish_sample(&mut self) {
+        if let Some(mut deck) = self.audition.take() {
+            deck.stop();
+            drop(deck); // Release the shared client before reopening Exclusive.
+            self.resume_exclusive();
+        }
     }
 
     pub(crate) fn poll_audition(&mut self) -> Result<bool, String> {
         let Some(deck) = &mut self.audition else { return Ok(false) };
         deck.take_natural_end();
-        if !deck.is_idle() && deck.snapshot().position_s < 30.0 { return Ok(true); }
+        if !deck.is_idle() && deck.snapshot().position_s - deck.sample_start < deck.sample_limit { return Ok(true); }
         let error = deck.notice.take();
-        self.stop_audition();
+        self.finish_sample();
         error.map_or(Ok(false), Err)
     }
 
@@ -393,6 +453,7 @@ impl Player {
             next.sleep_gain = self.sleep_gain;
             next.processing = self.processing;
             next.normalization = self.normalization;
+            next.inherit_fidelity(self);
             next.restore_eq(self.eq);
             next.set_meter_mode(self.meter_mode);
             next.load_cookie_at(target, cookie, 0.0, true)?;
@@ -482,6 +543,7 @@ impl Player {
     /// 20 ms envelope tick. Never consumes foreground EOF/promotion notifications.
     pub fn audio_tick(&mut self) {
         self.ease_gain();
+        if self.fidelity.pending { self.install_fidelity(); }
         if self.tap_pending { self.attach_side_tap(); }
         if let Some(prepared) = &mut self.prepared {
             Self::refresh_duration(prepared);
@@ -543,6 +605,7 @@ impl Player {
         next.apply_volume();
         next.set_paused(false);
         std::mem::swap(&mut self.mpv, &mut next.mpv);
+        std::mem::swap(&mut self.fidelity, &mut next.fidelity);
         std::mem::swap(&mut self.eq_filter_active, &mut next.eq_filter_active);
         std::mem::swap(&mut self.night_active, &mut next.night_active);
         std::mem::swap(&mut self.signal, &mut next.signal);
@@ -572,11 +635,11 @@ impl Player {
 
     /// Status line for the window. The Navidrome line is used when mpv is quiet.
     pub fn status_or(&self, fallback: &str) -> String {
-        self.notice.clone().unwrap_or_else(|| fallback.to_string())
+        self.notice().unwrap_or(fallback).to_owned()
     }
 
     pub fn notice(&self) -> Option<&str> {
-        self.notice.as_deref()
+        self.notice.as_deref().or_else(|| self.fidelity.warning())
     }
 
     pub fn load(&mut self, target: &str) -> Result<(), String> {
@@ -618,12 +681,14 @@ impl Player {
             self.phase = PlaybackPhase::Error;
             return Err(err);
         }
+        if self.is_idle() { self.prime_fidelity(); }
         // Drop the previous file's end event before the new file starts.
         self.discard_events();
         self.user_stopped = false;
         self.awaiting_start = true;
         self.hub_source = !cookie.is_empty();
         self.phase = PlaybackPhase::Loading;
+        self.fidelity.resume.set(position_s.max(0.));
         self.notice = None;
         let loaded = {
             let mpv = self.mpv.as_ref().unwrap();
@@ -675,6 +740,10 @@ impl Player {
     /// Also works before FileLoaded, so loading does not swallow pause requests.
     pub fn set_paused(&mut self, paused: bool) {
         self.stop_audition();
+        self.pause_foreground(paused);
+    }
+
+    fn pause_foreground(&mut self, paused: bool) {
         if self.is_idle() {
             return;
         }
@@ -725,6 +794,11 @@ impl Player {
         let mut eof = false;
         let mut reset_ceiling = false;
         while let Some(event) = playback_event(mpv) {
+            #[cfg(windows)]
+            if let Event::Endpoint(format) = event {
+                self.fidelity.endpoint = format;
+                continue;
+            }
             // Stop is authoritative even when StartFile/FileLoaded were queued.
             if self.user_stopped {
                 continue;
@@ -737,6 +811,7 @@ impl Player {
                     if self.native_ending {
                         if let Some(prepared) = self.prepared.take() {
                             self.promoted = Some(prepared.key);
+                            self.fidelity.resume.set(0.);
                             self.audio_track = None;
                             self.album_tracks.clear();
                             self.signal = sound_lab::Signal::default();
@@ -759,6 +834,7 @@ impl Player {
                 Event::FileLoaded => {
                     self.phase = PlaybackPhase::Playing;
                     self.notice = None;
+                    self.fidelity.pending |= self.fidelity.choices.needs_filters();
                     eof = false;
                 }
                 Event::EndFile(reason::Eof, _, _) => {
@@ -783,7 +859,19 @@ impl Player {
                     self.awaiting_start = true;
                     eof = false;
                 }
-                Event::EndFile(reason::Error, error, _) => {
+                Event::EndFile(reason::Error, error, entry) => {
+                    if error == libmpv2::mpv_error::AoInitFailed && self.fidelity.choices.exclusive {
+                        eof = false;
+                        if self.fidelity.recover_shared(mpv, entry) {
+                            self.awaiting_start = true;
+                            self.phase = PlaybackPhase::Loading;
+                        } else {
+                            self.phase = PlaybackPhase::Error;
+                            self.user_stopped = true;
+                            self.notice = Some("Сбой WASAPI Exclusive. Не удалось повторить трек в общем режиме.".into());
+                        }
+                        continue;
+                    }
                     self.skip_failed_media = !flag(mpv, "pause").unwrap_or(true);
                     // mpv may already have started the appended entry. Queue policy
                     // (not its native playlist) decides the successor after failure.
@@ -807,7 +895,12 @@ impl Player {
                 _ => {}
             }
         }
+        #[cfg(windows)]
+        if self.phase == PlaybackPhase::Playing && self.audition.is_none() {
+            self.fidelity.verify_output(mpv);
+        }
         if reset_ceiling && self.eq.enabled { self.apply_eq(); }
+        if self.fidelity.pending { self.install_fidelity(); }
         if matches!(
             self.phase,
             PlaybackPhase::Ended | PlaybackPhase::Stopped | PlaybackPhase::Error
@@ -1099,15 +1192,21 @@ impl Player {
         state.duration_s = prop_f64(mpv, "duration").unwrap_or(0.0) as f32;
         // A live stream can have a real position without a known duration.
         state.position_s = prop_f64(mpv, "time-pos").unwrap_or(0.0) as f32;
+        if self.fidelity.choices.exclusive && state.position_s > 0. {
+            self.fidelity.resume.set(state.position_s);
+        }
         state.seekable = state.duration_s > 0.0 && flag(mpv, "seekable").unwrap_or(false);
         state
     }
 
-    fn discard_events(&self) {
-        let Some(mpv) = self.mpv.as_ref() else {
-            return;
-        };
-        while mpv.wait_event(0.0).is_some() {}
+    fn discard_events(&mut self) {
+        let Some(mpv) = self.mpv.as_ref() else { return; };
+        // Gapless replacements can keep an existing WASAPI client. Discard
+        // file boundaries, not the evidence of its negotiated wire format.
+        while let Some(_event) = playback_event(mpv) {
+            #[cfg(windows)]
+            if let PlaybackEvent::Endpoint(format) = _event { self.fidelity.endpoint = format; }
+        }
     }
 
     fn apply_volume(&self) {
@@ -1121,6 +1220,10 @@ impl Player {
 
     fn apply_eq(&mut self) {
         self.update_night_filter();
+        if self.fidelity.bypassed != self.processing.pure {
+            self.fidelity.bypassed = self.processing.pure;
+            self.install_fidelity();
+        }
         let Some(mpv) = self.mpv.as_ref() else {
             return;
         };
@@ -1610,6 +1713,145 @@ mod tests {
             assert!(Instant::now() < deadline, "last levels: {levels:?}, af: {}", player.audio_filter());
             std::thread::sleep(Duration::from_millis(15));
         }
+    }
+
+    #[test]
+    fn hifi_live_peak_balance_crossfeed_and_eq_coexist_with_visualization_and_bypass() {
+        let source = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(source.path(), frequency_wav(6., 48_000, 100., &[16384., 0.])).unwrap();
+        let path = source.path().to_str().unwrap();
+        let mut player = open_null();
+        player.set_volume(1.);
+        player.set_meter_mode(MeterMode::Stereo);
+        let mut choices = fidelity::Choices { peaks: true, enabled: true, ..Default::default() };
+        player.set_fidelity(choices);
+        player.load(path).unwrap();
+        wait_for_levels(&mut player, Player::meter_levels, |[l, r]| l > 0.78 && r == 0.);
+        let signal = player.signal_path();
+        assert!((signal.peak.unwrap() + 6.02).abs() < 0.1);
+        assert!((signal.bound.unwrap() + 6.02).abs() < 0.1);
+        player.set_gain(7.);
+        let boosted = player.signal_path();
+        assert!((boosted.bound.unwrap() - 0.98).abs() < 0.1);
+        assert_eq!(boosted.peak, signal.peak);
+        player.set_gain(0.);
+        player.set_eq_enabled(true);
+        player.set_preamp(-3.);
+        choices.curves[0][0] = (100, -6., 2.4);
+        player.set_fidelity(choices);
+        // −9 dB RMS sine, −3 dB graphic preamp and the −6 dB bell.
+        wait_for_levels(&mut player, Player::meter_levels, |[l, r]| (l - 0.625).abs() < 0.02 && r == 0.);
+        choices.curves[1][0] = (100, 3., 0.8);
+        choices.slot = 1;
+        choices.matched = true;
+        choices.crossfeed = 50;
+        choices.balance = 100;
+        player.set_fidelity(choices);
+        // The source only has left-channel audio. Hearing it *only* on the right
+        // requires both real crossfeed and the balance matrix in the right order.
+        wait_for_levels(&mut player, Player::meter_levels, |[l, r]| l == 0. && r > 0.2);
+        player.reset_peaks();
+        wait_until(&mut player, |s| s.position_s > 0.3);
+        let signal = player.signal_path();
+        assert!(signal.error.is_empty(), "{}", signal.error);
+        assert!(signal.chain.contains("Crossfeed") && signal.chain.contains("лимитер"), "{}", signal.chain);
+        player.audition_excerpt(path, "", 0., 1.).unwrap();
+        assert!(player.audition.as_ref().unwrap().audio_filter().contains("crossfeed"));
+        player.stop_audition();
+        player.audition_calibration(path).unwrap();
+        assert!(player.audition.as_ref().unwrap().audio_filter().is_empty());
+        player.stop_audition();
+        player.set_paused(false);
+        player.set_processing(Processing { pure: true, ..Default::default() });
+        assert!(player.audio_filter().is_empty());
+        assert_eq!(player.snapshot().volume, 1.);
+        player.set_processing(Processing::default());
+        wait_for_levels(&mut player, Player::meter_levels, |[l, r]| l == 0. && r > 0.2);
+        player.set_fidelity(fidelity::Choices::default());
+        wait_for_levels(&mut player, Player::meter_levels, |[l, r]| (l - 0.75).abs() < 0.02 && r == 0.);
+        assert!(player.signal_path().peak.is_none());
+    }
+
+    #[test]
+    fn hifi_restored_preamp_applies_before_the_first_decoded_peak() {
+        let path = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(path.path(), frequency_wav(2., 48_000, 500., &[16384., 16384.])).unwrap();
+        let mut p = open_null();
+        p.set_fidelity(fidelity::Choices { enabled: true, peaks: true, preamp: -12., ..Default::default() });
+        p.load(path.path().to_str().unwrap()).unwrap();
+        wait_until(&mut p, |s| s.position_s > 0.1);
+        let signal = p.signal_path();
+        assert!(signal.error.is_empty(), "{}", signal.error);
+        assert!((signal.peak.unwrap() + 18.02).abs() < 0.15);
+    }
+
+    #[test]
+    fn hifi_weak_gapless_renegotiates_real_output_rate_on_native_promotion() {
+        let a = tempfile::NamedTempFile::new().unwrap();
+        let b = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(a.path(), frequency_wav(0.7, 44_100, 440., &[8192., 8192.])).unwrap();
+        std::fs::write(b.path(), frequency_wav(2., 48_000, 440., &[8192., 8192.])).unwrap();
+        let mut player = open_null();
+        player.set_fidelity(fidelity::Choices { follow: true, ..Default::default() });
+        player.load(a.path().to_str().unwrap()).unwrap();
+        wait_until(&mut player, |s| s.position_s > 0.05);
+        assert!(player.signal_path().output.contains("44100"));
+        player.prepare_next(b.path().to_str().unwrap(), "", "b", false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while player.take_promoted().is_none() {
+            assert!(!player.take_natural_end());
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        wait_until(&mut player, |s| s.position_s > 0.1);
+        assert!(player.signal_path().output.contains("48000"));
+        player.set_fidelity(fidelity::Choices { exclusive: true, ..Default::default() });
+        assert!(!player.fidelity().exclusive);
+        assert!(player.signal_path().error.contains("Exclusive"));
+        assert_eq!(player.snapshot().phase, PlaybackPhase::Playing);
+    }
+
+    #[test]
+    fn hifi_excerpt_elapsed_limit_and_interruptions_belong_to_one_audition() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), tone_wav(8.)).unwrap();
+        let path = file.path().to_str().unwrap();
+        let mut p = open_null();
+        p.load_cookie_at(path, "", 1., true).unwrap();
+        wait_until(&mut p, |s| s.phase == PlaybackPhase::Paused);
+        let before = p.audition_generation();
+        assert!(p.audition_excerpt(path, "", -1., 1.).is_err());
+        assert!(p.audition_excerpt(path, "", 1., f32::NAN).is_err());
+        assert_eq!(before, p.audition_generation());
+        p.audition_excerpt(path, "", 4., 0.8).unwrap();
+        let excerpt = p.audition_generation();
+        assert_ne!(before, excerpt);
+        let mut heard = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while p.poll_audition().unwrap() {
+            let elapsed = p.sample_position().unwrap();
+            assert!((0.0..=0.8).contains(&elapsed));
+            if elapsed > 0.1 {
+                assert!(p.audition.as_ref().unwrap().snapshot().position_s >= 4.);
+                heard = true;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(heard);
+        assert_eq!(p.audition_generation(), excerpt);
+        assert!(p.sample_position().is_none());
+        assert_eq!(p.snapshot().phase, PlaybackPhase::Paused);
+        p.audition(path, "").unwrap();
+        let comparison = p.audition_generation();
+        assert_ne!(comparison, excerpt);
+        p.audition_calibration(path).unwrap();
+        let calibration = p.audition_generation();
+        assert_ne!(comparison, calibration);
+        p.set_paused(true);
+        assert_ne!(p.audition_generation(), calibration);
+        assert!(!p.poll_audition().unwrap());
+        assert!(!p.take_natural_end());
     }
 
     #[test]

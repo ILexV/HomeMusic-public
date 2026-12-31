@@ -85,11 +85,12 @@ impl Player {
     }
 
     pub(super) fn wants_overlap(&self) -> bool {
-        !self.processing.pure && (self.processing.automatic || self.crossfade_s > 0.0)
+        !self.processing.pure && !self.fidelity.choices.exclusive && (self.processing.automatic || self.crossfade_s > 0.0)
     }
 
     pub(super) fn needs_deck(&self, same_album: bool) -> bool {
-        if self.processing.pure { return false; }
+        // An exclusive endpoint has only one client. Use mpv's own playlist.
+        if self.processing.pure || self.fidelity.choices.exclusive { return false; }
         (self.wants_overlap() && (!same_album || self.overlap_album)) || self.processing.trim
             || self.normalization == Normalization::Track || (self.normalization == Normalization::Album && !same_album)
     }
@@ -131,7 +132,7 @@ impl Player {
             return;
         }
         if self.promoted.is_some() { return; }
-        let mut analyzer = self.analyzer.take().unwrap_or_else(Analyzer::new);
+        let mut analyzer = self.analyzer.take().unwrap_or_else(|| Analyzer::new(self.decoder.clone()));
         // Measure both edges before starting a potentially long album scan.
         self.measure_track(&mut analyzer);
         if let Some(deck) = self.prepared.as_mut().and_then(|p| p.deck.as_mut()) {
@@ -294,6 +295,9 @@ impl Player {
     pub(crate) fn transition_status(&self) -> String {
         if self.processing.pure { return String::new(); }
         let mut status = String::new();
+        if self.fidelity.choices.exclusive && (self.processing.automatic || self.crossfade_s > 0.) {
+            status.push_str("WASAPI Exclusive: переходы без перекрытия. ");
+        }
         if self.processing.night && !self.night_active {
             status.push_str("Ночной режим недоступен в этой сборке mpv. ");
         }

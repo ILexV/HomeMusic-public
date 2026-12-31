@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 from starlette.types import Receive, Scope, Send
 
-from app import listen, recording_feedback
+from app import listen, recording_feedback, resources
 from app.api.schemas import ListenOut, ListenPrefetchIn, ListenPrefetchOut
 from app.auth import current_user
 from app.models import User, utcnow
@@ -87,7 +87,7 @@ async def prefetch(body: ListenPrefetchIn, user: User = Depends(current_user)):
 @router.get("/stream")
 async def stream(ref: str, request: Request, q: str | None = None, full: bool = False,
                  binding: str | None = None, audition: bool = False, sample: bool = False,
-                 user: User = Depends(current_user)):
+                 user: User = Depends(current_user), private: bool = False):
     """Audio of the chosen file (Range → 206): the library file, the server copy of the picked file (read while
     it downloads), the copy of a file of a source without plain HTTP audio, or a preview proxied from its source.
     `q=mobile`: the light variant for a metered network (Opus copy of a heavy file, `app.light`); the answer says
@@ -98,15 +98,17 @@ async def stream(ref: str, request: Request, q: str | None = None, full: bool = 
     if audition and not listen.is_file_ref(ref):
         raise HTTPException(422, "Для сравнения выберите конкретную запись")
     ahead = sample or request.headers.get("x-homemusic-prefetch") == "1"
+    if not ahead:
+        resources.playback()
     epoch = listen._rejection_epoch
     try:
         m = await listen.open_media(ref, rng or None, ahead=ahead, quality=q, full_only=full, user_id=user.id,
-                                    audition=audition or sample)
+                                    audition=audition or sample or private)
     except listen.ListenError as e:
         raise HTTPException(e.status, str(e)) from e
 
     async def opened(st: os.stat_result | None = None):
-        if audition or sample:
+        if private or audition or sample:
             return None
         recording = listen._verified_media(m, st)
         # Persist the existing reporting binding before marking this response as successfully opened.
@@ -115,7 +117,7 @@ async def stream(ref: str, request: Request, q: str | None = None, full: bool = 
                                                    full_verified=True if recording else None)
         return listen._observe_wave_stream(user.id, m, full=full, ahead=ahead, epoch=epoch, recording=recording)
 
-    if m.choice.kind == "full" and not ahead and not audition and (not rng or rng.startswith("bytes=0-")):
+    if m.choice.kind == "full" and not private and not ahead and not audition and (not rng or rng.startswith("bytes=0-")):
         from app.imports.core import listened
 
         await listened(user.id, ref)  # a track of an economy import is downloaded once listened to

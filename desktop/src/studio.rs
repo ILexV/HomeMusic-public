@@ -297,7 +297,12 @@ impl State {
             }
         }
         for (label, action) in [ ("Собрать музыку по описанию", Action::Page(1)), ("Статистика прослушиваний", Action::Page(2)),
-            ("Библиотека и диск", Action::Page(3)), ("Главная", Action::Section("home")), ("Понравившиеся", Action::Section("liked")),
+            ("Найти похожее по фрагменту", Action::Page(4)), ("Музыкальная ДНК", Action::Page(5)),
+            ("Приватный режим и обучение", Action::Page(6)), ("Музыкальный маршрут", Action::Page(7)),
+            ("Быстрые открытия", Action::Page(8)), ("Аудиофильский режим и эквалайзер", Action::Page(9)),
+            ("Воспоминания и музыкальный архив", Action::Page(10)), ("Качество рекомендаций", Action::Page(11)),
+            ("Монитор ресурсов", Action::Page(12)), ("Библиотека и диск", Action::Page(3)),
+            ("Главная", Action::Section("home")), ("Понравившиеся", Action::Section("liked")),
             ("Плейлисты", Action::Section("playlists")), ("Альбомы и исполнители", Action::Section("albums")),
             ("Звук и переходы", Action::Settings(0)), ("Текст песни и перевод", Action::Settings(4)), ("Профили EQ", Action::Settings(9)),
             ("Внешний вид", Action::Settings(11)), ("Режим очереди", Action::Settings(1)), ("Рекомендации", Action::Settings(8)),
@@ -363,7 +368,7 @@ impl State {
             Some(Action::Bookmark(i)) => {
                 let Some((song, at)) = self.marks.as_ref().ok().and_then(|b| b.entries.get(*i)) else { return };
                 let same = self.ctx.queue.borrow().current().is_some_and(|item| same_recording(item, song));
-                if same && !self.ctx.player.borrow().is_idle() { self.ctx.seek(f64::from(*at)); }
+                if same && !self.ctx.player.borrow().is_idle() { self.ctx.user_seek(f64::from(*at)); }
                 else {
                     if !same {
                         crate::cancel_queue_load(&ui, &self.ctx.hub);

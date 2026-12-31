@@ -288,6 +288,65 @@ def test_offline_hypotheses_do_not_change_online_m4(hypothesis):
     assert before.vector_profile() == after.vector_profile() == {"dz:1": -2, "dz:2": 2}
 
 
+@pytest.mark.parametrize("calculate", [calculate_baseline, calculate_profile])
+def test_behavior_weights_are_bounded_contextual_and_respect_active_rejections(calculate):
+    now = datetime(2026, 10, 27, 18)
+    rows = []
+
+    def play(n, at, trigger, source):
+        common = dict(context=source, device_id="pc", playback_id=str(n), play_trigger=trigger, duration_s=180)
+        rows.append(event(f"s{n}", "start", at - timedelta(minutes=3), listened_ms=0, **common))
+        rows.append(event(f"f{n}", "finish", at, listened_ms=180000,
+                          target_data={"behavior": {"volume_up": True, "rewind_s": 72}}, **common))
+
+    play(1, now - timedelta(days=5), "auto", "wave:radio")
+    play(2, now - timedelta(days=2), "manual", "search")
+    play(3, now - timedelta(minutes=4), "manual", "library")
+    play(4, now, "manual", "library")
+    rows.extend([event("add1", "playlist_add", now), event("add2", "playlist_add", now)])
+    snapshot = TasteSnapshot(1, tuple(rows))
+    trace = Trace()
+    current = calculate(snapshot, now=now, timezone="UTC", trace=trace).find(ref="dz:1")
+    plain = calculate(replace(snapshot, behavior=False), now=now, timezone="UTC").find(ref="dz:1")
+    extra = [c for c in trace.tracks["dz:1"] if c.kind not in ("start", "finish")]
+    assert sorted(c.kind for c in extra) == ["daypart", "playlist_add", "rediscovery", "replay", "rewind", "volume_up"]
+    assert sum(c.value for c in extra) == pytest.approx(.44)
+    assert current.positive_raw - plain.positive_raw == pytest.approx(.44)
+    assert next(c for c in extra if c.kind == "rewind").note.endswith("1:12")
+    assert current.last_played == plain.last_played and not current.liked
+    morning = calculate(snapshot, now=now + timedelta(hours=12), timezone="UTC").find(ref="dz:1")
+    assert morning.positive_raw < current.positive_raw
+    rejected = replace(snapshot, events=(*rows, event("block", "dislike", now)))
+    on = calculate(rejected, now=now, timezone="UTC")
+    off = calculate(replace(rejected, behavior=False), now=now, timezone="UTC")
+    assert on.tracks["dz:1"].positive_raw == off.tracks["dz:1"].positive_raw
+    assert on.vector_profile()["dz:1"] < 0
+
+
+@pytest.mark.parametrize("calculate", [calculate_baseline, calculate_profile])
+def test_intro_requires_continued_listening_and_does_not_invent_heard_time(calculate):
+    skip = event("intro", "skip", playback_id="one", device_id="pc", duration_s=180, position_s=42,
+                 listened_ms=20000, target_data={"behavior": {"intro_to_s": 22}})
+    track = calculate(TasteSnapshot(1, (skip,)), now=NOW, timezone="UTC").tracks["dz:1"]
+    assert track.score == 0 and not track.heard30
+    for short in (replace(skip, listened_ms=5000), replace(skip, target_data=None)):
+        assert calculate(TasteSnapshot(1, (short,)), now=NOW, timezone="UTC").tracks["dz:1"].score == -1
+
+
+def test_automatic_or_intervening_plays_cannot_supply_immediate_replay_interest():
+    base = NOW - timedelta(minutes=3)
+    first = event("first", at=base, playback_id="a", device_id="pc", listened_ms=90000)
+    begin = event("begin", "start", base + timedelta(seconds=10), playback_id="b", device_id="pc")
+    end = event("end", "finish", NOW, playback_id="b", device_id="pc", listened_ms=160000)
+    interrupted = event("other", "error", base + timedelta(seconds=3), ref="dz:2", playback_id="c", device_id="pc")
+    for rows in [(first, begin, replace(end, play_trigger="repeat")),
+                 (first, interrupted, begin, replace(end, play_trigger="manual")),
+                 (first, begin, replace(end, play_trigger="manual", target_data={"no_behavior": True}))]:
+        trace = Trace()
+        calculate_profile(TasteSnapshot(1, rows), now=NOW, timezone="UTC", trace=trace)
+        assert all(c.kind != "replay" for c in trace.tracks["dz:1"])
+
+
 def test_manual_return_uses_resolved_attempt_not_context_and_has_one_traced_weight():
     start = NOW - timedelta(minutes=3)
     rows = (event("first", at=start - timedelta(minutes=3), nd_song_id="song", play_trigger="manual",
